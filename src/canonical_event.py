@@ -377,6 +377,9 @@ def canonicalize_event_payload(
     normalized.setdefault("event_id", get_payload_event_id(normalized))
     # 기존 이벤트 ID 계산 뒤 표현만 바꿔 재처리 ID와 센서 원본 계약을 보존한다.
     if normalized.get("message_type") == "ai_detection_event":
+        # 수신 측 재정규화로 규칙 요약을 검출 원본으로 바꾸지 않는다.
+        if source == "cctv-ai-engine" and source_type == "vision":
+            normalized.setdefault("record_kind", "detection")
         normalized = normalize_tracking_ids(normalized)
     return normalized
 

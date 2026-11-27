@@ -21,7 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MANIFEST = PROJECT_ROOT / "data/fall_eval/field_combined_manifest.jsonl"
 DEFAULT_FEATURE_CACHE = PROJECT_ROOT / "data/fall_eval/falldata_cam_eval_feature_cache"
 DEFAULT_MODEL_DIR = (
-    PROJECT_ROOT / "models/legacy/falldata_mediapipe"
+    PROJECT_ROOT / "falldata/2. AI학습모델파일/영상/낙상분류"
 )
 DEFAULT_MEDIAPIPE_PYTHON = PROJECT_ROOT / ".venv-mediapipe/bin/python"
 DEFAULT_RESULTS_JSON = (
@@ -189,21 +189,6 @@ def _fall_probability(model: Any, sample: np.ndarray) -> float:
     return float(probabilities[classes.index(FALL_LABEL)])
 
 
-def _patch_legacy_sklearn_model(model: Any) -> Any:
-    """현재 sklearn에서 필요한 기본 속성을 구버전 모델에 보완한다.
-
-    카메라별 모델은 sklearn 1.3.x에서 저장되어 1.7.x에서 로드할 때
-    DecisionTreeClassifier의 ``monotonic_cst`` 속성이 누락될 수 있다.
-    모델 가중치는 변경하지 않고 호환 기본값만 주입한다.
-    """
-    estimators = getattr(model, "estimators_", ())
-    for estimator in estimators:
-        if hasattr(estimator, "monotonic_cst"):
-            continue
-        setattr(estimator, "monotonic_cst", None)
-    return model
-
-
 def _prediction_summary(y_true: list[int], y_pred: list[int]) -> dict[str, Any]:
     if not y_true:
         return {
@@ -273,7 +258,7 @@ def main() -> int:
     models: dict[str, Any] = {}
     model_cameras: dict[str, int | None] = {}
     for path in model_paths:
-        models[path.name] = _patch_legacy_sklearn_model(joblib.load(path))
+        models[path.name] = joblib.load(path)
         model_cameras[path.name] = _model_camera_number(path)
 
     available_rows: list[dict[str, Any]] = []

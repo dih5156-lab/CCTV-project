@@ -5,10 +5,27 @@ from types import SimpleNamespace
 import pytest
 
 from src.core._deepstream_event_factory import (
+    _merge_frame_people,
     detections_to_events,
     object_meta_to_event,
 )
-from src.core.events import EventType
+from src.core.events import DetectionEvent, EventType
+
+
+def test_frame_merge_prefers_later_pose_and_keeps_other_events():
+    def event(kind, track):
+        return DetectionEvent(kind, 0, 0, 10, 20, 0.9, 1.0, object_id=track)
+
+    person = event(EventType.PERSON, 0)
+    pose = event(EventType.PERSON, 0)
+    pose.keypoints = [[2, 3, 0.9]]
+    head = event(EventType.HEAD, 0)
+    fall = event(EventType.FALL_DETECTED, 0)
+    no_track = [event(EventType.PERSON, None), event(EventType.PERSON, None)]
+    # 트랙 0은 유효하며, 같은 프레임의 안전 사건과 미추적 사람은 각각 유지한다.
+    groups = [[person, head], [pose, fall], no_track.copy()]
+    _merge_frame_people(groups)
+    assert groups == [[pose, head], [fall], no_track]
 
 
 @pytest.mark.parametrize("failing_phase", [None, "tensor", "object"])

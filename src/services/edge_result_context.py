@@ -11,7 +11,13 @@ import time
 import uuid
 from pathlib import Path
 
-from src.services.edge_orchestrator import RegistryError, _fields, _identifier, _utc
+from src.services.edge_orchestrator import (
+    RegistryError,
+    _fields,
+    _identifier,
+    _sample_time,
+    _utc,
+)
 from src.services.edge_ownership import _encode, _epoch, _uuid, validate_result
 
 _APPLICATION_ID = 1162102613
@@ -71,6 +77,9 @@ class EdgeResultContext:
             ):
                 raise ValueError("not an edge result context database")
             if create:
+                # 감독자 준비 시에만 WAL을 적용해 조회가 ACK·접수 커밋을 막지 않게 한다. FULL 동기화는 유지한다.
+                if self.db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+                    raise ValueError("result context requires WAL journal mode")
                 # 운영 DB와 분리된 이 DB에서만 접수 표본과 중앙 저장 ACK를 보관한다.
                 self.db.executescript("""
                     CREATE TABLE IF NOT EXISTS captures (
@@ -213,18 +222,61 @@ class EdgeResultContext:
             )
         return {"event_id": event_id, "sha256": digest}
 
-    def pending(self, limit=20):
+    def pending(self, limit=20, *, include_attempt=False):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("pending limit must be within [1,100]")
+        if type(include_attempt) is not bool:
+            raise ValueError("include_attempt must be boolean")
+        # 기존 호출자의 3개 키 계약을 유지하고, 재발행 유예 판단이 필요한 송신기만 시도 메타데이터를 함께 읽는다.
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM node_outbox WHERE state='pending' ORDER BY last_attempt,rowid LIMIT ?",
+                (limit,),
+            ).fetchall()
+            # 대기가 가득 차도 첫 발행 전의 유효 표본에 일부 자리를 주고, 나머지는 오래 기다린 순서를 유지한다.
+            if include_attempt and len(rows) == limit and limit > 1:
+                fresh = self.db.execute(
+                    "SELECT * FROM node_outbox WHERE state='pending' AND last_error IS NULL "
+                    "AND julianday(json_extract(body,'$.edge.expires_at')) > julianday(?,'unixepoch') "
+                    "ORDER BY rowid LIMIT ?",
+                    (self.clock(), min(16, limit // 2)),
+                ).fetchall()
+                fresh_ids = {row["event_id"] for row in fresh}
+                rows = (fresh + [row for row in rows if row["event_id"] not in fresh_ids])[:limit]
+        items = []
+        for row in rows:
+            item = {
+                "event_id": row["event_id"],
+                "sha256": row["sha256"],
+                "payload": json.loads(row["body"]),
+            }
+            if include_attempt:
+                item["last_error"] = row["last_error"]
+                item["last_attempt"] = row["last_attempt"]
+            items.append(item)
+        return items
+
+    def pending_receipts(self, limit=4096):
+        """종료 마감 시 새 발행 없이 중앙 영수증만 대조할 대기 목록을 최근 발행 우선으로 읽는다."""
+        # 과거 미저장 대기가 누적돼도 방금 발행한 waiting_for_central_receipt 항목이 가려지지 않게 한다.
+        if type(limit) is not int or not 1 <= limit <= 4096:
+            raise ValueError("pending receipt limit must be within [1,4096]")
         with self.lock:
             return [
                 {
                     "event_id": row["event_id"],
                     "sha256": row["sha256"],
                     "payload": json.loads(row["body"]),
+                    "last_error": row["last_error"],
+                    "last_attempt": row["last_attempt"],
                 }
                 for row in self.db.execute(
-                    "SELECT * FROM node_outbox WHERE state='pending' ORDER BY last_attempt,rowid LIMIT ?",
+                    """SELECT event_id, sha256, body, last_error, last_attempt
+                    FROM node_outbox
+                    WHERE state='pending'
+                    ORDER BY CASE WHEN last_error='waiting_for_central_receipt' THEN 1 ELSE 0 END DESC,
+                             last_attempt DESC, rowid DESC
+                    LIMIT ?""",
                     (limit,),
                 )
             ]
@@ -245,6 +297,69 @@ class EdgeResultContext:
                 "UPDATE node_outbox SET state='committed',receipt=?,last_error=NULL WHERE event_id=?",
                 (encoded, event_id),
             )
+
+    def retain_unaccepted(self, event_id, retention):
+        """중앙 미저장으로 끝난 종료 세션 결과를 원문·오류 불변인 held 보존 상태로 마감한다."""
+        # 현재 담당 결과처럼 재전송하거나 원문을 삭제하지 않고 활성 pending 큐에서만 분리한다.
+        event_id = _identifier(event_id)
+        if not isinstance(retention, dict) or retention.get("stored") is not False:
+            raise RegistryError(400, "unaccepted_retention_requires_stored_false")
+        _fields(
+            retention,
+            {
+                "stored",
+                "retention",
+                "event_id",
+                "sha256",
+                "reason",
+                "expired",
+                "controller_boot_id",
+                "checked_at",
+            },
+        )
+        if (
+            retention["event_id"] != event_id
+            or retention["retention"] != "central_absent_superseded"
+            or retention["reason"]
+            not in ("not_current_owner", "inactive_execution", "expired")
+            or type(retention["expired"]) is not bool
+        ):
+            raise RegistryError(400, "invalid_unaccepted_retention")
+        _uuid(retention["controller_boot_id"])
+        _sample_time(retention["checked_at"])
+        encoded = _encode(retention)
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT body,sha256,state,receipt FROM node_outbox WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+            if row is None or row["sha256"] != retention["sha256"]:
+                raise RegistryError(409, "retention_identity_mismatch")
+            payload = json.loads(row["body"])
+            self.check_capture({"event_id": event_id, "edge": payload["edge"]})
+            active = self.db.execute(
+                "SELECT session_id FROM current WHERE id=1"
+            ).fetchone()
+            if active and active["session_id"] == payload["edge"]["session_id"]:
+                raise RegistryError(409, "active_result_session")
+            if row["state"] == "committed":
+                raise RegistryError(409, "result_already_committed")
+            if row["state"] == "held":
+                saved = json.loads(row["receipt"] or "null")
+                if not isinstance(saved, dict) or any(
+                    saved.get(k) != retention[k]
+                    for k in ("stored", "retention", "event_id", "sha256", "reason")
+                ):
+                    raise RegistryError(409, "retention_conflict")
+                return saved
+            if row["state"] != "pending":
+                raise RegistryError(409, "unexpected_outbox_state")
+            self.db.execute(
+                "UPDATE node_outbox SET state='held',receipt=? WHERE event_id=? AND state='pending'",
+                (encoded, event_id),
+            )
+            return json.loads(encoded)
 
     def record_error(self, event_id, error_name):
         # 오류 본문에는 주소·비밀번호가 포함될 수 있으므로 분류명만 저장한다.

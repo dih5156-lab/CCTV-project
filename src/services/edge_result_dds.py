@@ -5,14 +5,21 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import re
 import sqlite3
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 from src.services.edge_node_agent import RegistryClient
 from src.services.edge_orchestrator import RegistryError, _fields, _identifier
 from src.services.edge_ownership import _encode, validate_result
-from src.services.edge_result_delivery import acquire_delivery_lock, deliver_pending
+from src.services.edge_result_delivery import (
+    acquire_delivery_lock,
+    deliver_pending,
+    reconcile_pending_receipts,
+)
 from src.services.edge_service import _private_json
 
 logger = logging.getLogger(__name__)
@@ -65,9 +72,10 @@ class _Endpoint:
         self.error = None
         self.message_type = String
         # shortcut: 기관 IDL 미제공으로 내부 시험용 JSON을 사용하며, 계약 수령 시 타입을 대조한다.
+        # 4채널 동시 탐지 버스트에서도 RELIABLE 송수신 버퍼가 조기 포화되지 않도록 깊이를 64로 둔다.
         self.qos = QoSProfile(
             history=HistoryPolicy.KEEP_LAST,
-            depth=20,
+            depth=64,
             reliability=ReliabilityPolicy.RELIABLE,
             durability=DurabilityPolicy.VOLATILE,
         )
@@ -126,11 +134,16 @@ class _Endpoint:
 class EdgeDdsCollector:
     """SROS2가 노드별 발행 권한을 제한한 토픽의 신원과 본문을 대조한다."""
 
+    _WORKERS = 4
+    _QUEUE_SIZE = 256
+    _MAX_STREAM_LANES = 64
+
     def __init__(self, store, node_ids, domain_id):
         self.store = store
         self.node_ids = {_identifier(node) for node in node_ids}
         if not self.node_ids:
             raise ValueError("collector requires explicit node identities")
+        self._init_workers()
         self.endpoint = _Endpoint(domain_id, "/soma/controller")
         try:
             self.subscriptions = [
@@ -148,10 +161,32 @@ class EdgeDdsCollector:
             self.endpoint.close()
             raise
 
+    def _init_workers(self):
+        # 단일 ROS 콜백 스레드에서 4채널 etcd 커밋을 직렬 실행하면 고부하 채널이 이웃 채널 관측을 지연시키므로
+        # 카메라 스트림별 고정 작업자 큐로 분리해 시퀀스 순서와 병렬 저장 처리량을 함께 지킨다.
+        self._queues = [
+            queue.Queue(maxsize=self._QUEUE_SIZE) for _ in range(self._WORKERS)
+        ]
+        self._workers = []
+        self._worker_stop = threading.Event()
+        self._worker_error = None
+        self._lane_lock = threading.Lock()
+        self._stream_lanes = {}
+        self._inflight = set()
+        self._inflight_lock = threading.Lock()
+
     @classmethod
     def from_file(cls, path, store, node_ids):
         data = _private_json(path)
-        _fields(data, {"domain_id"})
+        _fields(data, {"domain_id", "node_ids"} if isinstance(data, dict) and "node_ids" in data else {"domain_id"})
+        if "node_ids" in data:
+            selected = data["node_ids"]
+            # 공유 저장소에서는 노드별 수신을 분담하되 발급된 신원 범위를 넓히지 않는다.
+            if (not isinstance(selected, list) or not selected
+                    or any(not isinstance(node, str) for node in selected)
+                    or len(set(selected)) != len(selected) or not set(selected) <= set(node_ids)):
+                raise ValueError("collector node_ids must be a nonempty authorized subset")
+            node_ids = selected
         return cls(store, node_ids, data["domain_id"])
 
     def accept(self, node_id, raw):
@@ -177,21 +212,129 @@ class EdgeDdsCollector:
             # 기존 격리 거부 원본 표를 재사용하며 DDS 출처를 토픽 접두어로 남긴다.
             self.store.reject_mqtt("dds:" + result_topic(node_id), encoded, reason)
 
-    def _receive(self, node_id, raw):
+    def _accept_safe(self, node_id, raw):
         try:
             self.accept(node_id, raw)
         except sqlite3.Error as error:
             # DDS 수신만으로 ACK하지 않으므로 저장 실패 원본은 송신 큐에서 재시도된다.
             logger.warning("DDS 원본 저장 대기: %s", type(error).__name__)
 
+    def _lane_for(self, node_id, raw):
+        # 정상 식별자를 가진 (node_id, camera_id) 스트림은 순서대로 독립 레인을 배정해 해시 충돌을 막고,
+        # 비정상 입력이나 상한 초과 스트림은 사전을 늘리지 않고 0번 레인으로 격리한다.
+        if len(raw) <= 49152:
+            try:
+                parsed = json.loads(raw)
+                camera_id = (
+                    parsed.get("edge", {}).get("camera_id")
+                    if isinstance(parsed, dict) and isinstance(parsed.get("edge"), dict)
+                    else None
+                )
+                if camera_id is not None:
+                    _identifier(camera_id)
+                    key = (node_id, camera_id)
+                    with self._lane_lock:
+                        lane = self._stream_lanes.get(key)
+                        if (
+                            lane is None
+                            and len(self._stream_lanes) < self._MAX_STREAM_LANES
+                        ):
+                            lane = len(self._stream_lanes) % len(self._queues)
+                            self._stream_lanes[key] = lane
+                    if lane is not None:
+                        return lane
+            except Exception:
+                pass
+        return 0
+
+    def _worker_loop(self, work_queue):
+        try:
+            while not self._worker_stop.is_set():
+                try:
+                    item = work_queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    return
+                try:
+                    self._accept_safe(*item)
+                finally:
+                    with self._inflight_lock:
+                        self._inflight.discard(item)
+        except Exception as error:
+            self._worker_error = type(error).__name__
+            logger.error("DDS 저장 작업자 중지: %s", self._worker_error)
+
+    def _receive(self, node_id, raw):
+        if getattr(self, "_workers", None):
+            lane = self._queues[self._lane_for(node_id, raw)]
+            item = (node_id, raw)
+            # 대기·처리 중인 동일 원문만 합친다. 실패 뒤 재시도와 같은 ID의 다른 본문은 다시 검증한다.
+            with self._inflight_lock:
+                if item in self._inflight:
+                    return
+                try:
+                    lane.put_nowait(item)
+                except queue.Full:
+                    logger.warning("DDS 수신 대기열 포화: %s", node_id)
+                else:
+                    self._inflight.add(item)
+            return
+        self._accept_safe(node_id, raw)
+
+    def _start_workers(self):
+        if not hasattr(self, "_queues"):
+            self._init_workers()
+        if self._workers:
+            raise RuntimeError("DDS collector already started")
+        self._workers = [
+            threading.Thread(
+                target=self._worker_loop,
+                args=(work_queue,),
+                name=f"edge-dds-store-{index}",
+                daemon=True,
+            )
+            for index, work_queue in enumerate(self._queues)
+        ]
+        for worker in self._workers:
+            worker.start()
+
+    def _close_workers(self):
+        workers = getattr(self, "_workers", None)
+        if not workers:
+            return
+        for work_queue in self._queues:
+            try:
+                work_queue.put_nowait(None)
+            except queue.Full:
+                self._worker_stop.set()
+        deadline = time.monotonic() + 8.0
+        for worker in workers:
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+            if worker.is_alive():
+                self._worker_stop.set()
+                raise RuntimeError("DDS store worker has not stopped")
+        self._workers = []
+
     def start(self):
-        self.endpoint.start()
+        self._start_workers()
+        try:
+            self.endpoint.start()
+        except BaseException:
+            self._worker_stop.set()
+            self._close_workers()
+            raise
 
     def check(self):
         self.endpoint.check()
+        if getattr(self, "_worker_error", None) is not None:
+            raise RuntimeError("DDS store worker failed: " + self._worker_error)
 
     def close(self):
-        self.endpoint.close()
+        try:
+            self.endpoint.close()
+        finally:
+            self._close_workers()
 
 
 def run_dds_relay(path, context, node_id, stop):
@@ -223,13 +366,24 @@ def run_dds_relay(path, context, node_id, stop):
             json.dumps({"dds_node_id": node_id, "domain_id": data["domain_id"]}),
             flush=True,
         )
-        while not stop.is_set():
-            endpoint.check()
-            try:
-                deliver_pending(context, node_id, controller, publish, stop)
-            except sqlite3.Error as error:
-                logger.warning("DDS 송신 큐 대기: %s", type(error).__name__)
-            stop.wait(1)
+        # HTTPS 영수증 대기만 분리하고 DDS 엔드포인트와 원장은 기존 송신 스레드가 소유한다.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="dds-receipt") as receipts:
+            while not stop.is_set():
+                endpoint.check()
+                try:
+                    if deliver_pending(
+                        context, node_id, controller, publish, stop,
+                        receipt_budget=1.0, receipt_executor=receipts,
+                    ):
+                        continue
+                except sqlite3.Error as error:
+                    logger.warning("DDS 송신 큐 대기: %s", type(error).__name__)
+                stop.wait(0.5)
+        # DDS 엔드포인트와 송신 잠금을 해제하기 전에 직전 발행 건의 중앙 저장 영수증만 마감 확인한다.
+        try:
+            reconcile_pending_receipts(context, node_id, controller)
+        except sqlite3.Error as error:
+            logger.warning("DDS 종료 영수증 마감 대기: %s", type(error).__name__)
     finally:
         try:
             if endpoint is not None:

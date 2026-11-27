@@ -31,8 +31,11 @@ def test_single_event_rules_preserve_source_event_id():
                              "kuiper/rules/cctv_intrusion_rules.json").read_text())
     assert "event_id STRING" in definition["stream"]["sql"]
     for rule in definition["rules"]:
-        if rule["id"] in {"intrusion_confidence_filter", "intrusion_high_confidence_routing"}:
-            assert "event_id" in rule["sql"].split(" FROM ")[0]
+        projection = rule["sql"].split(" FROM ")[0]
+        assert "'rule_result' AS record_kind" in projection
+        assert f"'{rule['id']}' AS rule_id" in projection
+        # 시간창 집계에는 단일 검출의 ID를 붙일 수 없다.
+        assert ("event_id" in projection) == (rule["id"] != "intrusion_5s_persist")
 
 
 def test_ai_rules_publish_qos1_for_offline_action_session():

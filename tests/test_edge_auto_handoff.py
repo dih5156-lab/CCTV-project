@@ -63,7 +63,7 @@ def automatic(handoff_lab, tmp_path):
             )
             node["report"]["service"]["observed_at"] = _utc(env.lab.clock.now)
 
-    def make(policy=None):
+    def make(policy=None, *, enabled=True):
         manual = env.make(tmp_path / "peers")
         try:
             task = EdgeAutoHandoff(
@@ -74,7 +74,11 @@ def automatic(handoff_lab, tmp_path):
                 config_id="test-peers",
                 clock=lambda: env.lab.clock.now,
                 monotonic=lambda: env.monotonic,
+                shared_mode=False,
             )
+            # 기존 부하 판단 시험은 명시적으로 ON으로 전환한 뒤 수행한다.
+            if enabled:
+                task.control(task.root, "on")
         finally:
             manual.close()
         env.created.append(task)

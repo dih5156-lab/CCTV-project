@@ -408,6 +408,30 @@ def object_meta_events_from_frame(
     )
 
 
+def _merge_frame_people(groups: List[List[DetectionEvent]]) -> None:
+    """한 프레임에서 같은 트랙의 person만 합치고 후처리 묶음의 순서는 유지한다."""
+    slots: dict[int, tuple[List[DetectionEvent], int]] = {}
+    for index, events in enumerate(groups):
+        retained: List[DetectionEvent] = []
+        groups[index] = retained
+        for event in events:
+            track = event.object_id
+            if event.event_type != EventType.PERSON or track is None or not 0 <= track < 0xFFFFFFFFFFFFFFFF:
+                retained.append(event)
+                continue
+            if track not in slots:
+                slots[track] = (retained, len(retained))
+                retained.append(event)
+                continue
+            group, position = slots[track]
+            preferred = group[position]
+            if event.keypoints and not preferred.keypoints:
+                preferred, event = event, preferred
+                group[position] = preferred
+            # 자세 이벤트의 좌표·키포인트를 유지하면서 객체 메타 전용 외형 속성도 전달한다.
+            preferred.metadata = {**(event.metadata or {}), **(preferred.metadata or {})}
+
+
 def process_batch_frames(
     *,
     batch_meta: Any,
@@ -417,7 +441,9 @@ def process_batch_frames(
     tensor_probe_warned: bool,
     cleanup_interval: int,
     cleanup_callback: Callable[[], None],
-    emit_tensor_events_for_frame: Callable[[Any, Any, str], int],
+    emit_tensor_events_for_frame: Callable[
+        [Any, Any, str, Callable[[str, List[DetectionEvent]], None]], int
+    ],
     object_meta_events_for_frame: Callable[[Any, str], List[DetectionEvent]],
     apply_existing_event_pipeline: Callable[[str, List[DetectionEvent]], None],
     tensor_warn_log: Callable[[str], None],
@@ -440,15 +466,18 @@ def process_batch_frames(
         if cleanup_interval > 0 and frames_processed % cleanup_interval == 0:
             cleanup_callback()
 
+        # 같은 배치에 다른 카메라나 다음 프레임이 있어도 트랙 번호를 공유하지 않는다.
+        groups: List[List[DetectionEvent]] = []
         detected_from_tensor = emit_tensor_events_for_frame(
             batch_meta,
             frame_meta,
             camera_name,
+            lambda _, events: groups.append(events),
         )
-        apply_existing_event_pipeline(
-            camera_name,
-            object_meta_events_for_frame(frame_meta, camera_name),
-        )
+        groups.append(object_meta_events_for_frame(frame_meta, camera_name))
+        _merge_frame_people(groups)
+        for events in groups:
+            apply_existing_event_pipeline(camera_name, events)
         # 두 메타 경로가 모두 끝나야 후처리 대상 없음이 확정된다. 예외 시에는 미확인으로 남긴다.
         if finish_frame is not None:
             finish_frame(frame_meta, camera_name)

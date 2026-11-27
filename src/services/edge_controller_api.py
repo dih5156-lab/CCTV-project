@@ -18,13 +18,23 @@ class EdgeControllerHandler(EdgeRegistryHandler):
     """노드 결과 접수·제어·최종 모의 수신의 인증 권한을 구분한다."""
 
     def end_headers(self):
-        if self.path.endswith("/preview"):
+        if self.path.endswith("/preview") or self.path.startswith("/v1/orchestration/automatic-mode"):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
 
+    def _control_role(self):
+        try:
+            self._authorize_token(self.server.role_tokens['control'])
+            return 'manual'
+        except RegistryError as error:
+            if error.status != 401:
+                raise
+        self._authorize_token(self.server.role_tokens.get('automatic_handoff'))
+        return 'automatic'
+
     def _dispatch(self, method):
-        if method == "GET" and self.path in ("/viewer", "/viewer.js"):
+        if method == "GET" and self.path in ("/viewer", "/viewer.js", "/automatic-mode.mjs"):
             return self._viewer_asset()
         if self.path in ("/v1/nodes", "/v1/nodes/register") or re.fullmatch(
             r"/v1/nodes/[A-Za-z0-9_.-]+/reports", self.path
@@ -45,7 +55,18 @@ class EdgeControllerHandler(EdgeRegistryHandler):
                 r"/v1/nodes/([A-Za-z0-9_.-]+)/receipts/([A-Za-z0-9_.-]+)", self.path
             )
             consume = re.fullmatch(r"/v1/results/([A-Za-z0-9_.-]+)/consume", self.path)
-            if method == "GET" and camera and not camera[2]:
+            if self.path == "/v1/orchestration/automatic-mode" and method in {"GET", "POST"}:
+                # 웹에는 담당권 발급 토큰 대신 모드 전용 역할만 제공한다.
+                self._authorize_token(self.server.role_tokens.get("automatic_mode"))
+                if not hasattr(store, "automatic_mode"):
+                    raise RegistryError(503, "shared_automatic_mode_unavailable")
+                response = store.automatic_mode(self._body() if method == "POST" else None)
+            elif self.path == "/v1/orchestration/automatic-mode/status" and method == "GET":
+                self._authorize()
+                if not hasattr(store, "automatic_mode"):
+                    raise RegistryError(503, "shared_automatic_mode_unavailable")
+                response = store.automatic_mode()
+            elif method == "GET" and camera and not camera[2]:
                 self._authorize()
                 response = store.camera(camera[1])
             elif method == "GET" and camera and camera[2] == "/progress":
@@ -63,10 +84,15 @@ class EdgeControllerHandler(EdgeRegistryHandler):
                     camera[1], self.headers.get("X-Edge-Assignment-Id")
                 )
             elif method == "POST" and camera and camera[2] == "/prepare":
-                self._authorize_token(self.server.role_tokens["control"])
-                response = store.prepare(camera[1], self._body())
+                role, body = self._control_role(), self._body()
+                if role == 'automatic' and 'automatic_revision' not in body:
+                    raise RegistryError(400, 'automatic_revision_required')
+                response = store.prepare(camera[1], body)
             elif method == "POST" and assignment:
-                self._authorize_token(self.server.role_tokens["control"])
+                if self._control_role() == 'automatic':
+                    if not hasattr(store, 'authorize_automatic_assignment'):
+                        raise RegistryError(503, 'shared_automatic_mode_unavailable')
+                    store.authorize_automatic_assignment(assignment[1])
                 action = store.activate if assignment[2] == "activate" else store.abort
                 response = action(assignment[1], self._body())
             elif method == "POST" and result:
@@ -94,11 +120,11 @@ class EdgeControllerHandler(EdgeRegistryHandler):
     def _viewer_asset(self):
         # 빈 조회 화면만 공개한다. 실제 상태는 기존 읽기 토큰 없이는 조회할 수 없다.
         self.close_connection = True
-        filename, content_type = (
-            ("edge-viewer.html", "text/html; charset=utf-8")
-            if self.path == "/viewer"
-            else ("edge-viewer.js", "text/javascript; charset=utf-8")
-        )
+        filename, content_type = {
+            '/viewer': ('edge-viewer.html', 'text/html; charset=utf-8'),
+            '/viewer.js': ('edge-viewer.js', 'text/javascript; charset=utf-8'),
+            '/automatic-mode.mjs': ('automatic-mode.mjs', 'text/javascript; charset=utf-8'),
+        }[self.path]
         try:
             body = (Path(__file__).resolve().parents[2] / "web" / filename).read_bytes()
         except OSError:
@@ -127,13 +153,20 @@ def create_controller_server(
     control_token,
     consumer_token,
     preview_relay=None,
+    automatic_mode_token=None,
+    automatic_handoff_token=None,
     **options,
 ):
+    roles = {"control": control_token, "consumer": consumer_token}
+    if automatic_mode_token is not None:
+        roles["automatic_mode"] = automatic_mode_token
+    if automatic_handoff_token is not None:
+        roles["automatic_handoff"] = automatic_handoff_token
     server = create_edge_server(
         EdgeControllerHandler,
         node_tokens,
         reader_token,
-        role_tokens={"control": control_token, "consumer": consumer_token},
+        role_tokens=roles,
         allow_remote=registry.allow_remote_nodes,
         **options,
     )

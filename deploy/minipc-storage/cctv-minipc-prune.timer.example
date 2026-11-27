@@ -1,0 +1,11 @@
+[Unit]
+Description=Run CCTV MiniPC 30-day Archive Retention Pruner Daily
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=600
+Persistent=true
+Unit=cctv-minipc-prune.service
+
+[Install]
+WantedBy=timers.target

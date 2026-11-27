@@ -307,6 +307,68 @@ def test_destination_configuration_does_not_change_source_hash(tmp_path):
     assert len(rows(ingest.store, "delivery_jobs")) == 1
 
 
+@pytest.mark.parametrize(
+    "method", ["begin_live_delivery", "finish_live_delivery", "retry_event"]
+)
+def test_delivery_writes_do_not_race_with_intake(tmp_path, monkeypatch, method):
+    ingest = ingestor(tmp_path)
+    reference = ingest.accept(detection(), "cam1")
+    writing, release, intake_started, intake_finished = (Event() for _ in range(4))
+    original = getattr(ingest.store, method)
+
+    def delayed_write(*args, **kwargs):
+        # 느린 디스크 쓰기를 실제 SQLite 쓰기 잠금으로 재현한다.
+        with ingest.store._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            writing.set()
+            assert release.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ingest.store, method, delayed_write)
+    if method == "retry_event":
+        def failed_prepare(*args, **kwargs):
+            raise ValueError("prepare failed")
+
+        monkeypatch.setattr(ingest, "_prepare", failed_prepare)
+
+    def accept_next():
+        intake_started.set()
+        try:
+            return ingest.accept(detection(1700000001), "cam1")
+        finally:
+            intake_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        publishing = executor.submit(
+            ingest.publish, reference,
+            mqtt_publish=lambda *args: True, event_publisher=None,
+        )
+        try:
+            assert writing.wait(10)
+            accepting = executor.submit(accept_next)
+            assert intake_started.wait(10)
+            # 공통 저장소의 짧은 busy 재시도보다 길게 보유해 잠금 누락을 검출한다.
+            intake_finished.wait(1.5)
+        finally:
+            release.set()
+        second = accepting.result(timeout=10)
+        if method == "retry_event":
+            with pytest.raises(ValueError, match="prepare failed"):
+                publishing.result(timeout=10)
+        else:
+            assert publishing.result(timeout=10)
+
+    assert len(rows(ingest.store, "ingest_receipts")) == 2
+    assert ingest.store.get_event_receipt(second.ingest_id)["stage"] == "pending"
+    if method == "retry_event":
+        pending = ingest.store.get_event_receipt(reference.ingest_id)
+        assert pending["stage"] == "pending"
+        assert pending["attempts"] == 1
+        assert pending["last_error"] == "ValueError"
+    else:
+        assert rows(ingest.store, "delivery_jobs")[0]["state"] == "submitted"
+
+
 def test_blocked_publisher_does_not_hold_intake_lock(tmp_path):
     ingest = ingestor(tmp_path)
     reference = ingest.accept(detection(), "cam1")

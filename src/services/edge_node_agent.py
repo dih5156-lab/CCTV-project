@@ -12,6 +12,7 @@ import ssl
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -121,6 +122,7 @@ class MockNodeAgent:
         self.active = active
         self.boot_id = str(uuid.uuid4())
         self.sequence = 0
+        self.last_ack_sequence = 0
         self.registered = False
         self.pending = None
         self.started = time.monotonic()
@@ -164,9 +166,13 @@ class MockNodeAgent:
                         "simulation": self.simulation,
                     },
                 )
+                if not isinstance(result, dict):
+                    raise ValueError("invalid registration response")
                 if code != 200:
                     self.last_error = result.get("error", "registration_failed")
                     return False
+                if type(result.get("last_sequence")) is not int or not 0 <= result["last_sequence"] < 2**63:
+                    raise ValueError("invalid registration sequence")
                 self.sequence = max(self.sequence, result["last_sequence"])
                 self.registered = True
             if self.pending is None:
@@ -174,16 +180,20 @@ class MockNodeAgent:
             code, result = self.client.request(
                 "POST", f"/v1/nodes/{self.node_id}/reports", self.pending
             )
-            if code != 200 or result.get("sequence") != self.pending["sequence"]:
+            # 잘못된 ACK를 성공으로 세거나 다른 제어기의 보고 루프까지 종료하지 않는다.
+            if not isinstance(result, dict):
+                raise ValueError("invalid report response")
+            if code != 200 or type(result.get("sequence")) is not int or result.get("sequence") != self.pending["sequence"]:
                 self.last_error = result.get("error", "invalid_ack")
                 if code == 404:
                     self.registered = False
                 return False
             self.sequence = self.pending["sequence"]
+            self.last_ack_sequence = self.sequence
             self.pending = None
             self.last_error = None
             return True
-        except (OSError, http.client.HTTPException, ValueError, KeyError) as exc:
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
             self.last_error = type(exc).__name__
             return False
 
@@ -284,4 +294,50 @@ class JetsonNodeAgent(MockNodeAgent):
             # 자원 계측만으로 실제 AI 실행 여부를 추정하지 않는다.
             "service": service,
             **({"services": services} if self.service_clients is not None else {}),
+        }
+
+
+class MultiControllerNodeAgent(MockNodeAgent):
+    """한 실측 표본을 여러 제어기에 보내되 등록·ACK·재시도는 목적지별로 유지한다."""
+
+    def __init__(self, source, clients):
+        from src.services.edge_orchestrator import _identifier
+
+        if not isinstance(clients, dict) or not 1 <= len(clients) <= 4:
+            raise ValueError("1-4 controller clients required")
+        for controller_id in clients:
+            _identifier(controller_id)
+        super().__init__(None, source.node_id, interval=source.interval)
+        self.source = source
+        self.boot_id = source.boot_id
+        self.reporters = {}
+        for controller_id, client in clients.items():
+            reporter = MockNodeAgent(client, source.node_id, interval=source.interval)
+            reporter.boot_id = self.boot_id
+            reporter.simulation = source.simulation
+            reporter.node_ip = source.node_ip
+            reporter.capabilities = list(source.capabilities)
+            self.reporters[controller_id] = reporter
+
+    def report_once(self):
+        # 표본 번호는 생성 시 증가한다. 한 목적지의 ACK 유실로 다른 보고 번호를 재사용하지 않는다.
+        self.source.sequence = self.sequence
+        sample = self.source._sample()
+        self.sequence = sample["sequence"]
+        for reporter in self.reporters.values():
+            if reporter.pending is None:
+                reporter.pending = deepcopy(sample)
+        # 느린 목적지는 연결 제한 시간까지만 기다리며 다른 목적지는 병렬로 보고한다.
+        with ThreadPoolExecutor(max_workers=len(self.reporters)) as pool:
+            results = list(pool.map(lambda reporter: reporter.report_once(), self.reporters.values()))
+        complete = all(results)
+        self.last_error = None if complete else "controller_reports_incomplete"
+        return complete
+
+    def delivery_status(self):
+        """전체 성공으로 뭉뚱그리지 않고 제어기별 마지막 ACK와 실패를 노출한다."""
+        return {
+            controller_id: {"last_sequence": reporter.last_ack_sequence,
+                            "last_error": reporter.last_error}
+            for controller_id, reporter in self.reporters.items()
         }

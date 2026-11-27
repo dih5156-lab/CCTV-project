@@ -430,3 +430,26 @@ def test_invalid_report_shape_fails_validation(tmp_path, payload):
     registry = NodeRegistry(tmp_path / "invalid.sqlite3")
     with pytest.raises(RegistryError, match="invalid_fields"):
         registry.report("jetson-a", payload)
+
+
+@pytest.mark.parametrize("resource", ["cpu_percent", "gpu_percent", "memory_percent"])
+def test_background_load_blocks_target_until_fresh_sustained_window(automatic, resource):
+    env = automatic
+    backgrounds = multiple_reports(env)
+    before = copy.deepcopy(backgrounds)
+    task = env.make_auto()
+    for node, peer in tuple(task.nodes.items()):
+        task.nodes[node] = {"cameras": {"camera_1": peer}}
+    # 배경 채널의 실측 부하도 노드 전체 보고에 포함되며 과거 여유 표본은 재사용하지 않는다.
+    warmup(env, task)
+    env.resources["jetson-b"][resource] = env.policy["available_percent"][resource] + 1
+    env.refresh()
+    assert task.step(Steps())["reason"] == "candidate_busy"
+    assert task.decision is None
+    env.resources["jetson-b"][resource] = env.policy["available_percent"][resource]
+    env.refresh()
+    warmup(env, task)
+    assert task.step(Steps())["status"] == "complete"
+    assert task.decision["resources"]["jetson-b"][resource] == env.policy["available_percent"][resource]
+    assert backgrounds == before
+    assert [node for node, _, _ in env.stops] == ["jetson-a"]

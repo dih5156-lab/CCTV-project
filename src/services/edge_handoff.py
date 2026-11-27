@@ -24,6 +24,7 @@ from src.services.edge_service import _private_json
 _APPLICATION_ID = 1162102608
 _TERMINAL = {"complete", "rolled_back", "aborted", "failed", "superseded"}
 _WAIT_ERRORS = {
+    "owner_snapshot_busy",
     "node_not_observed",
     "node_observation_stale",
     "observation_predates_controller",
@@ -88,9 +89,76 @@ class EdgeHandoff:
         config_id = hashlib.sha256(_encode(settings).encode()).hexdigest()
         return peer(settings["controller"]), nodes, config_id
 
+    @staticmethod
+    def read_completed_recovery(state_dir):
+        """종료된 복구 journal만 읽어 같은 노드의 이전 실행 정지 연결을 반환한다."""
+        root = Path(state_dir)
+        paths = (root, root / "handoff.lock", root / "handoff.sqlite3")
+        for index, path in enumerate(paths):
+            info = path.lstat()
+            regular = stat.S_ISDIR(info.st_mode) if index == 0 else stat.S_ISREG(info.st_mode)
+            # 기존 SQLite는 0644일 수 있지만 0700 부모 안에서 타 사용자 접근/쓰기를 차단한다.
+            forbidden = 0o022 if index == 2 else 0o077
+            if not regular or info.st_uid != os.getuid() or info.st_mode & forbidden:
+                raise ValueError("completed recovery files must be owner-only and not symlinks")
+        # 실행 중 journal을 증거로 읽지 않고, 원본 잠금/DB도 새로 만들지 않는다.
+        fd = os.open(paths[1], os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with closing(sqlite3.connect(paths[2].resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID:
+                    raise ValueError("not a handoff database")
+                row = db.execute("SELECT body FROM operation WHERE id=1").fetchone()
+                if row is None or len(row[0]) > 1048576:
+                    raise ValueError("completed recovery record missing or too large")
+                state = json.loads(row[0])
+        finally:
+            os.close(fd)
+        try:
+            fields = ("assignment_id", "node_id", "camera_id", "manifest_id", "epoch", "supervisor_boot_id")
+            previous = {key: state["previous"][key] for key in fields}
+            active = {key: state["activated"][key] for key in (
+                *fields, "session_id", "activation_id", "sequence_floor", "expected_id",
+            )}
+            recovery, proof = state["recovery"], state["proof"]
+            for binding in (previous, active):
+                for key, value in binding.items():
+                    if key in ("epoch", "sequence_floor"):
+                        if type(value) is not int or value < (1 if key == "epoch" else 0):
+                            raise ValueError("invalid recovery generation")
+                    else:
+                        _identifier(value)
+            controller_boot_id = _identifier(state["controller_boot_id"])
+            if (
+                state["status"] != "complete" or state.get("rollback") is not None
+                or state["previous_stop"] != "stopped"
+                # 재기동 복구 시 정지 확인된 피어(예: B)에서 홈 폴(예: A)로 복구한 journal도 intent.target_node와 일치하면 허용한다.
+                or (state.get("intent") or {}).get("target_node") != active["node_id"]
+                or any(previous[key] != active[key] for key in ("camera_id", "manifest_id"))
+                or previous["supervisor_boot_id"] == active["supervisor_boot_id"]
+                or active["expected_id"] != previous["assignment_id"]
+                or active["epoch"] <= previous["epoch"]
+                or {key: recovery["previous"][key] for key in fields} != previous
+                or recovery["new_boot_id"] != active["supervisor_boot_id"]
+                or state["target_boot_id"] != active["supervisor_boot_id"]
+                or not isinstance(proof, dict)
+                or type(proof["event_sequence"]) is not int
+                or proof["event_sequence"] <= active["sequence_floor"]
+                or proof["kind"] not in ("event", "observation")
+                or not isinstance(proof["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", proof["sha256"])
+            ):
+                raise ValueError("incomplete or mismatched recovery transition")
+            _identifier(proof["event_id"])
+        except (KeyError, TypeError, RegistryError) as error:
+            raise ValueError("invalid completed recovery record") from error
+        # sample_at/sample_id는 갱신되므로 실행 식별자만 고정하고 매 판단에서 현재 값과 대조한다.
+        return {"controller_boot_id": controller_boot_id, "previous": previous, "active": active}
+
     def __init__(self, state_dir, controller, nodes, *, config_id, clock=time.time):
         self.controller, self.nodes = controller, nodes
         self.config_id, self.clock = config_id, clock
+        self.down_after = 3.0
         self.lock_fd = None
         self.db = None
         self.storage_failed = False
@@ -159,6 +227,11 @@ class EdgeHandoff:
         if not isinstance(response, dict):
             raise ValueError("invalid handoff response")
         if code != 200:
+            # 결과 수신도 revision을 바꾼다. 조회 경합만 재조회하고 쓰기 충돌은 재시도하지 않는다.
+            if (client is self.controller["reader"]
+                    and re.fullmatch(r"/v1/cameras/[^/]+/progress", path)
+                    and code == 409 and response.get("error") == "owner_changed"):
+                raise RegistryError(409, "owner_snapshot_busy")
             raise RegistryError(
                 code, _identifier(response.get("error", "request_failed"))
             )
@@ -237,9 +310,30 @@ class EdgeHandoff:
             )
         )
 
+    def _previous_node_down(self, node):
+        """감독자 직접 접속 실패에 더해 제어기 기준 노드 보고까지 끊긴 경우에만 노드 장애로 판정한다."""
+        from src.services.edge_orchestrator import _sample_time
+
+        for entry in self._read(self.controller["reader"], "/v1/nodes")["nodes"]:
+            if entry["node_id"] == node:
+                received = entry.get("received_at")
+                return received is None or self.clock() - _sample_time(received) >= self.down_after
+        return True
+
     def _stop_execution(self, name, assignment):
         node = assignment["node_id"]
-        snapshot = self._read(self._peer(node, assignment["camera_id"])["reader"], "/v1/node/status")
+        try:
+            snapshot = self._read(self._peer(node, assignment["camera_id"])["reader"], "/v1/node/status")
+        except (OSError, http.client.HTTPException):
+            # 장애 대피 모드에서만: 이전 노드가 응답하지 않고 보고도 down_after 이상 끊겼으면 정지 확인 대신
+            # node_down으로 기록한다. 새 담당은 이미 etcd 세대 CAS로 활성화되어 늦은 옛 결과는 not_current_owner로 거절된다.
+            if (
+                name == "stop_previous"
+                and self.state.get("allow_down_previous")
+                and self._previous_node_down(node)
+            ):
+                return "node_down"
+            raise
         if snapshot["node_id"] != node:
             raise ValueError("handoff node identity changed")
         service = snapshot["service"]
@@ -350,6 +444,8 @@ class EdgeHandoff:
                 "POST",
                 f"/v1/cameras/{camera_id}/prepare",
                 {
+                    **({"automatic_revision": state["automatic_revision"]}
+                       if state.get("automatic_revision") is not None else {}),
                     "controller_boot_id": state["controller_boot_id"],
                     "node_id": node,
                     "manifest_id": manifest_id,
@@ -459,20 +555,32 @@ class EdgeHandoff:
             if not target["ready"]:
                 self._status("waiting_for_result", "target_not_ready")
                 return False
-            if current["latest_result"] is None:
+            previous = state["previous"]
+            proof = current["latest_result"]
+            if previous is not None:
+                # 준비 관측이나 구버전 응답만으로는 아직 실행 중인 이전 Jetson을 정지할 수 없다.
+                proof = current.get("latest_accepted_result")
+                if proof and (proof.get("decision"), proof.get("reason"), proof.get("kind")) != (
+                    "accepted", "current_owner", "event"
+                ):
+                    proof = None
+                if state["proof"] is not None and state["proof"].get("decision") != "accepted":
+                    # 미완료 구버전 원장에는 관측이 이미 정지 근거로 남아 있을 수 있다.
+                    state["proof"] = None
+                    self._save()
+            if not proof:
                 self._status("waiting_for_result")
                 return False
             if state["proof"] is None:
-                state.update(proof=current["latest_result"], activated=active)
+                state.update(proof=proof, activated=active)
                 self._save()
-            previous = state["previous"]
             if previous is not None:
                 self._status("stopping_previous")
                 stopped = self._stop_execution("stop_previous", previous)
                 if not stopped:
                     return False
                 state["previous_stop"] = stopped
-                if stopped != "stopped":
+                if stopped != "stopped" and not (stopped == "node_down" and state.get("allow_down_previous")):
                     self._status("reconcile_required", "previous_execution_changed")
                     return True
             state["completed_at"] = self.clock()
@@ -574,6 +682,9 @@ class EdgeHandoff:
         timeout=60,
         stop=None,
         expected_owner=None,
+        automatic_revision=None,
+        allow_down_previous=False,
+        down_after_seconds=3.0,
     ):
         intent = {
             "camera_id": _identifier(camera_id),
@@ -586,6 +697,9 @@ class EdgeHandoff:
             or not 0 < timeout <= 600
         ):
             raise ValueError("configured target and timeout within (0,600] required")
+        if type(allow_down_previous) is not bool or type(down_after_seconds) not in (int, float) or not 1 <= down_after_seconds <= 60:
+            raise ValueError("invalid node-down evacuation option")
+        self.down_after = down_after_seconds
         if expected_owner is not None:
             _fields(
                 expected_owner,
@@ -604,12 +718,21 @@ class EdgeHandoff:
             _number(expected_owner["expires_at"])
             _number(expected_owner["decided_at"], expected_owner["expires_at"])
             expected_owner = dict(expected_owner)
+        if automatic_revision is not None and (
+            type(automatic_revision) is not str or not automatic_revision.isascii()
+            or not automatic_revision.isdecimal() or len(automatic_revision) > 19
+            or not 0 < int(automatic_revision) < 2**63
+        ):
+            raise ValueError("positive shared automatic revision required")
         if self.state is None:
             self.state = {
                 "operation_id": str(uuid.uuid4()),
                 "config_id": self.config_id,
                 "intent": intent,
                 "expected_owner": expected_owner,
+                "automatic_revision": automatic_revision,
+                # 노드 장애 대피 허용 여부도 journal에 고정해 재시작 후 다른 정책으로 이어가지 않는다.
+                "allow_down_previous": allow_down_previous,
                 "status": "initializing",
                 "last_error": None,
                 "history": [],
@@ -627,6 +750,8 @@ class EdgeHandoff:
             self.state["intent"] != intent
             or self.state["config_id"] != self.config_id
             or self.state.get("expected_owner") != expected_owner
+            or self.state.get("automatic_revision") != automatic_revision
+            or bool(self.state.get("allow_down_previous")) != allow_down_previous
         ):
             raise ValueError(
                 "handoff journal belongs to another request or configuration"
@@ -643,7 +768,11 @@ class EdgeHandoff:
             except (OSError, http.client.HTTPException) as error:
                 self._status(self.state["status"], type(error).__name__)
             except RegistryError as error:
-                if error.status >= 500 or error.code in _WAIT_ERRORS:
+                if error.code == "automatic_mode_changed" and self.state.get("rollback"):
+                    # OFF를 복구 우회 허가로 바꾸지 않는다. 활성 후보 장애는 명시적 수동 복구가 필요하다.
+                    self._status("reconcile_required", error.code)
+                    break
+                elif error.status >= 500 or error.code in _WAIT_ERRORS:
                     self._status(self.state["status"], error.code)
                 elif self.state["assignment"] is not None:
                     if self.state["abort_reason"] is None:

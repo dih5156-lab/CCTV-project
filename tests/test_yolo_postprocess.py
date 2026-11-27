@@ -242,3 +242,59 @@ def test_vectorized_candidate_filter_matches_legacy_for_finite_pose_rows():
 
     for vectorized_value, legacy_value in zip(vectorized, legacy):
         np.testing.assert_array_equal(vectorized_value, legacy_value)
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+@pytest.mark.parametrize("allowed", [None, set(), {0}, {1}, {0, 1}, {-1, 9}])
+def test_two_class_filter_preserves_winner_ties_and_invalid_scores(order, allowed):
+    # 실 SGIE의 전치 버퍼·동점·손상값에도 기존 다중 클래스 판정과 동일해야 한다.
+    scores = [[.5, .5], [.2, .9], [.9, .2], [np.nan, .8],
+              [.8, np.inf], [np.nan, -np.inf], [.49, .49]]
+    rows = np.zeros((len(scores), 6), dtype=np.float32, order=order)
+    rows[:, 4:] = scores
+    rows[:, 0] = np.arange(len(scores))
+    before = rows.copy()
+    finite = np.where(np.isfinite(rows[:, 4:]), rows[:, 4:], -np.inf)
+    winner = finite.argmax(axis=1).astype(np.int32)
+    confidence = finite[np.arange(len(rows)), winner]
+    keep = np.isfinite(confidence) & (confidence >= .5)
+    if allowed:
+        keep &= np.isin(winner, list(allowed))
+    actual = filter_yolo_candidates(rows, task="detect", confidence_threshold=.5,
+                                    class_ids_filter=allowed)
+    for value, expected in zip(actual, (rows[keep], winner[keep], confidence[keep])):
+        np.testing.assert_array_equal(value, expected)
+    np.testing.assert_array_equal(rows, before)
+    assert actual[1].dtype == np.int32
+
+
+@pytest.mark.parametrize("frame_size", [(1920, 1080), (720, 1280), (1, 1), (0, 0)])
+@pytest.mark.parametrize("input_size", [640.0, 960.0])
+def test_keypoint_vectorization_preserves_scalar_coordinates(frame_size, input_size):
+    from src.core._yolo_postprocess import map_yolo_keypoints_to_frame
+
+    width, height = frame_size
+    points = np.random.default_rng(12).uniform(-50, 1000, (17, 3)).astype(np.float32)
+    points[:3] = [[np.nan, np.inf, np.nan], [-np.inf, np.nan, np.inf], [320, 320, 0.5]]
+    original = points.copy()
+    gain = min(input_size / max(width, 1), input_size / max(height, 1))
+    pad_x, pad_y = (input_size - width * gain) / 2, (input_size - height * gain) / 2
+    expected = [
+        [float(max(0, min(width - 1, (float(x) - pad_x) / gain))),
+         float(max(0, min(height - 1, (float(y) - pad_y) / gain))), float(confidence)]
+        for x, y, confidence in points
+    ]
+    actual = map_yolo_keypoints_to_frame(points, width, height, input_size=input_size)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_array_equal(points, original)
+    assert isinstance(actual, list) and isinstance(actual[0], list)
+
+
+def test_keypoint_empty_and_invalid_input_keep_contract():
+    from src.core._yolo_postprocess import map_yolo_keypoints_to_frame
+
+    assert map_yolo_keypoints_to_frame([], 1920, 1080, input_size=0) == []
+    with pytest.raises(ValueError):
+        map_yolo_keypoints_to_frame([1, 2], 1920, 1080, input_size=640)
+    with pytest.raises(ZeroDivisionError):
+        map_yolo_keypoints_to_frame([1, 2, 0.9], 1920, 1080, input_size=0)

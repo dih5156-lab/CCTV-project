@@ -58,7 +58,7 @@ class Peer:
                     if env.deliver_result:
                         store.receive(
                             answer["node_id"],
-                            result(env.lab, answer, 2, kind="observation"),
+                            result(env.lab, answer, 2),
                         )
                 elif path.endswith("/abort"):
                     answer = store.abort(path.split("/")[-2], payload)
@@ -186,7 +186,8 @@ def test_manual_handoff_waits_for_new_result_then_stops_old_execution(handoff_la
         assert len(env.stops) == 1
         node, assignment, proof = env.stops[0]
         assert node == "jetson-a" and assignment == env.first["assignment_id"]
-        assert proof and proof["kind"] == "observation"
+        assert proof and proof["event_id"] == outcome["proof"]["event_id"]
+        assert outcome["proof"]["decision"] == "accepted"
     finally:
         task.close()
 
@@ -261,13 +262,37 @@ def test_active_b_without_fresh_result_keeps_a_then_resumes(handoff_lab):
         task.close()
         task = env.make()
         active = env.lab.store.camera("camera_1")["active"]
-        env.lab.store.receive(
-            "jetson-b", result(env.lab, active, 2, kind="observation")
-        )
-        assert (
-            task.run("camera_1", "jetson-b", "lab-v1", stop=Steps())["status"]
-            == "complete"
-        )
+        # .101 실측처럼 활성화 뒤 도착한 순번 10도 준비 관측이며 이전 실행은 계속 살아 있어야 한다.
+        def receive(sequence, **kwargs):
+            return env.lab.store.receive("jetson-b", result(env.lab, active, sequence, **kwargs))
+
+        assert receive(10, kind="observation")["decision"] == "observed"
+        assert receive(11, activation=False)["decision"] == "rejected"
+        outcome = task.run("camera_1", "jetson-b", "lab-v1", stop=Steps(2))
+        assert outcome["status"] == "waiting_for_result" and not env.stops
+        # 구버전이 정지 요청 직전에 남긴 관측 근거도 재시작 후 승인으로 승격하면 안 된다.
+        task.state["proof"] = env.lab.store.result_progress("camera_1")["latest_result"]
+        task._save()
+        task.close()
+        task = env.make()
+        outcome = task.run("camera_1", "jetson-b", "lab-v1", stop=Steps(2))
+        assert outcome["status"] == "waiting_for_result" and outcome["proof"] is None
+        assert not env.stops
+        accepted = receive(12)
+        assert accepted["decision"] == "accepted"
+        def legacy_progress(node, method, path, payload, answer):
+            if node is None and path.endswith("/progress"):
+                answer.pop("latest_accepted_result", None)
+
+        env.after_request = legacy_progress
+        assert task.run("camera_1", "jetson-b", "lab-v1", stop=Steps(2))["status"] == "waiting_for_result"
+        assert not env.stops
+        env.after_request = None
+        assert receive(13, kind="observation")["decision"] == "observed"
+        outcome = task.run("camera_1", "jetson-b", "lab-v1", stop=Steps())
+        assert outcome["status"] == "complete"
+        assert outcome["proof"]["event_id"] == accepted["event_id"]
+        assert outcome["proof"]["event_sequence"] == 12
         assert [node for node, _, _ in env.stops] == ["jetson-a"]
     finally:
         task.close()

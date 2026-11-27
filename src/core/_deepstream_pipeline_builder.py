@@ -208,9 +208,9 @@ def create_h264_encoder_elements(
     converter = make_element("nvvideoconvert", "h264-nvvidconv")
     rate = make_element("videorate", "h264-videorate")
     # mux의 0/1 프레임률로 인한 H.264 시간 헤더 오류를 출력 경로에서 보정한다.
-    # 프레임 반복은 100ms 이내 간격으로 제한하며, 출력 FPS는 AI 추론 FPS와 구분한다.
+    # 200ms 평균으로 대기·복제를 피하고 큰 PTS 전진의 FPS 영향도 빨리 해소한다.
     rate.set_property("drop-only", False)
-    rate.set_property("max-duplication-time", 100_000_000)
+    rate.set_property("average-period", 200_000_000)
     rate.set_property("skip-to-first", True)
     capsfilter = make_element("capsfilter", "h264-caps")
     encoder_name = os.environ.get("DS_H264_ENCODER", "nvv4l2h264enc").strip().lower()

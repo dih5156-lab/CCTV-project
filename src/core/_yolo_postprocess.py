@@ -145,15 +145,22 @@ def filter_yolo_candidates(
             )
         # 손상된 한 class score가 다른 정상 class 선택까지 막지 않도록 제외한다.
         finite_scores = np.where(np.isfinite(class_scores), class_scores, -np.inf)
-        class_ids = finite_scores.argmax(axis=1).astype(np.int32, copy=False)
-        confidences = finite_scores[np.arange(rows.shape[0]), class_ids]
+        if finite_scores.shape[1] == 2:
+            # 안전모 2클래스는 전치 배열의 argmax 복사 없이 비교하며 동점은 첫 클래스를 유지한다.
+            first, second = finite_scores[:, 0], finite_scores[:, 1]
+            class_ids = (second > first).astype(np.int32)
+            confidences = np.maximum(first, second)
+        else:
+            class_ids = finite_scores.argmax(axis=1).astype(np.int32, copy=False)
+            confidences = finite_scores[np.arange(rows.shape[0]), class_ids]
 
     mask = np.isfinite(confidences) & (confidences >= confidence_threshold)
     if class_ids_filter:
         if task == "pose":
             # Pose는 사람(0)만 출력하므로 모든 후보의 동일한 클래스 검사를 반복하지 않는다.
             mask &= 0 in class_ids_filter
-        else:
+        elif not set(range(class_scores.shape[1])).issubset(class_ids_filter):
+            # 전체 출력 클래스를 허용할 때는 매 ROI의 동일한 포함 검사를 생략한다.
             allowed_class_ids = np.fromiter(class_ids_filter, dtype=np.int32)
             mask &= np.isin(class_ids, allowed_class_ids)
 
@@ -232,18 +239,13 @@ def map_yolo_keypoints_to_frame(
     pad_x = (input_size - frame_width * gain) / 2.0
     pad_y = (input_size - frame_height * gain) / 2.0
 
-    mapped: List[List[float]] = []
-    for x_value, y_value, confidence in keypoints:
-        x = (float(x_value) - pad_x) / gain
-        y = (float(y_value) - pad_y) / gain
-        mapped.append(
-            [
-                float(max(0.0, min(frame_width - 1, x))),
-                float(max(0.0, min(frame_height - 1, y))),
-                float(confidence),
-            ]
-        )
-    return mapped
+    # 좌표별 Python 반복을 줄이며 float64 계산·NaN 경계 처리와 입력 보존을 유지한다.
+    if gain == 0.0 and keypoints.size:
+        raise ZeroDivisionError("float division by zero")
+    mapped = keypoints.astype(np.float64)
+    mapped[:, 0] = np.fmax(0.0, np.fmin(frame_width - 1, (mapped[:, 0] - pad_x) / gain))
+    mapped[:, 1] = np.fmax(0.0, np.fmin(frame_height - 1, (mapped[:, 1] - pad_y) / gain))
+    return mapped.tolist()
 
 
 def nms_detections(

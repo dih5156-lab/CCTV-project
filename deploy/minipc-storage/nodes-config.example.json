@@ -1,0 +1,15 @@
+{
+  "backend_origin": "https://controller.example.invalid:18443",
+  "ca_file": "/absolute/private/controller-ca.crt",
+  "backend_token_file": "/absolute/private/controller-reader.token",
+  "expected_nodes": [
+    "jetson-a",
+    "jetson-b",
+    "jetson-c",
+    "jetson-d"
+  ],
+  "camera_origins": {
+    "camera_101": null,
+    "camera_102": null
+  }
+}

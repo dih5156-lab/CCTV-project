@@ -75,6 +75,10 @@ def test_canonicalize_event_payload_preserves_supplied_event_id_for_legacy_shape
     )
 
     assert normalized["event_id"] == "uat-event-1"
+    assert normalized["record_kind"] == "detection"
+    summary = {"event_id": "uat-event-1", "type": "person", "record_kind": "rule_result"}
+    assert canonicalize_event_payload(summary)["record_kind"] == "rule_result"
+    assert "record_kind" not in canonicalize_event_payload({"type": "person"}, source="action-layer", source_type="action")
 
 
 @pytest.mark.parametrize(

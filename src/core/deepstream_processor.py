@@ -267,6 +267,8 @@ class DeepStreamProcessor(BaseProcessor):
         self._output_mode = os.environ.get("DS_OUTPUT_MODE", "fakesink").strip().lower()
         self._crop_pose_enabled = self._env_bool("DS_CROP_POSE_ENABLED", False)
         self._tensor_probe_warned = False
+        self._primary_detection_cache = {}
+        self._primary_detection_lock = threading.Lock()
         self._preview_enabled = self._env_bool("DS_PREVIEW_ENABLED", True)
         self._preview_camera_id: Optional[str] = None
         self._preview_max_fps = self._read_preview_max_fps()
@@ -488,6 +490,8 @@ class DeepStreamProcessor(BaseProcessor):
             violation_types={"head"},
             enabled=config.processing.cumulative_detection_enabled,
         )
+        # 첫 주기 정리 전에도 기존 이력 만료 시간을 적용한다.
+        self.violation_filter.cleanup(self._synthetic_track_timeout * 10)
 
     @staticmethod
     def _read_float_setting(env_name: str, config_value: Any, default: float) -> float:
@@ -918,6 +922,9 @@ class DeepStreamProcessor(BaseProcessor):
         worker = getattr(self, "_context_worker", None)
         reset_context = worker.reset_camera(camera_id) if worker is not None else nullcontext()
         with reset_context:
+            # 재연결 전의 계산을 새 프레임에 재사용하지 않는다. 다른 채널은 필요하면 다시 계산한다.
+            with self._primary_detection_lock:
+                self._primary_detection_cache.clear()
             self.track_manager.remove_camera(camera_id)
             self.violation_filter.purge(camera_id)
             self._debouncer.clear_camera(camera_id)
@@ -969,14 +976,9 @@ class DeepStreamProcessor(BaseProcessor):
             self._restart_pipeline_async(f"camera_retry:{camera_id}:fallback_restart")
 
     def start(self) -> None:
-        """DeepStream 파이프라인을 시작한다.
+        """파이프라인을 구성하고 공통 런타임과 낙상 보조 작업 스레드를 시작한다.
 
-        구현 순서:
-          1. Gst.init(None)
-          2. self._build_pipeline()
-          3. self._pipeline.set_state(Gst.State.PLAYING)
-          4. self._publish_thread 시작
-          5. GLib 메인 루프를 백그라운드 스레드에서 실행
+        시작 중 예외가 발생하면 stop()으로 정리한 뒤 예외를 다시 전달한다.
         """
         if getattr(self, "process_restart_reason", ""):
             raise RuntimeError("DeepStream process restart required after fatal inference error")
@@ -986,6 +988,8 @@ class DeepStreamProcessor(BaseProcessor):
         if self.running:
             return
 
+        with self._primary_detection_lock:
+            self._primary_detection_cache.clear()
         self.running = True
         self.stop_event.clear()
         # 재시작 전 프레임을 새 파이프라인의 정상 처리 근거로 사용하지 않는다.
@@ -1049,6 +1053,8 @@ class DeepStreamProcessor(BaseProcessor):
         if falldata_aux is not None:
             falldata_aux.close()
         self._pipeline = None
+        with self._primary_detection_lock:
+            self._primary_detection_cache.clear()
         self.event_publisher.disconnect()
         logger.info("DeepStreamProcessor 중지됨")
 
@@ -2142,7 +2148,10 @@ class DeepStreamProcessor(BaseProcessor):
             ),
         )
 
-    def _detections_from_tensor(self, tensor_meta: Any, frame_meta: Any) -> List[Dict[str, Any]]:
+    def _detections_from_tensor(
+        self, tensor_meta: Any, frame_meta: Any,
+        *, roi_size: Optional[Tuple[int, int]] = None,
+    ) -> List[Dict[str, Any]]:
         """nvinfer 텐서 메타를 후처리해 공통 탐지 dict 목록으로 변환한다."""
 
         gie_id = tensor_gie_id(tensor_meta, self._pose_gie_id)
@@ -2158,8 +2167,8 @@ class DeepStreamProcessor(BaseProcessor):
         if output is None:
             return []
 
-        # nvinfer 입력은 원본이 아니라 padding을 포함한 mux surface다.
-        frame_width, frame_height = ds_element_config.streammux_dimensions()
+        # 객체 SGIE는 부모 ROI, 프레임 PGIE는 padding을 포함한 mux surface로 복원한다.
+        frame_width, frame_height = roi_size or ds_element_config.streammux_dimensions()
 
         postprocess_started_at = time.perf_counter()
         input_size_env = (
@@ -2214,6 +2223,25 @@ class DeepStreamProcessor(BaseProcessor):
             height = max_height
         return x, y, width, height
 
+    def _primary_detection_key(self, tensor_meta: Any, frame_meta: Any) -> Optional[tuple]:
+        # pyds 래퍼는 단계마다 새로 생기므로 실제 텐서 버퍼와 프레임 식별값을 함께 대조한다.
+        layer = select_yolo_output(tensor_meta, pyds)
+        if layer is None:
+            return None
+        return (int(pyds.get_ptr(layer.buffer)), int(frame_meta.source_id), int(frame_meta.frame_num),
+                int(frame_meta.buf_pts), tensor_gie_id(tensor_meta, self._pose_gie_id))
+
+
+    def _consume_primary_detections(self, tensor_meta: Any, frame_meta: Any) -> List[Dict[str, Any]]:
+        key = self._primary_detection_key(tensor_meta, frame_meta)
+        with self._primary_detection_lock:
+            cached = self._primary_detection_cache.pop(key, None)
+        if cached is not None:
+            self._increment_stat("primary_postprocess_reused")
+            return cached
+        return self._detections_from_tensor(tensor_meta, frame_meta)
+
+
     def _inject_primary_person_object_meta(
         self, batch_meta: Any, frame_meta: Any, camera_name: str
     ) -> int:
@@ -2229,9 +2257,15 @@ class DeepStreamProcessor(BaseProcessor):
                     # Raw tensor(network-type=100)는 tracker의 탐지 완료 표시를 직접 연결한다.
                     frame_meta.bInferDone = True
                     self._increment_stat("primary_tensor_meta_count")
-                    detections = self._filter_detections_for_camera(
-                        self._detections_from_tensor(tensor_meta, frame_meta), camera_name
-                    )
+                    detections = self._detections_from_tensor(tensor_meta, frame_meta)
+                    # tracker/SGIE 뒤에서도 같은 텐서를 다시 해석하므로 계산한 Python 결과만 잠시 보관한다.
+                    key = self._primary_detection_key(tensor_meta, frame_meta)
+                    if key is not None:
+                        with self._primary_detection_lock:
+                            self._primary_detection_cache[key] = detections
+                            while len(self._primary_detection_cache) > 64:
+                                self._primary_detection_cache.pop(next(iter(self._primary_detection_cache)))
+                    detections = self._filter_detections_for_camera(detections, camera_name)
                     for detection in detections:
                         if self._event_type_for_label(str(detection.get("label", ""))) != EventType.PERSON:
                             continue
@@ -2300,27 +2334,103 @@ class DeepStreamProcessor(BaseProcessor):
         )
 
     def _emit_tensor_events(
-        self, batch_meta: Any, frame_meta: Any, camera_name: str
+        self, batch_meta: Any, frame_meta: Any, camera_name: str,
+        emit: Optional[Callable[[str, List[DetectionEvent]], None]] = None,
     ) -> int:
         """텐서 메타 기반 이벤트 생성/후처리를 수행하고 처리 건수를 반환한다."""
+        # 배치 처리 시 기본·보조 모델 출력을 같은 프레임에서 먼저 대조한다.
+        if emit is None:
+            emit = self._apply_existing_event_pipeline
         detected = emit_tensor_events(
             batch_meta=batch_meta,
             frame_meta=frame_meta,
             camera_name=camera_name,
             pyds_module=pyds,
-            detections_from_tensor=self._detections_from_tensor,
+            detections_from_tensor=self._consume_primary_detections,
             add_osd_overlays=self._add_osd_overlays,
-            apply_existing_event_pipeline=self._apply_existing_event_pipeline,
+            apply_existing_event_pipeline=emit,
             feature_flags_for_camera=self._feature_flags_for_camera,
             event_type_for_label=self._event_type_for_label,
             object_meta_events_for_frame=self._object_meta_events_from_frame,
         )
         if self._crop_pose_enabled:
-            detected += self._emit_crop_pose_events(batch_meta, frame_meta, camera_name)
+            detected += self._emit_crop_pose_events(batch_meta, frame_meta, camera_name, emit)
+        detected += self._emit_helmet_object_events(batch_meta, frame_meta, camera_name, emit)
         return detected
 
+    def _emit_helmet_object_events(
+        self, batch_meta: Any, frame_meta: Any, camera_name: str,
+        emit: Optional[Callable[[str, List[DetectionEvent]], None]] = None,
+    ) -> int:
+        """안전모 객체 SGIE 출력을 부모 ROI에서 mux 좌표로 복원해 전달한다."""
+        if not self._feature_flags_for_camera(camera_name).get("use_helmet"):
+            return 0
+        detections: List[Dict[str, Any]] = []
+        frame_width, frame_height = ds_element_config.streammux_dimensions()
+        l_obj = getattr(frame_meta, "obj_meta_list", None)
+        while l_obj is not None:
+            try:
+                obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
+            except StopIteration:
+                break
+            rect = obj_meta.rect_params
+            roi_size = (int(round(float(rect.width))), int(round(float(rect.height))))
+            l_user = getattr(obj_meta, "obj_user_meta_list", None)
+            while l_user is not None and min(roi_size) > 0:
+                try:
+                    user_meta = pyds.NvDsUserMeta.cast(l_user.data)
+                except StopIteration:
+                    break
+                if user_meta.base_meta.meta_type == pyds.NVDSINFER_TENSOR_OUTPUT_META:
+                    tensor = pyds.NvDsInferTensorMeta.cast(user_meta.user_meta_data)
+                    # 명시적인 helmet GIE만 처리해 pose·속성 텐서를 중복 해석하지 않는다.
+                    if tensor_gie_id(tensor, -1) == self._helmet_gie_id:
+                        for detection in self._detections_from_tensor(
+                            tensor, frame_meta, roi_size=roi_size
+                        ):
+                            x, y, width, height = detection["box"]
+                            x += int(round(float(rect.left)))
+                            y += int(round(float(rect.top)))
+                            right, bottom = min(frame_width, x + width), min(frame_height, y + height)
+                            x, y = max(0, x), max(0, y)
+                            if right <= x or bottom <= y:
+                                continue
+                            object_id = int(getattr(obj_meta, "object_id", -1))
+                            detection = dict(detection)
+                            detection.update(
+                                box=(x, y, right - x, bottom - y),
+                                frame_width=frame_width, frame_height=frame_height,
+                                object_id=(None if object_id < 0 or object_id == 0xFFFFFFFFFFFFFFFF
+                                           else object_id),
+                            )
+                            detections.append(detection)
+                try:
+                    l_user = l_user.next
+                except StopIteration:
+                    break
+            try:
+                l_obj = l_obj.next
+            except StopIteration:
+                break
+        detections = self._filter_detections_for_camera(detections, camera_name)
+        events = detections_to_events(
+            detections, camera_name=camera_name,
+            source_id=int(frame_meta.source_id), frame_num=int(frame_meta.frame_num),
+            timestamp_factory=time.time, frame_width=frame_width, frame_height=frame_height,
+            event_type_for_label=self._event_type_for_label,
+        )
+        if events:
+            for event in events:
+                event.metadata["frame_identity"] = read_frame_identity(frame_meta, camera_name)
+            self._add_osd_overlays(batch_meta, frame_meta, detections)
+            if emit is None:
+                emit = self._apply_existing_event_pipeline
+            emit(camera_name, events)
+        return len(events)
+
     def _emit_crop_pose_events(
-        self, batch_meta: Any, frame_meta: Any, camera_name: str
+        self, batch_meta: Any, frame_meta: Any, camera_name: str,
+        emit: Optional[Callable[[str, List[DetectionEvent]], None]] = None,
     ) -> int:
         """사람 객체의 SGIE tensor에서 pose를 복원해 낙상 이벤트를 만든다.
 
@@ -2477,7 +2587,9 @@ class DeepStreamProcessor(BaseProcessor):
                     for event in events
                 ],
             )
-            self._apply_existing_event_pipeline(camera_name, events)
+            if emit is None:
+                emit = self._apply_existing_event_pipeline
+            emit(camera_name, events)
         return sum(1 for event in events if event.event_type != EventType.FALL_DETECTED)
 
     def _object_meta_events_from_frame(
@@ -2741,20 +2853,9 @@ class DeepStreamProcessor(BaseProcessor):
             self._main_loop.quit()
 
     def _on_bus_message(self, bus: Any, message: Any) -> bool:
-        """GLib 메인 루프 버스 메시지 핸들러.
+        """버스 메시지의 로그·소스 복구·종료 처리를 공통 핸들러에 위임한다.
 
-        Args:
-            bus: Gst.Bus 인스턴스
-            message: Gst.Message 인스턴스
-
-        Returns:
-            True 를 반환해야 GLib 이 핸들러를 계속 호출함
-
-        구현 체크리스트:
-          [ ] Gst.MessageType.EOS → self._main_loop.quit()
-          [ ] Gst.MessageType.ERROR → err, debug 파싱 후 로그 → quit()
-          [ ] Gst.MessageType.WARNING → 경고 로그만
-          [ ] 카메라별 EOS(소스 종료) → enqueue_camera_retry() 호출
+        재시작·종료·통계 콜백을 전달하고 공통 핸들러의 반환값을 유지한다.
         """
         return handle_bus_message(
             cameras=self._cameras,

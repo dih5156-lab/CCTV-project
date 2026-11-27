@@ -1,0 +1,12 @@
+[Unit]
+Description=CCTV MiniPC 30-day Archive Retention Pruner
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# 운영 적용 시 User/Group 및 경로를 해당 미니PC 전용 계정에 맞춰 수정한다.
+# 기본은 CCTV-Data와 CCTV-Owner-Archive 모두 30일 경과 묶음을 정리하며 0600 삭제 로그를 남긴다.
+ExecStart=/usr/bin/python3 -B %h/CCTV-Storage/prune_archive.py --days 30 --owner-archive --apply
+UMask=0077
+Nice=10
+IOSchedulingClass=idle

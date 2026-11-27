@@ -1,0 +1,84 @@
+/* 실제 관제 스크립트가 보관 모드에서 운영 API·저장소·타이머를 쓰지 않는지 확인한다. */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const html = fs.readFileSync(path.join(__dirname, '../deploy/minipc-storage/public-demo.html'), 'utf8');
+const source = html.split('<script>')[1].split('</script>')[0];
+
+class Element {
+  constructor(id, classes = [], tab = '') {
+    this.id = id; this.classes = new Set(classes); this.dataset = {tab}; this.events = {};
+    this.attributes = {}; this.textContent = ''; this.disabled = false;
+    this.classList = {
+      contains: name => this.classes.has(name),
+      add: name => this.classes.add(name),
+      remove: name => this.classes.delete(name),
+      toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name),
+    };
+  }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  addEventListener(name, callback) { this.events[name] = callback; }
+}
+
+function setup(nodesEnabled = false) {
+  const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(match => [match[1], new Element(match[1])]));
+  const nav = [...html.matchAll(/data-tab="([^"]+)"/g)].map(match => new Element('', [], match[1]));
+  const tabs = [...elements.values()].filter(element => element.id.startsWith('tab-'));
+  const forbidden = () => { throw Error('운영 요청·브라우저 저장·타이머 금지'); };
+  const context = {
+    document: {
+      body: new Element('body', ['archive-only']),
+      getElementById: id => { assert(elements.has(id), 'missing ID: ' + id); return elements.get(id); },
+      querySelectorAll: selector => {
+        if (selector === '.tab') return tabs;
+        if (selector === '#nav button' || selector === '.nav button') return nav;
+        throw Error('unexpected query: ' + selector);
+      },
+    },
+    window: {}, fetch: forbidden, setInterval: forbidden, setTimeout: forbidden,
+    localStorage: new Proxy({}, {get: forbidden}), sessionStorage: new Proxy({}, {get: forbidden}),
+  };
+  context.document.body.dataset.nodeStatus = nodesEnabled ? 'enabled' : undefined;
+  // 동적 모듈 본체는 별도 시험하고 여기서는 메뉴 권한과 운영 요청 차단만 확인한다.
+  const executable = source.replace("import('/node-status.mjs').then(m => m.mountNodeStatus(document))", 'Promise.resolve()');
+  vm.runInNewContext(executable, context);
+  return {context, elements, nav, tabs};
+}
+
+test('기존 화면의 보관 메뉴만 활성화하고 iframe에 비밀 없는 동일 출처 경로를 연다', () => {
+  const {elements, nav, tabs} = setup();
+  assert.equal(elements.get('archive-frame').src, '/archive');
+  assert.equal(elements.get('page-title').textContent, '보관 사건');
+  assert.equal(elements.get('side-status').textContent, '보관 조회 전용');
+  assert.match(elements.get('page-desc').textContent, /아직 연결하지/);
+  assert.deepEqual(tabs.filter(tab => tab.classList.contains('active')).map(tab => tab.id), ['tab-archive']);
+  for (const button of nav) {
+    assert.equal(button.disabled, button.dataset.tab !== 'archive');
+    assert.equal(button.attributes['aria-selected'], button.dataset.tab === 'archive' ? 'true' : 'false');
+  }
+  assert.match(html, /id="archive-frame" title="[^"]+" referrerpolicy="no-referrer"/);
+});
+
+test('메뉴·갱신 경로로 라이브나 시연 이벤트를 불러오지 않는다', async () => {
+  const {context, elements, nav} = setup();
+  for (const name of ['live', 'events', 'control', 'cameras', 'system']) context.switchTab(name);
+  await context.refreshAll();
+  assert.equal(elements.get('page-title').textContent, '보관 사건');
+  nav.find(button => button.dataset.tab === 'archive').events.click();
+  assert.equal(elements.get('page-title').textContent, '보관 사건');
+  assert.equal(vm.runInNewContext('state.events.length + state.demoEvents.length', context), 0);
+});
+
+
+test('노드 설정이 있을 때만 시스템 메뉴를 열고 다른 운영 메뉴는 차단한다', () => {
+  const {context, nav, elements} = setup(true);
+  const system = nav.find(button => button.dataset.tab === 'system');
+  assert.equal(system.disabled, false);
+  system.events.click();
+  assert.equal(elements.get('tab-system').classList.contains('active'), true);
+  for (const name of ['live', 'events', 'control', 'cameras']) context.switchTab(name);
+  assert.equal(elements.get('tab-system').classList.contains('active'), true);
+  assert.equal(nav.find(button => button.dataset.tab === 'live').disabled, true);
+});

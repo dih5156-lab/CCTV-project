@@ -1,0 +1,24 @@
+[Unit]
+Description=CCTV Edge Orchestration Stack (%i)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=sawwave
+Group=sawwave
+SupplementaryGroups=docker
+WorkingDirectory=/home/sawwave/product-acd-handoff-v1
+ExecStart=/usr/bin/python3 -B /home/sawwave/product-acd-handoff-v1/serve.py --node %i --continuous --minipc-storage /home/sawwave/product-acd-minipc-sender-01/minipc-template.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+TimeoutStartSec=120
+TimeoutStopSec=240
+KillSignal=SIGTERM
+KillMode=mixed
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

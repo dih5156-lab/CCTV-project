@@ -269,6 +269,30 @@ def test_rtsp_cadence_changes_do_not_turn_seating_into_alarm(index):
                     assert not debouncer.should_send("cam", "fall_detected", candidate.object_id, candidate)
 
 
+@pytest.mark.parametrize("clip_id", ["0", "19"])
+def test_tracker_only_frames_do_not_change_pose_transition_evidence(clips, clip_id):
+    results = []
+    for insert_tracker in (False, True):
+        processor = object.__new__(DeepStreamProcessor)
+        processor._fall_detector = FallDetector(enable_folded_pose=True)
+        processor._write_fall_near_miss_review_records = lambda *_: None
+        observed = []
+        for row in clips[clip_id]["poses"]:
+            events = [event(row)]
+            processor._observe_prepared_pose_events("cam", events)
+            observed.append(any(e.event_type == EventType.FALL_DETECTED for e in events))
+            if insert_tracker:
+                # 새 PTS의 추적 bbox만으로 자세 증거를 추가하거나 정상 자세로 초기화하지 않는다.
+                tracker = event(row, offset=1 / 30)
+                tracker.keypoints = None
+                tracker_events = [tracker]
+                processor._observe_prepared_pose_events("cam", tracker_events)
+                assert tracker_events == [tracker]
+        results.append(observed)
+    assert results[0] == results[1]
+    assert any(results[0]) == (clip_id == "0")
+
+
 @pytest.mark.parametrize("frame", [0, 60, 108])
 def test_cleaning_with_supported_legs_is_not_a_static_fall(clips, frame):
     model = FallDetector(angle_horizontal=55, angle_inverted=125, bbox_aspect_ratio=1.35,
@@ -304,3 +328,32 @@ def test_supported_bend_keeps_scale_and_translation_invariance(clips, scale):
     score = FallDetector()._score_fall(kpts, round(row["bbox"][2] * scale),
                                      round(row["bbox"][3] * scale), bbox_y=round(row["bbox"][1] * scale) + 100)
     assert "supported_bend" in score.reasons and score.score < 3.0
+
+
+def test_ten_hz_interval2_preserves_fall_detection_and_seating_suppression(clips):
+    """30FPS 실시간 입력 대비 30/10(DS_PRIMARY_INTERVAL=2, 10Hz) 추론 주기에서도 낙상 미탐·착석 오탐이 없음을 확인한다."""
+    for negative in ("19", "rtsp_seating"):
+        detector = FallDetector(enable_folded_pose=True)
+        by_frame = {row["frame_index"]: row for row in clips[negative]["poses"]}
+        for frame in range(min(by_frame), max(by_frame) + 1, 3):
+            picked = frame if frame in by_frame else (frame - 1 if (frame - 1) in by_frame else frame + 1)
+            if picked not in by_frame:
+                continue
+            row = copy.deepcopy(by_frame[picked])
+            row["pts_ns"] = round((frame / 30) * 1e9)
+            assert not detector.observe_floor_transition("cam", event(row))
+
+    for positive in ("development16", "14", "6", "72", "0", "22", "26", "46", "56", "74"):
+        detector = FallDetector(enable_folded_pose=True)
+        by_frame = {row["frame_index"]: row for row in clips[positive]["poses"]}
+        detected = False
+        for frame in range(0, max(by_frame) + 1, 3):
+            picked = frame if frame in by_frame else (frame - 1 if (frame - 1) in by_frame else frame + 1)
+            if picked not in by_frame:
+                continue
+            row = copy.deepcopy(by_frame[picked])
+            row["pts_ns"] = round((frame / 30) * 1e9)
+            if (detector.observe_floor_transition("cam", event(row))
+                    or detector.detect_keypoints(row["keypoints"], row["bbox"][2], row["bbox"][3], bbox_y=row["bbox"][1])):
+                detected = True
+        assert detected, f"10Hz fall regression on clip {positive}"

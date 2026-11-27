@@ -1,0 +1,26 @@
+{
+  "camera_id": "camera_1",
+  "manifests": {
+    "jetson-a": "product-a-manifest-v1",
+    "jetson-b": "product-b-manifest-v1",
+    "jetson-c": "product-c-manifest-v1",
+    "jetson-d": "product-d-manifest-v1"
+  },
+  "overload_percent": {
+    "cpu_percent": 85,
+    "gpu_percent": 90,
+    "memory_percent": 85
+  },
+  "available_percent": {
+    "cpu_percent": 60,
+    "gpu_percent": 60,
+    "memory_percent": 70
+  },
+  "sustain_seconds": 15,
+  "min_samples": 3,
+  "max_report_age_seconds": 5,
+  "cooldown_seconds": 60,
+  "poll_seconds": 1,
+  "handoff_timeout_seconds": 60,
+  "minimum_inference_fps": 12
+}

@@ -348,32 +348,38 @@ class EdgeOwnershipStore:
         """현재 활성화 경계의 최근 저장 사실만 공개하며 영상 본문은 내보내지 않는다."""
         with self.lock:
             current = self.camera(camera_id)
+            owner = current["active"]
+            # 새 담당의 연속 인계 전에 직전 실행의 정지 관측을 대조할 식별자만 공개한다.
+            previous = self._assignment(owner["expected_id"]) if owner and owner["expected_id"] else None
+            current["previous_assignment"] = {
+                key: previous[key] for key in (
+                    "assignment_id", "node_id", "camera_id", "manifest_id",
+                    "epoch", "supervisor_boot_id",
+                )
+            } if previous else None
             current["latest_result"] = None
+            current["latest_accepted_result"] = None
             if not current["accepting_results"]:
                 return current
             owner = current["active"]
             now = self.clock()
-            row = self.db.execute(
-                """SELECT * FROM results
+            # 화면용 최근 관측과 이전 담당을 정지할 승인 사건은 같은 활성화 경계에서 따로 고른다.
+            query = """SELECT * FROM results
                 WHERE assignment_id=? AND session_id=? AND activation_id=?
                   AND node_id=? AND event_sequence>? AND received_at>=?
                   AND received_at>? AND expires_at>?
-                  AND decision IN ('accepted','observed')
-                ORDER BY event_sequence DESC LIMIT 1""",
-                (
-                    owner["assignment_id"],
-                    owner["session_id"],
-                    owner["activation_id"],
-                    owner["node_id"],
-                    owner["sequence_floor"],
-                    owner["activated_at"],
-                    now - self.stale_after,
-                    now,
-                ),
-            ).fetchone()
-            if row is not None:
+                  AND decision=?
+                ORDER BY event_sequence DESC LIMIT 1"""
+            boundary = (
+                owner["assignment_id"], owner["session_id"], owner["activation_id"], owner["node_id"],
+                owner["sequence_floor"], owner["activated_at"], now - self.stale_after, now,
+            )
+            for decision in ("accepted", "observed"):
+                row = self.db.execute(query, (*boundary, decision)).fetchone()
+                if row is None:
+                    continue
                 edge = json.loads(row["body"])["edge"]
-                current["latest_result"] = {
+                proof = {
                     "event_id": row["event_id"],
                     "sha256": row["sha256"],
                     "kind": row["kind"],
@@ -385,6 +391,11 @@ class EdgeOwnershipStore:
                     "capture_to_receive_seconds": row["received_at"]
                     - _sample_time(edge["captured_at"]),
                 }
+                if decision == "accepted" and row["reason"] == "current_owner" and row["kind"] == "event":
+                    current["latest_accepted_result"] = dict(proof, decision=decision, reason=row["reason"])
+                latest = current["latest_result"]
+                if latest is None or proof["event_sequence"] > latest["event_sequence"]:
+                    current["latest_result"] = proof
             return current
 
     def view(self, camera_id):
@@ -653,15 +664,17 @@ class EdgeOwnershipStore:
                         and self.started_at <= captured <= self.clock()
                         and self.clock() - captured < self.stale_after
                     ):
-                        self.db.execute(
-                            "UPDATE assignments SET session_id=?,sample_id=?,sample_at=? WHERE assignment_id=?",
-                            (
-                                edge["session_id"],
-                                event_id,
-                                self.clock(),
-                                edge["assignment_id"],
-                            ),
-                        )
+                        # 활성화 확인 뒤의 관측은 결과에만 저장해 채널 간 공통 담당권 경합을 막는다.
+                        if assignment["state"] == "preparing" or assignment["verified_run"] != self.boot_id:
+                            self.db.execute(
+                                "UPDATE assignments SET session_id=?,sample_id=?,sample_at=? WHERE assignment_id=?",
+                                (
+                                    edge["session_id"],
+                                    event_id,
+                                    self.clock(),
+                                    edge["assignment_id"],
+                                ),
+                            )
                         decision, reason = "observed", "preparation_sample"
                 except RegistryError:
                     pass

@@ -9,7 +9,7 @@ from src.core._deepstream_pipeline_builder import (
 
 @pytest.mark.parametrize("encoder_name", ["nvv4l2h264enc", "x264enc"])
 @pytest.mark.parametrize("configured_fps,expected_fps", [(None, 30), (15, 15), (0, 1), (-5, 1)])
-def test_h264_output_negotiates_positive_rate_with_bounded_resampling(
+def test_h264_output_negotiates_positive_rate_without_duplicate_wait(
     monkeypatch, encoder_name, configured_fps, expected_fps
 ):
     import os
@@ -41,7 +41,7 @@ def test_h264_output_negotiates_positive_rate_with_bounded_resampling(
     assert rate_index < kinds.index(encoder_name)
     rate = elements[rate_index]
     assert rate.properties["drop-only"] is False
-    assert rate.properties["max-duplication-time"] == 100_000_000
+    assert rate.properties["average-period"] == 200_000_000
     assert rate.properties["skip-to-first"] is True
     caps = elements[rate_index + 1].properties["caps"]
     assert f"framerate={expected_fps}/1" in caps
@@ -374,5 +374,82 @@ def test_shutdown_does_not_reactivate_stopped_rtsp_bin():
         assert not sink.is_locked_state()
         assert pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.SUCCESS
         assert sink.get_state(0).state == Gst.State.PLAYING
+    finally:
+        pipeline.set_state(Gst.State.NULL)
+
+
+@pytest.mark.parametrize("input_fps", [0, 30])
+def test_live_videorate_forwards_frame_without_waiting_for_next(monkeypatch, input_fps):
+    import threading
+    from types import SimpleNamespace
+
+    gi = pytest.importorskip("gi")
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst
+
+    from src.core._deepstream_pipeline_builder import create_h264_encoder_elements
+
+    Gst.init(None)
+    monkeypatch.setenv("DS_H264_ENCODER", "nvv4l2h264enc")
+    # 실제 제품 설정으로 만든 videorate만 CPU 파이프라인에 넣어 대기 회귀를 검증한다.
+    def make_element(kind, name):
+        if kind == "videorate":
+            return Gst.ElementFactory.make(kind, name)
+        return SimpleNamespace(set_property=lambda *_args: None)
+
+    elements = create_h264_encoder_elements(
+        make_element=make_element, env_int=lambda key, default: 25 if key == "DS_H264_FPS" else default,
+        set_optional_property=lambda *_args: None, gst_module=Gst,
+    )
+    rate = elements[1]
+    assert rate is not None
+    pipeline = Gst.Pipeline.new(None)
+    source = Gst.ElementFactory.make("appsrc", None)
+    capsfilter = Gst.ElementFactory.make("capsfilter", None)
+    sink = Gst.ElementFactory.make("fakesink", None)
+    source.set_property("is-live", True)
+    source.set_property("format", Gst.Format.TIME)
+    source.set_property("caps", Gst.Caps.from_string(f"video/x-raw,format=GRAY8,width=8,height=8,framerate={input_fps}/1"))
+    capsfilter.set_property("caps", Gst.Caps.from_string("video/x-raw,framerate=25/1"))
+    sink.set_property("signal-handoffs", True)
+    sink.set_property("sync", False)
+    sink.set_property("async", False)
+    received = threading.Event()
+    timestamps = []
+
+    def observe(_sink, buffer, _pad):
+        timestamps.append(buffer.pts)
+        received.set()
+
+    sink.connect("handoff", observe)
+    for element in (source, rate, capsfilter, sink):
+        pipeline.add(element)
+    assert source.link(rate) and rate.link(capsfilter) and capsfilter.link(sink)
+    try:
+        assert pipeline.set_state(Gst.State.PLAYING) != Gst.StateChangeReturn.FAILURE
+        for pts in (Gst.SECOND, Gst.SECOND * 2):
+            received.clear()
+            buffer = Gst.Buffer.new_allocate(None, 64, None)
+            buffer.pts, buffer.duration = pts, Gst.SECOND // 30
+            assert source.emit("push-buffer", buffer) == Gst.FlowReturn.OK
+            assert received.wait(1), "다음 프레임이 없어도 현재 프레임을 전달해야 한다"
+            assert timestamps[-1] == pts
+        assert timestamps == [Gst.SECOND, Gst.SECOND * 2]
+        # 30FPS 입력을 계속 보내도 복제 없이 평균 25FPS 근처로 제한해야 한다.
+        start_pts = Gst.SECOND * 40_003
+        supplied = {start_pts + index * Gst.SECOND // 30 for index in range(300)}
+        for pts in sorted(supplied):
+            buffer = Gst.Buffer.new_allocate(None, 64, None)
+            buffer.pts, buffer.duration = pts, Gst.SECOND // 30
+            assert source.emit("push-buffer", buffer) == Gst.FlowReturn.OK
+        source.emit("end-of-stream")
+        message = pipeline.get_bus().timed_pop_filtered(3 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+        assert message is not None and message.type == Gst.MessageType.EOS
+        sustained = timestamps[2:]
+        # RTSP 재동기화의 큰 PTS 전진도 마지막 5초 FPS에 남으면 안 된다.
+        steady = [pts for pts in sustained if pts >= start_pts + 5 * Gst.SECOND]
+        assert 120 <= len(steady) <= 130
+        assert len(sustained) == len(set(sustained))
+        assert set(sustained).issubset(supplied)
     finally:
         pipeline.set_state(Gst.State.NULL)

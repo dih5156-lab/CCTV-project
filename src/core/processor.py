@@ -205,6 +205,8 @@ class VideoProcessor(BaseProcessor):
             enabled=config.processing.cumulative_detection_enabled,
         )
         self._history_timeout = max(10.0, self.track_manager.track_timeout * 10)
+        # 첫 주기 정리 전에도 기존 이력 만료 시간을 적용한다.
+        self.violation_filter.cleanup(self._history_timeout)
 
         # ── Zone / Dataset ────────────────────────────────────────────
         self.zone_manager: Optional[ZoneManager] = None

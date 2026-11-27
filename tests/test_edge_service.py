@@ -135,6 +135,8 @@ def test_lifecycle_receipt_is_not_readiness_and_stop_restart(supervisor):
     supervisor.submit("camera_1", command(supervisor, state="stopped"))
     assert not supervisor.snapshot()["service"]["ready"]
     supervisor.tick()
+    assert supervisor.inference_observation is None
+    assert supervisor.inference_counter is None
     assert (
         child.poll() is not None
         and supervisor.snapshot()["service"]["status"] == "stopped"
@@ -260,11 +262,17 @@ def test_running_service_gets_a_new_recovery_window(supervisor, monkeypatch, rec
     supervisor.tick()
     assert child.poll() is None
     assert not supervisor.snapshot()["service"]["ready"]
+    assert supervisor.inference_observation is None
+    assert supervisor.inference_counter is None
     now[0] += 2.9
     supervisor.tick()
     assert child.poll() is None
     if recover:
-        monkeypatch.setattr(supervisor, "_observe", observe)
+        def recovering_observe():
+            # FPS는 실제 경과 구간이 필요하므로 복구 표본 사이의 단조시계도 진행시킨다.
+            now[0] += 0.01 if supervisor.last_sample is None else 0.1
+            observe()
+        monkeypatch.setattr(supervisor, "_observe", recovering_observe)
         ready(supervisor)
         assert supervisor.process is child
         now[0] += 20
@@ -780,3 +788,151 @@ def test_cli_tls_service_assignment_agent_and_shutdown(setup):
             service.stderr.close()
             server.shutdown()
             thread.join(timeout=3)
+
+
+def test_primary_measurement_updates_even_when_secondary_stalls(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    counts = {"primary": 10, "helmet": 10}
+    service = SimpleNamespace(
+        manifest=SimpleNamespace(port=1, data={"camera_id": "camera_1", "stale_after_seconds": 10,
+            "models": [{"metric_name": name, "allow_empty": name == "helmet"} for name in counts]}),
+        session_id="session-1", counters=None, last_sample=None, last_progress=None,
+        clock=lambda: clock.now, inference_sequence=0,
+    )
+
+    def metrics(_):
+        values = {("cctv_edge_service_info", (("backend", "deepstream"), ("session_id", "session-1"))): 1}
+        for name, count in counts.items():
+            labels = (("camera_id", "camera_1"), ("model", name))
+            values[("cctv_model_enabled", (("model", name),))] = 1
+            values[("cctv_model_unique_id_conflict", (("model", name),))] = 0
+            values[("cctv_model_frames_tensor_output_total", labels)] = count
+            values[("cctv_model_frames_no_objects_total", labels)] = 0
+            values[("cctv_model_last_frame_age_seconds", labels)] = 0
+        return values
+
+    monkeypatch.setattr("src.services.edge_service._read_metrics", metrics)
+    EdgeServiceSupervisor._observe(service)
+    assert service.inference_observation is None
+    clock.now = 0.004
+    EdgeServiceSupervisor._observe(service)
+    assert service.inference_observation is None
+    # 최초 준비 판정은 추론 프레임 증가가 확인되면 0.5초 이상 창에서 1회 즉시 산출하고 즉시 표본 신호를 낸다.
+    clock.now = 0.3
+    counts.update(primary=12, helmet=12)
+    EdgeServiceSupervisor._observe(service)
+    assert service.inference_observation is None
+    clock.now = 1
+    counts.update(primary=25, helmet=25)
+    EdgeServiceSupervisor._observe(service)
+    assert service.fps == 15 and service.observe_now is True
+    completed = dict(service.inference_observation)
+    assert completed["sequence"] == 1 and completed["frames"] == 15
+    # 이후 평시 측정은 기존 2초 누적 창을 유지한다.
+    service.observe_now = False
+    clock.now = 2
+    counts.update(primary=40, helmet=40)
+    EdgeServiceSupervisor._observe(service)
+    assert service.inference_observation == completed and service.observe_now is False
+    clock.now = 2.999
+    counts["primary"] = 41
+    EdgeServiceSupervisor._observe(service)
+    assert service.inference_observation == completed
+    clock.now = 3
+    counts["primary"] = 49
+    EdgeServiceSupervisor._observe(service)
+    assert service.fps == 12
+    assert service.inference_observation["frames"] == 24
+    assert service.inference_observation["sequence"] == 2
+    assert service.observe_now is False
+    clock.now = 5
+    EdgeServiceSupervisor._observe(service)
+    assert service.fps == 0
+    assert service.inference_observation["frames"] == 0
+    assert service.inference_observation["sequence"] == 3
+    clock.now = 8
+    counts["primary"] = 79
+    EdgeServiceSupervisor._observe(service)
+    assert service.inference_observation["elapsed_seconds"] == 3
+    assert service.fps == 10
+
+
+def test_zero_window_is_measured_without_invalidating_recent_readiness(supervisor):
+    supervisor.submit("camera_1", command(supervisor))
+    ready(supervisor)
+    service = supervisor.snapshot()["service"]
+    observation = dict(service["inference_observation"], frames=0)
+    service.update(inference_fps=0, inference_observation=observation)
+    validate_service_status(service, time.time())
+    for field, value, error in (
+        ("elapsed_seconds", 0, "invalid_inference_window"),
+        ("sequence", True, "invalid_inference_sequence"),
+        ("frames", float("nan"), "invalid_number"),
+        ("frames", 1, "inconsistent_inference_observation"),
+        ("sampled_at", "2099-01-01T00:00:00+00:00", "future_inference_observation"),
+        ("object_frames", -1, "invalid_number"),
+        ("object_frames", True, "invalid_number"),
+        ("object_frames", float("nan"), "invalid_number"),
+    ):
+        service["inference_observation"] = dict(observation, **{field: value})
+        with pytest.raises(RegistryError, match=error):
+            validate_service_status(service, time.time())
+
+
+def test_secondary_allow_empty_object_frames_distinguishes_busy_from_empty(monkeypatch):
+    """유휴 채널(no_objects만 증가)과 객체 검출 채널(tensor_output 증가)이 object_frames로 구분되는지 검증한다."""
+    clock = SimpleNamespace(now=0.0)
+    state = {"primary_tensor": 10, "helmet_tensor": 5, "helmet_empty": 5}
+    service = SimpleNamespace(
+        manifest=SimpleNamespace(
+            port=1,
+            data={
+                "camera_id": "camera_1",
+                "stale_after_seconds": 10,
+                "models": [
+                    {"metric_name": "primary", "allow_empty": False},
+                    {"metric_name": "helmet", "allow_empty": True},
+                ],
+            },
+        ),
+        session_id="session-1",
+        counters=None,
+        object_counter=None,
+        last_sample=None,
+        last_progress=None,
+        clock=lambda: clock.now,
+        inference_sequence=0,
+    )
+
+    def metrics(_):
+        return {
+            ("cctv_edge_service_info", (("backend", "deepstream"), ("session_id", "session-1"))): 1,
+            ("cctv_model_enabled", (("model", "primary"),)): 1,
+            ("cctv_model_unique_id_conflict", (("model", "primary"),)): 0,
+            ("cctv_model_frames_tensor_output_total", (("camera_id", "camera_1"), ("model", "primary"))): state["primary_tensor"],
+            ("cctv_model_last_frame_age_seconds", (("camera_id", "camera_1"), ("model", "primary"))): 0,
+            ("cctv_model_enabled", (("model", "helmet"),)): 1,
+            ("cctv_model_unique_id_conflict", (("model", "helmet"),)): 0,
+            ("cctv_model_frames_tensor_output_total", (("camera_id", "camera_1"), ("model", "helmet"))): state["helmet_tensor"],
+            ("cctv_model_frames_no_objects_total", (("camera_id", "camera_1"), ("model", "helmet"))): state["helmet_empty"],
+            ("cctv_model_last_frame_age_seconds", (("camera_id", "camera_1"), ("model", "helmet"))): 0,
+        }
+
+    monkeypatch.setattr("src.services.edge_service._read_metrics", metrics)
+    EdgeServiceSupervisor._observe(service)
+    assert service.inference_observation is None
+    # 2초 동안 객체가 전혀 없는 경우: no_objects만 20 증가하고 tensor_output은 그대로이므로 object_frames == 0
+    clock.now = 2.0
+    state["primary_tensor"] += 20
+    state["helmet_empty"] += 20
+    EdgeServiceSupervisor._observe(service)
+    assert service.inference_observation["frames"] == 20
+    assert service.inference_observation["object_frames"] == 0
+    # 다음 2초 동안 객체가 검출된 경우: helmet tensor_output이 18 증가하므로 object_frames == 18
+    clock.now = 4.0
+    state["primary_tensor"] += 20
+    state["helmet_tensor"] += 18
+    state["helmet_empty"] += 2
+    EdgeServiceSupervisor._observe(service)
+    assert service.inference_observation["frames"] == 20
+    assert service.inference_observation["object_frames"] == 18

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import math
 import re
 import secrets
 import sqlite3
@@ -85,6 +86,25 @@ def validate_service_status(service, now):
             _identifier(activation["activation_id"])
             if type(activation["sequence_floor"]) is not int or not 0 <= activation["sequence_floor"] < 2**63:
                 raise RegistryError(400, "invalid_activation_boundary")
+    observation = service.get("inference_observation") if isinstance(service, dict) else None
+    if isinstance(service, dict) and "inference_observation" in service:
+        expected.add("inference_observation")
+        if observation is not None:
+            # 기존 4필드 보고와 호환을 유지하면서, 다채널 폴에서 객체 검출 부하 원인을 식별하기 위한 선택형 object_frames를 함께 검증한다.
+            obs_fields = {"sequence", "sampled_at", "elapsed_seconds", "frames"}
+            if isinstance(observation, dict) and "object_frames" in observation:
+                obs_fields.add("object_frames")
+            _fields(observation, obs_fields)
+            if type(observation["sequence"]) is not int or not 0 < observation["sequence"] < 2**63:
+                raise RegistryError(400, "invalid_inference_sequence")
+            _number(observation["elapsed_seconds"])
+            _number(observation["frames"])
+            if "object_frames" in observation:
+                _number(observation["object_frames"])
+            if observation["elapsed_seconds"] <= 0:
+                raise RegistryError(400, "invalid_inference_window")
+            if _sample_time(observation["sampled_at"]) > now + 5:
+                raise RegistryError(400, "future_inference_observation")
     _fields(service, expected)
     for name in ("service_id", "camera_id", "manifest_id", "supervisor_boot_id"):
         _identifier(service[name])
@@ -104,6 +124,11 @@ def validate_service_status(service, now):
     _number(service["uptime_seconds"])
     if service["inference_fps"] is not None:
         _number(service["inference_fps"], 10000)
+        if observation is not None and not math.isclose(
+            service["inference_fps"], observation["frames"] / observation["elapsed_seconds"],
+            rel_tol=1e-9, abs_tol=1e-9,
+        ):
+            raise RegistryError(400, "inconsistent_inference_observation")
     if _sample_time(service["observed_at"]) > now + 5:
         raise RegistryError(400, "future_service_observation")
     models = service["models"]
@@ -120,7 +145,9 @@ def validate_service_status(service, now):
         service["status"] != "running" or service["backend"] != "deepstream"
         or not service["session_id"] or not service["assignment_id"]
         or not service["models_verified"] or service["inference_fps"] is None
-        or service["inference_fps"] <= 0 or service["last_error"] is not None
+        # 신선한 실측 구간의 0은 준비 실패와 다르다. 구형 보고의 무근거 0은 계속 거절한다.
+        or (service["inference_fps"] <= 0 and observation is None)
+        or service["last_error"] is not None
     ):
         raise RegistryError(400, "inconsistent_readiness")
 
@@ -186,6 +213,9 @@ class NodeRegistry:
                     raise ValueError("not an edge node registry database")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as conn:
+            # 다수 에이전트 보고 쓰기와 판단기·DDS 수신기 조회가 동시에 겹쳐도 database_locked를 막기 위해 WAL을 켠다.
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(f"""
                 PRAGMA application_id = {_APPLICATION_ID};
                 CREATE TABLE IF NOT EXISTS nodes (
@@ -203,7 +233,8 @@ class NodeRegistry:
 
     @contextmanager
     def _connection(self):
-        with closing(sqlite3.connect(self.path, timeout=2)) as conn:
+        with closing(sqlite3.connect(self.path, timeout=5)) as conn:
+            conn.execute("PRAGMA busy_timeout=5000")
             conn.row_factory = sqlite3.Row
             with conn:
                 yield conn
@@ -340,9 +371,15 @@ class NodeRegistry:
                 raise RegistryError(404, "node_not_registered")
             if row["boot_id"] != payload["boot_id"]:
                 raise RegistryError(409, "retired_boot")
-            if json.loads(row["registration"])["simulation"] != payload["simulation"]:
+            # 같은 트랜잭션에서 읽은 등록 정보는 한 번 해석해 두 검증에 사용한다.
+            registration = json.loads(row["registration"])
+            if registration["simulation"] != payload["simulation"]:
                 raise RegistryError(409, "report_mode_conflict")
-            if not payload["simulation"] and (service is not None or services is not None) and "ai-service-status" not in json.loads(row["registration"])["capabilities"]:
+            if (
+                not payload["simulation"]
+                and (service is not None or services is not None)
+                and "ai-service-status" not in registration["capabilities"]
+            ):
                 raise RegistryError(409, "service_capability_required")
             if sequence <= row["last_sequence"]:
                 if sequence == row["last_sequence"] and encoded == row["report"]:

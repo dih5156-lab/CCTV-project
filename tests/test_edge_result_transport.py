@@ -11,6 +11,7 @@ import pytest
 
 from src.services.edge_orchestrator import RegistryError
 from src.services.edge_result_context import EdgeResultContext
+from src.services.edge_result_delivery import reconcile_pending_receipts
 from src.services.edge_result_transport import (
     EdgeResultCollector,
     EdgeResultRelay,
@@ -136,6 +137,25 @@ def test_publish_rc_zero_is_not_storage_ack_and_conflicting_ack_is_retained(
     finally:
         relay.close()
         collector.close()
+        context.close()
+
+
+def test_full_delivery_batch_keeps_live_and_backlog_results(lab, tmp_path):
+    _, context, service = setup_node(lab, tmp_path)
+    try:
+        def enqueue():
+            return sample(context, service["session_id"])["event"]["event_id"]
+
+        old = [enqueue() for _ in range(104)]
+        lab.clock.now += 40
+        live = [enqueue() for _ in range(21)]
+        # 발행 시도한 건은 기존 재시도 순서에 두고, 실시간 몫은 미발행 원본에만 쓴다.
+        context.record_error(live[0], "waiting_for_central_receipt")
+        batch = [item["event_id"] for item in context.pending(100, include_attempt=True)]
+        assert batch == live[1:17] + old[:84]
+        assert [item["event_id"] for item in context.pending(100)] == old[:100]
+        assert context.db.execute("SELECT count(*) FROM node_outbox WHERE state='pending'").fetchone()[0] == 125
+    finally:
         context.close()
 
 
@@ -331,3 +351,73 @@ def test_stalled_worker_still_disconnects_mqtt(worker_class):
     worker.client.disconnect.assert_called_once_with()
     if worker_class is EdgeResultRelay:
         worker.client.loop_stop.assert_called_once_with()
+
+
+def test_mqtt_relay_close_reconciles_stored_receipt_and_preserves_unconfirmed(
+    lab, tmp_path, monkeypatch
+):
+    assignment, context, service = setup_node(lab, tmp_path)
+    collector = EdgeResultCollector(
+        lab.store, lab.nodes, {"mqtt": settings(), "client_id": "collector"}
+    )
+    controller = LocalController(lab.store, "jetson-a")
+    relay = EdgeResultRelay(context, "jetson-a", controller, settings())
+    relay.client.connect_async = MagicMock()
+    relay.client.loop_start = MagicMock()
+    relay.client.disconnect = MagicMock()
+    relay.client.loop_stop = MagicMock()
+    # 종료 폴링 대기를 가상 시계로 즉시 진행해 시험 시간을 늘리지 않는다.
+    fake_mono = [0.0]
+    monkeypatch.setattr(
+        "src.services.edge_result_transport.reconcile_pending_receipts",
+        lambda ctx, nid, ctrl: reconcile_pending_receipts(
+            ctx,
+            nid,
+            ctrl,
+            monotonic=lambda: fake_mono[0],
+            sleep=lambda s: fake_mono.__setitem__(0, fake_mono[0] + s),
+        ),
+    )
+    sent = []
+    ready_to_close = threading.Event()
+
+    try:
+        activate_node(lab, assignment, context, service, collector)
+        accepted_item = sample(context, service["session_id"])
+        unconfirmed_item = sample(context, service["session_id"])
+        accepted_id = accepted_item["event"]["event_id"]
+        unconfirmed_id = unconfirmed_item["event"]["event_id"]
+
+        def publish_once(topic, body, **kwargs):
+            sent.append(topic)
+            parsed = json.loads(body)
+            # 첫 항목은 중앙에 저장되고, 두 번째 항목 발행 직후 종료 신호가 들어오는 경계를 재현한다.
+            if parsed["event"]["event_id"] == accepted_id:
+                collector.accept(topic, body.encode())
+            else:
+                ready_to_close.set()
+            return SimpleNamespace(rc=0)
+
+        relay.client.publish = publish_once
+        relay.start()
+        assert ready_to_close.wait(2)
+        relay.close()
+
+        # 발행은 각 1회뿐이며, 중앙 저장된 건만 committed로 마감되고 미저장 건은 pending으로 보존된다.
+        assert len(sent) == 2
+        rows = {
+            row["event_id"]: (row["state"], row["last_error"])
+            for row in context.db.execute(
+                "SELECT event_id, state, last_error FROM node_outbox"
+            )
+        }
+        assert rows[accepted_id] == ("committed", None)
+        assert rows[unconfirmed_id] == ("pending", "waiting_for_central_receipt")
+
+        # 제어기 연결 실패 시에도 미저장 원문을 훼손하지 않고 즉시 마감을 끝낸다.
+        controller.request = MagicMock(side_effect=OSError("controller unreachable"))
+        relay.reconcile()
+        assert [p["event_id"] for p in context.pending()] == [unconfirmed_id]
+    finally:
+        collector.close()
+        context.close()

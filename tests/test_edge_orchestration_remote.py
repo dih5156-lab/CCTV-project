@@ -241,35 +241,25 @@ def test_idle_tls_connection_does_not_block_another_node(remote_registry):
         assert time.monotonic() - started < 2
 
 
-def test_status_recovers_after_temporary_write_lock(remote_registry, caplog):
+def test_status_recovers_after_temporary_write_lock(remote_registry):
+    """WAL 모드에서는 쓰기 잠금이 잡힌 동안에도 상태 조회가 커밋 스냅샷을 차단 없이 읽는다."""
     remote = remote_registry
     assert make_agent(remote).report_once()
     writer = sqlite3.connect(remote.store.path, check_same_thread=False)
-    unlocked = threading.Event()
-
-    def release():
-        writer.rollback()
-        unlocked.set()
-
-    timer = threading.Timer(2.2, release)
     try:
         writer.execute("BEGIN EXCLUSIVE")
         writer.execute("UPDATE nodes SET last_sequence=99")
         remote.clock.now += 11
-        timer.start()
         code, body = remote.reader.request("GET", "/v1/nodes")
         assert code == 200, (code, body)
-        assert unlocked.is_set()
         node = body["nodes"][0]
         assert node["last_sequence"] == node["report"]["sequence"] == 1
         assert node["freshness"] == "stale"
-        assert "database_locked" in caplog.text
-        assert "retrying storage read once" in caplog.text
     finally:
-        timer.join(5)
         writer.rollback()
         writer.close()
     with remote.store._connection() as connection:
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert connection.execute("PRAGMA synchronous").fetchone()[0] == 2
     assert remote.store.list_nodes()[0]["last_sequence"] == 1
 

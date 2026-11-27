@@ -117,6 +117,9 @@ def mock_config():
 @pytest.fixture(autouse=True)
 def mock_heavy_deepstream_dependencies(monkeypatch):
     """DeepStream 인터페이스 테스트에서 모델/네트워크 의존성은 로딩하지 않는다."""
+    # __new__ 기반 시험도 생성자가 마련하는 프레임 재사용 상태를 갖도록 한다.
+    monkeypatch.setattr(DeepStreamProcessor, "_primary_detection_lock", threading.Lock(), raising=False)
+    monkeypatch.setattr(DeepStreamProcessor, "_primary_detection_cache", {}, raising=False)
     monkeypatch.setattr(
         "src.core.deepstream_processor.FaceRecognitionEngine",
         lambda *args, **kwargs: MagicMock(),
@@ -1584,6 +1587,7 @@ def test_deepstream_uses_configured_pphuman_infer_config(monkeypatch):
 @pytest.mark.parametrize("null_keypoints", [False, True])
 def test_deepstream_sgie_injected_person_meta_has_label(monkeypatch, crop_enabled, null_keypoints):
     proc = object.__new__(DeepStreamProcessor)
+    monkeypatch.setattr(proc, "_primary_detection_key", lambda *args: None)
     proc._crop_pose_enabled = crop_enabled
     proc._person_gie_id = 1
     proc._pose_gie_id = 2 if crop_enabled else 1
@@ -1665,6 +1669,7 @@ def test_primary_probe_registers_people_before_sgie(monkeypatch, crop_enabled):
 @pytest.mark.parametrize("tensor_gie", [None, 1, 2])
 def test_tracker_detection_done_requires_current_primary_tensor(monkeypatch, tensor_gie):
     proc = object.__new__(DeepStreamProcessor)
+    monkeypatch.setattr(proc, "_primary_detection_key", lambda *args: None)
     proc._crop_pose_enabled = False
     proc._pose_gie_id = 1
     proc._detections_from_tensor = MagicMock(return_value=[])
@@ -1686,6 +1691,7 @@ def test_deepstream_sgie_shrinks_oversized_person_roi(monkeypatch):
     monkeypatch.setenv("DS_STREAM_WIDTH", "1280")
     monkeypatch.setenv("DS_STREAM_HEIGHT", "720")
     proc = object.__new__(DeepStreamProcessor)
+    monkeypatch.setattr(proc, "_primary_detection_key", lambda *args: None)
     proc._pose_gie_id = 1
     injected_meta = types.SimpleNamespace(
         unique_component_id=0,
@@ -2045,6 +2051,8 @@ class _FakePipeline:
 def test_attach_camera_source_to_pipeline_adds_source_and_updates_pad_map(
     monkeypatch, source, reconnect, unsupported, expected, drop_on_latency, tcp_only
 ):
+    # 부분 문자열이 같은 다른 ID는 회전 대상이 아니다.
+    monkeypatch.setenv("DS_ROTATE_180_CAMERAS", "cam10,ptz")
     if tcp_only:
         monkeypatch.setenv("DS_RTSP_TCP_ONLY", "1")
     else:
@@ -2160,6 +2168,108 @@ def test_attach_camera_source_to_pipeline_detaches_existing_source(monkeypatch):
     assert streammux.released == [old_sinkpad]
     assert proc._cameras["cam1"]["pad_id"] == 4
     assert proc._pad_to_camera == {4: "cam1"}
+
+
+@pytest.mark.parametrize("failure", [None, "converter", "nvmm", "ghost", "mux", "sync"])
+@pytest.mark.parametrize("static_source", [True, False])
+def test_rotated_source_routes_video_before_mux_and_cleans_up(monkeypatch, failure, static_source):
+    from src.core._deepstream_source_manager import (
+        attach_camera_source_to_pipeline,
+        detach_camera_source_from_pipeline,
+    )
+
+    monkeypatch.setenv("DS_ROTATE_180_CAMERAS", " other, ptz , ")
+    created = {}
+
+    class SourceBin(_FakeElement):
+        def __init__(self, name):
+            super().__init__(name)
+            self.children = []
+
+        def add(self, element):
+            self.children.append(element)
+
+        def add_pad(self, pad):
+            self.static_pad = pad
+            return failure != "ghost"
+
+        def sync_state_with_parent(self):
+            return failure != "sync"
+
+        def set_state(self, state):
+            super().set_state(state)
+            for element in self.children:
+                element.set_state(state)
+
+    source_bin = SourceBin("src-ptz-rotated")
+    ghost = _FakePad()
+    if failure == "mux":
+        ghost.link = lambda _sink: "failed"
+    ghost_targets = []
+
+    def make_ghost(name, pad):
+        ghost_targets.append(pad)
+        return ghost
+
+    def make_element(factory, name):
+        if factory == "nvvideoconvert" and failure == "converter":
+            raise RuntimeError("converter unavailable")
+        element = _FakeElement(name, link_ok=failure != "nvmm")
+        pads = {"sink": _FakePad(), "src": _FakePad()}
+        if factory == "nvurisrcbin" and not static_source:
+            pads["src"] = None
+        element.get_static_pad = pads.get
+        created[factory] = element
+        return element
+
+    gst = types.SimpleNamespace(
+        Bin=types.SimpleNamespace(new=lambda name: source_bin),
+        GhostPad=types.SimpleNamespace(new=make_ghost),
+        Caps=types.SimpleNamespace(from_string=lambda caps: caps),
+        PadLinkReturn=types.SimpleNamespace(OK="ok"),
+        State=types.SimpleNamespace(NULL="null"),
+    )
+    info = {"source": "rtsp://example/ptz"}
+    mapping = {}
+    mux = _FakeStreamMux()
+    pipeline = _FakePipeline(mux)
+
+    def pad_added(_src, pad, sink):
+        pad.link(sink)
+
+    ok = attach_camera_source_to_pipeline(
+        camera_id="ptz", info=info, pad_to_camera=mapping, gst_module=gst,
+        pipeline=pipeline, streammux=mux, pad_id=2, make_element=make_element,
+        normalize_uri=lambda value: value, on_source_pad_added=pad_added,
+        next_pad_id=lambda: 2,
+    )
+    assert ok is (failure is None)
+    if failure is None:
+        source, converter, caps = (created[k] for k in ("nvurisrcbin", "nvvideoconvert", "capsfilter"))
+        assert converter.properties["flip-method"] == 2
+        assert caps.properties["caps"] == "video/x-raw(memory:NVMM)"
+        assert converter.linked_to == [caps]
+        assert ghost_targets == [caps.get_static_pad("src")]
+        assert ghost.linked_to is mux.requested["sink_2"]
+        signal, callback, sink = source.properties["connect_args"]
+        assert signal == "pad-added"
+        incoming = source.get_static_pad("src")
+        if not static_source:
+            incoming = _FakePad()
+            callback(source, incoming, sink)
+        assert incoming.linked_to is converter.get_static_pad("sink")
+        assert info["src_element"] is source_bin
+        detach_camera_source_from_pipeline(
+            camera_id="ptz", info=info, pad_to_camera=mapping, gst_module=gst,
+            pipeline=pipeline, streammux=mux,
+        )
+        assert all(child.state == "null" for child in source_bin.children)
+    else:
+        assert not info.get("src_element")
+    assert source_bin.state == "null"
+    assert mapping == {}
+    assert mux.released == [mux.requested["sink_2"]]
+    assert source_bin in pipeline.removed
 
 
 def test_add_camera_to_pipeline_uses_restart_when_batch_size_would_grow():

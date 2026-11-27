@@ -245,12 +245,13 @@ class VideoEventIngest:
                     "edge results cannot bypass the central ownership gate"
                 )
             with self._lock:
+                # 입력 저장과 발행 상태 쓰기는 직렬화하되 네트워크 전송은 잠금 밖에 둔다.
                 prepared = self._prepare(reference.ingest_id, recovery=False)
-            if prepared is None:
-                return False
-            event, topic, job_id = prepared
-            if not self.store.begin_live_delivery(job_id):
-                return False
+                if prepared is None:
+                    return False
+                event, topic, job_id = prepared
+                if not self.store.begin_live_delivery(job_id):
+                    return False
             submitted, error_name = False, None
             try:
                 if self.edge_context is not None:
@@ -265,15 +266,17 @@ class VideoEventIngest:
                 error_name = type(error).__name__
                 raise
             finally:
-                self.store.finish_live_delivery(
-                    job_id,
-                    submitted=submitted,
-                    error=(
-                        error_name if submitted else error_name or "submission_failed"
-                    ),
-                )
+                with self._lock:
+                    self.store.finish_live_delivery(
+                        job_id,
+                        submitted=submitted,
+                        error=(
+                            error_name if submitted else error_name or "submission_failed"
+                        ),
+                    )
         except Exception as error:
-            self.store.retry_event(reference.ingest_id, type(error).__name__)
+            with self._lock:
+                self.store.retry_event(reference.ingest_id, type(error).__name__)
             raise
         finally:
             self.defer(reference)

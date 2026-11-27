@@ -1,0 +1,25 @@
+{
+  "sources": {},
+  "path_mappings": {},
+  "image_roots": [
+    "/home/cctv/product-output"
+  ],
+  "state_dir": "/home/cctv/minipc-transfer/pole-a-camera-1-session-01",
+  "product_outbox": {
+    "database": "/home/cctv/product-service/results-context.sqlite3",
+    "node_id": "jetson-d",
+    "session_id": "00000000-0000-4000-8000-000000000001",
+    "camera_id": "pole-a-camera-1"
+  },
+  "camera_destinations": {
+    "pole-a-camera-1": {
+      "origin_id": "pole-a",
+      "remote_platform": "linux",
+      "ssh_target": "cctv@minipc-a.example.invalid",
+      "identity_file": "/home/cctv/.ssh/minipc_sender",
+      "known_hosts": "/home/cctv/.ssh/minipc_known_hosts",
+      "remote_root": "/home/cctv/CCTV-Data",
+      "receiver_path": "/home/cctv/CCTV-Storage/receive.py"
+    }
+  }
+}

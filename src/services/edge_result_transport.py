@@ -14,7 +14,11 @@ from src.protocols.mqtt_subscriber import MqttTopicSubscriber
 from src.services.edge_node_agent import RegistryClient
 from src.services.edge_orchestrator import RegistryError, _fields, _identifier
 from src.services.edge_ownership import _encode, validate_result
-from src.services.edge_result_delivery import acquire_delivery_lock, deliver_pending
+from src.services.edge_result_delivery import (
+    acquire_delivery_lock,
+    deliver_pending,
+    reconcile_pending_receipts,
+)
 from src.services.edge_service import _private_json
 
 logger = logging.getLogger(__name__)
@@ -102,6 +106,10 @@ class EdgeResultRelay:
             self.context, self.node_id, self.controller, self._publish, self.stop_event
         )
 
+    def reconcile(self):
+        """종료 시 새 MQTT 발행 없이 중앙에 이미 저장된 영수증만 확인해 로컬 상태를 확정한다."""
+        reconcile_pending_receipts(self.context, self.node_id, self.controller)
+
     def _publish(self, payload):
         result = self.client.publish(
             raw_topic(payload), _encode(payload), qos=1, retain=False
@@ -120,6 +128,11 @@ class EdgeResultRelay:
                 except Exception as error:
                     logger.warning("엣지 결과 전송 대기: %s", type(error).__name__)
                 self.stop_event.wait(1)
+            # 송신 잠금을 유지한 채 직전 발행 건의 중앙 저장 ACK만 마감 확인하고 원문은 보존한다.
+            try:
+                self.reconcile()
+            except Exception as error:
+                logger.warning("엣지 결과 종료 영수증 마감 대기: %s", type(error).__name__)
         finally:
             os.close(self.delivery_fd)
 

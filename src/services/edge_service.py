@@ -259,6 +259,8 @@ class EdgeServiceSupervisor:
         self.not_ready_since = None
         self.last_progress = None
         self.last_sample = None
+        self.inference_counter = None
+        self.object_counter = None
         self.counters = None
         self.session_id = None
         self.applied = None
@@ -266,6 +268,10 @@ class EdgeServiceSupervisor:
         self.last_error = None
         self.backend = None
         self.fps = None
+        self.inference_observation = None
+        self.inference_sequence = 0
+        # 첫 준비 판정 직후 실행기가 준비 표본을 즉시 1회 생성하도록 알리는 일회성 신호다.
+        self.observe_now = False
         self.models_verified = False
         self.closed = False
         self.creator_thread = threading.get_ident()
@@ -419,7 +425,11 @@ class EdgeServiceSupervisor:
         self.started = self.last_progress = self.last_sample = self.counters = None
         self.not_ready_since = None
         self.backend = self.fps = self.session_id = None
+        self.inference_observation = None
+        self.observe_now = False
         self.models_verified = False
+        self.inference_counter = None
+        self.object_counter = None
 
     def _start(self):
         self.manifest.verify_models()
@@ -492,6 +502,7 @@ class EdgeServiceSupervisor:
             raise ValueError("wrong_runtime_identity")
         self.backend = "deepstream"
         counters = []
+        object_total = 0.0
         for model in self.manifest.data["models"]:
             name = model["metric_name"]
             if (
@@ -500,8 +511,12 @@ class EdgeServiceSupervisor:
             ):
                 raise ValueError("model_unavailable")
             labels = {"model": name, "camera_id": self.manifest.data["camera_id"]}
-            count = sample("cctv_model_frames_tensor_output_total", **labels)
+            tensor_count = sample("cctv_model_frames_tensor_output_total", **labels)
+            count = tensor_count
             if model["allow_empty"]:
+                # 2차 객체 모델(helmet 등)은 실제 객체가 검출된 프레임에서만 텐서 출력이 누적되므로
+                # 폴 과부하 시 어느 카메라가 탐지 부하를 유발했는지 가리는 실측 근거로 함께 기록한다.
+                object_total += tensor_count
                 count += sample("cctv_model_frames_no_objects_total", **labels)
             age = sample("cctv_model_last_frame_age_seconds", **labels)
             if age >= self.manifest.data["stale_after_seconds"]:
@@ -513,19 +528,44 @@ class EdgeServiceSupervisor:
                 raise ValueError("counter_regression")
             if all(new > old for new, old in zip(counters, self.counters)):
                 self.last_progress = now
-                elapsed = now - self.last_sample
-                primary = next(
-                    i
-                    for i, model in enumerate(self.manifest.data["models"])
-                    if not model["allow_empty"]
-                )
-                self.fps = (
-                    (counters[primary] - self.counters[primary]) / elapsed
-                    if elapsed > 0
-                    else None
-                )
+        primary = next(
+            i for i, model in enumerate(self.manifest.data["models"])
+            if not model["allow_empty"]
+        )
+        if self.last_sample is None:
+            self.last_sample, self.inference_counter = now, counters[primary]
+            self.object_counter = object_total
+            self.fps = self.inference_observation = None
+        elif now - self.last_sample >= 2.0 or (
+            # 인계 대기 단축: 최초 준비 판정 1회만 실제 추론 프레임 증가가 확인되면 0.5초 창을 허용한다.
+            # 평시 FPS는 기존 2초 누적을 유지해 짧은 조회 구간의 0FPS·급등 표본을 만들지 않는다.
+            self.fps is None
+            and now - self.last_sample >= 0.5
+            and counters[primary] > self.inference_counter
+        ):
+            # HTTP 조회마다 tick이 호출되므로 최소 2초 누적으로 계산하고 중간 조회는 같은 표본을 유지한다.
+            first_window = self.fps is None
+            elapsed = now - self.last_sample
+            frames = counters[primary] - self.inference_counter
+            prev_object = getattr(self, "object_counter", None)
+            if prev_object is not None and object_total < prev_object:
+                raise ValueError("counter_regression")
+            object_frames = 0.0 if prev_object is None else object_total - prev_object
+            self.fps = frames / elapsed
+            self.inference_sequence += 1
+            self.inference_observation = {
+                "sequence": self.inference_sequence,
+                "sampled_at": _utc(time.time()),
+                "elapsed_seconds": elapsed,
+                "frames": frames,
+                "object_frames": object_frames,
+            }
+            self.last_sample, self.inference_counter = now, counters[primary]
+            self.object_counter = object_total
+            if first_window:
+                # 첫 준비 표본은 다음 1초 주기를 기다리지 않고 즉시 생성하도록 실행기에 알린다(평시 생성 빈도·etcd 쓰기량 불변).
+                self.observe_now = True
         self.counters = counters
-        self.last_sample = now
         if (
             self.last_progress is None
             or now - self.last_progress >= self.manifest.data["stale_after_seconds"]
@@ -570,8 +610,11 @@ class EdgeServiceSupervisor:
                     logger.warning("엣지 지표 검증 실패: %s", type(error).__name__)
                 self.status, self.last_error = "unhealthy", "metrics_unverified"
                 self.backend = self.fps = None
+                self.inference_observation = None
                 self.last_progress = None
                 self.counters = self.last_sample = None
+                self.inference_counter = None
+                self.object_counter = None
             # 정상 실행 뒤에는 시작 시각이 아닌 연속 미준비 시간을 기준으로 종료한다.
             if self.status == "running":
                 self.not_ready_since = None
@@ -593,6 +636,7 @@ class EdgeServiceSupervisor:
                 and self.process.poll() is None
                 and self.last_progress is not None
                 and now - self.last_progress < self.manifest.data["stale_after_seconds"]
+                and self.fps is not None
                 and self.desired
                 and self.applied == self.desired["command_id"]
             )
@@ -618,6 +662,8 @@ class EdgeServiceSupervisor:
                     if self.started is not None
                     else 0,
                     "inference_fps": self.fps if ready else None,
+                    "inference_observation": dict(self.inference_observation)
+                    if ready and self.inference_observation is not None else None,
                     "observed_at": _utc(time.time()),
                     "last_error": self.last_error,
                     "models_verified": self.models_verified,

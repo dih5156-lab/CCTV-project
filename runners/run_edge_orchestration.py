@@ -6,15 +6,22 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import signal
 import ssl
 import stat
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
-from src.services.edge_node_agent import JetsonNodeAgent, RegistryClient
+from src.services.edge_node_agent import (
+    JetsonNodeAgent,
+    MultiControllerNodeAgent,
+    RegistryClient,
+)
 
 
 def private_file(path: str | Path) -> Path:
@@ -35,6 +42,40 @@ def read_token(path: str | Path) -> str:
     return token
 
 
+def reporting_clients(args):
+    """명시한 1~4개 제어기에만 보고하며 기존 단일 접속 옵션도 유지한다."""
+    path = getattr(args, "controllers_config", None)
+    if path is None:
+        if not all((args.controller, args.ca_file, args.token_file)):
+            raise ValueError("controller, CA and token are required")
+        return None, RegistryClient(args.controller, read_token(args.token_file), ca_file=args.ca_file)
+    if any((args.controller, args.ca_file, args.token_file)):
+        raise ValueError("single and multiple controller settings are mutually exclusive")
+    from src.services.edge_orchestrator import _identifier
+    from src.services.edge_service import _private_json
+
+    settings = _private_json(path)
+    if not isinstance(settings, dict) or not 1 <= len(settings) <= 4:
+        raise ValueError("1-4 explicit controller endpoints required")
+    clients = {}
+    endpoints = set()
+    for controller_id, item in settings.items():
+        _identifier(controller_id)
+        if not isinstance(item, dict) or set(item) != {"url", "ca_file", "token_file"}:
+            raise ValueError("controller requires url, ca_file and token_file")
+        if not all(isinstance(value, str) and value for value in item.values()):
+            raise ValueError("controller settings must be nonempty strings")
+        if not item["url"].startswith("https://"):
+            raise ValueError("multiple controllers require HTTPS")
+        client = RegistryClient(item["url"], read_token(item["token_file"]), ca_file=item["ca_file"], timeout=1)
+        endpoint = (client.host.lower(), client.port)
+        if endpoint in endpoints:
+            raise ValueError("duplicate controller endpoint")
+        endpoints.add(endpoint)
+        clients[controller_id] = client
+    return clients, None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="운영과 분리된 Jetson HTTPS 자원 보고")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -48,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     controller.add_argument("--stale-after", type=float, default=10)
     controller.add_argument("--allow-service-status", action="store_true")
     controller.add_argument("--enable-ownership", action="store_true")
+    controller.add_argument("--owner-etcd", type=Path, help="공용 담당권 저장소 설정(소유자 전용 JSON)")
     controller.add_argument(
         "--preview-config",
         type=Path,
@@ -71,13 +113,14 @@ def build_parser() -> argparse.ArgumentParser:
     agent.add_argument("--service-token-file", type=Path)
     agent.add_argument("--service-ca-file", type=Path)
     agent.add_argument("--services-config", type=Path, help="카메라별 감독자 접속 설정(단일 service 설정과 배타적)")
+    agent.add_argument("--controllers-config", type=Path, help="1~4개 제어기 접속 설정(단일 controller 설정과 배타적)")
     status = commands.add_parser("status", help="별도 조회 토큰으로 두 노드 상태 조회")
     for client in (agent, status):
         client.add_argument(
-            "--controller", required=True, help="https://제어기주소:포트"
+            "--controller", required=client is status, help="https://제어기주소:포트"
         )
-        client.add_argument("--ca-file", type=Path, required=True)
-        client.add_argument("--token-file", type=Path, required=True)
+        client.add_argument("--ca-file", type=Path, required=client is status)
+        client.add_argument("--token-file", type=Path, required=client is status)
     service = commands.add_parser(
         "service", help="허용된 시험 AI만 실행/중지하는 감독자"
     )
@@ -90,6 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     service.add_argument("--cert", type=Path)
     service.add_argument("--key", type=Path)
     service.add_argument("--enable-results", action="store_true")
+    service.add_argument("--minipc-storage", type=Path, help="카메라 원소속 미니PC 송신 설정(선택)")
     result_output = service.add_mutually_exclusive_group()
     result_output.add_argument(
         "--result-transport",
@@ -136,6 +180,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--policy", type=Path, required=True, help="소유자 전용 정책 JSON"
     )
     automatic.add_argument("--state-dir", type=Path, required=True)
+    automatic.add_argument(
+        "--node-id", help="분산 모드: 이 노드가 현재 담당한 카메라만 새 자동 인계 판단",
+    )
+    automatic.add_argument(
+        "--completed-handoff", type=Path,
+        help="같은 노드의 재시작 복구를 완료한 인계 journal 디렉터리; 읽기 전용",
+    )
+    mode = commands.add_parser("auto-mode", help="같은 로컬 자동 실행기의 ON/OFF 요청·조회; 전체 장비 스위치 아님")
+    mode.add_argument("action", choices=("on", "off", "status"))
+    mode.add_argument("--state-dir", type=Path, required=True)
     return parser
 
 
@@ -147,10 +201,16 @@ def run_controller(args, stop: threading.Event) -> None:
         raise ValueError("result transport requires ownership control")
     if getattr(args, "preview_config", None) and not args.enable_ownership:
         raise ValueError("preview requires ownership control")
+    if getattr(args, "owner_etcd", None) and (not args.enable_ownership or getattr(args, "preview_config", None)):
+        raise ValueError("etcd owner requires ownership and does not support preview")
+    if getattr(args, "owner_etcd", None) and args.stale_after != 10:
+        raise ValueError("etcd policy currently requires stale-after=10")
     credentials = json.loads(private_file(args.credentials).read_text())
     expected = {"node_tokens", "reader_token"}
     if args.enable_ownership:
         expected.update(("control_token", "consumer_token"))
+        if isinstance(credentials, dict):
+            expected.update(set(credentials) & {"automatic_mode_token", "automatic_handoff_token"})
     if not isinstance(credentials, dict) or set(credentials) != expected:
         raise ValueError("controller credentials do not match enabled roles")
     if not isinstance(credentials["node_tokens"], dict):
@@ -174,9 +234,19 @@ def run_controller(args, stop: threading.Event) -> None:
             from src.services.edge_controller_api import create_controller_server
             from src.services.edge_ownership import EdgeOwnershipStore
 
-            ownership = EdgeOwnershipStore(
-                args.state_dir / "ownership", registry, stale_after=args.stale_after
-            )
+            if getattr(args, "owner_etcd", None):
+                from src.services.edge_shared_owner.owner_http_store import (
+                    SharedOwnerStore,
+                )
+
+                # 공용 저장소 실패를 로컬 담당권 발급으로 바꾸지 않는다.
+                ownership = SharedOwnerStore.from_file(
+                    args.owner_etcd, registry, args.state_dir / "rejected-results"
+                )
+            else:
+                ownership = EdgeOwnershipStore(
+                    args.state_dir / "ownership", registry, stale_after=args.stale_after
+                )
             preview = None
             if getattr(args, "preview_config", None):
                 from src.services.edge_preview import EdgePreviewRelay
@@ -202,6 +272,8 @@ def run_controller(args, stop: threading.Event) -> None:
                 credentials["control_token"],
                 credentials["consumer_token"],
                 preview_relay=preview,
+                automatic_mode_token=credentials.get("automatic_mode_token"),
+                automatic_handoff_token=credentials.get("automatic_handoff_token"),
                 **options,
             )
         else:
@@ -241,7 +313,7 @@ def run_service(args, stop):
         create_service_server,
     )
 
-    if (args.result_transport or args.result_sidecar) and not args.enable_results:
+    if (args.result_transport or args.result_sidecar or args.minipc_storage) and not args.enable_results:
         raise ValueError("result transport requires result capture")
     credentials = json.loads(private_file(args.credentials).read_text())
     if not isinstance(credentials, dict) or set(credentials) != {
@@ -265,7 +337,17 @@ def run_service(args, stop):
         enable_results=args.enable_results,
     )
     relay = None
+    storage = None
     try:
+        if args.minipc_storage:
+            # SSH 지연은 영상 처리/제어 루프와 분리하고 종료 시 소유한 프로세스 그룹만 회수한다.
+            storage = subprocess.Popen([
+                sys.executable, "-u", "-B",
+                str(Path(__file__).resolve().parents[1] / "scripts/ops/sync_minipc_storage.py"),
+                "--config", str(private_file(args.minipc_storage).resolve()),
+                "--service-context", str(supervisor.result_context.path.resolve()),
+                "--node-id", args.node_id, "--watch",
+            ], start_new_session=True)
         if args.result_transport:
             from src.services.edge_result_transport import EdgeResultRelay
 
@@ -301,8 +383,15 @@ def run_service(args, stop):
             while not stop.is_set():
                 server.handle_request()
                 supervisor.tick()
-                if args.result_sidecar and time.monotonic() >= next_observation:
+                if storage is not None and storage.poll() is not None:
+                    raise RuntimeError("miniPC sender exited; pending data retained")
+                if args.result_sidecar and (
+                    time.monotonic() >= next_observation
+                    # 첫 준비 판정 직후 한 번만 즉시 생성해 인계 대기를 줄이고 평시 1초 주기·etcd 쓰기량은 유지한다.
+                    or getattr(supervisor, "observe_now", False)
+                ):
                     # DDS 통신은 별도 Python에서 실행하되 실제 AI 표본 생성은 감독자가 맡는다.
+                    supervisor.observe_now = False
                     next_observation = time.monotonic() + 1
                     try:
                         supervisor.capture_observation()
@@ -316,7 +405,22 @@ def run_service(args, stop):
                 relay.close()
         finally:
             # 통신 종료 실패가 자신이 실행한 AI의 종료와 잠금 해제를 막지 않게 한다.
-            supervisor.close()
+            try:
+                supervisor.close()
+            finally:
+                if storage is not None:
+                    try:
+                        os.killpg(storage.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        storage.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(storage.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        storage.wait(timeout=5)
 
 
 def main(argv=None) -> None:
@@ -363,10 +467,18 @@ def main(argv=None) -> None:
             if outcome["status"] != "complete":
                 parser.exit(2)
             return
+        if args.command == "auto-mode":
+            from src.services.edge_auto_handoff import EdgeAutoHandoff
+
+            print(json.dumps(EdgeAutoHandoff.control(args.state_dir, args.action), ensure_ascii=False))
+            return
         if args.command == "auto":
             from src.services.edge_auto_handoff import EdgeAutoHandoff
 
-            task = EdgeAutoHandoff.from_file(args.config, args.policy, args.state_dir)
+            task = EdgeAutoHandoff.from_file(
+                args.config, args.policy, args.state_dir, local_node_id=args.node_id,
+                completed_handoff=args.completed_handoff,
+            )
             try:
                 task.run(stop)
             finally:
@@ -390,9 +502,7 @@ def main(argv=None) -> None:
             if code != 200:
                 raise RuntimeError(f"service request failed: HTTP {code}")
             return
-        client = RegistryClient(
-            args.controller, read_token(args.token_file), ca_file=args.ca_file
-        )
+        clients, client = reporting_clients(args)
         if args.command == "status":
             code, result = client.request("GET", "/v1/nodes")
             if code != 200:
@@ -431,6 +541,8 @@ def main(argv=None) -> None:
                 if args.service_url
                 else None
             )
+            from src.services.jetson_resources import JetsonResourceCollector
+
             agent = JetsonNodeAgent(
                 client,
                 args.node_id,
@@ -438,7 +550,11 @@ def main(argv=None) -> None:
                 interval=args.interval,
                 service_client=service_client,
                 service_clients=service_clients,
+                # 실장비 GPU%는 0.1초 간격 최근 2초 평균으로 보고해 순간 0%/96% 양극화를 줄인다(콘솔·자동 판단 공통).
+                collector=JetsonResourceCollector(gpu_window_seconds=2.0),
             )
+            if clients is not None:
+                agent = MultiControllerNodeAgent(agent, clients)
             agent.run(stop, report_limit=args.reports)
             print(
                 json.dumps(
@@ -446,6 +562,7 @@ def main(argv=None) -> None:
                         "node_id": args.node_id,
                         "last_sequence": agent.sequence,
                         "last_error": agent.last_error,
+                        **({"controllers": agent.delivery_status()} if clients is not None else {}),
                     }
                 )
             )

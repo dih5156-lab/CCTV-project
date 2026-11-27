@@ -1095,7 +1095,7 @@ class TestEvents:
                 },
                 "raw": {
                     "bbox": {"x": 11, "y": 22, "width": 33, "height": 44},
-                    "object_id": 99,
+                    "object_id": "7411262258782673056",
                     "metadata": {"backend": "deepstream"},
                 },
             },
@@ -1115,7 +1115,8 @@ class TestEvents:
             assert item["severity"] == "critical"
             assert item["confidence"] == pytest.approx(0.931)
             assert item["bbox"] == {"x": 11, "y": 22, "width": 33, "height": 44}
-            assert item["object_id"] == 99
+            assert item["object_id"] == 7411262258782673056
+            assert item["object_id_text"] == "7411262258782673056"
             assert item["metadata"] == {"backend": "deepstream"}
             assert item["priority"] == 0
             assert item["risk_level"] == "critical"

@@ -1,0 +1,31 @@
+{
+  "camera_layout": "test-4",
+  "pole_cameras": {
+    "jetson-a": ["a-1", "a-2", "a-3", "a-4"],
+    "jetson-b": ["b-1", "b-2", "b-3", "b-4"],
+    "jetson-c": ["c-1", "c-2", "c-3", "c-4"],
+    "jetson-d": ["d-1", "d-2", "d-3", "d-4"]
+  },
+  "nodes": {
+    "jetson-a": {
+      "last_reported_ip": "192.168.88.147",
+      "machine_id": "0083100c0568429ea5d00c5a94d78708",
+      "client": "etcd-b-address-04/clients/jetson-a-client"
+    },
+    "jetson-b": {
+      "last_reported_ip": "192.168.88.191",
+      "machine_id": "4cf640793258424f8ac8ddfc0b1fe89f",
+      "client": "b-address-191/limited-client"
+    },
+    "jetson-c": {
+      "last_reported_ip": "192.168.88.121",
+      "machine_id": "ea81b569259f4827a7b64ff9f1d74250",
+      "client": "etcd-b-address-04-clients/jetson-c-client"
+    },
+    "jetson-d": {
+      "last_reported_ip": "192.168.88.119",
+      "machine_id": "59be8f28d3464359bdff443a8a09da55",
+      "client": "etcd-b-address-04-clients/jetson-d-client"
+    }
+  }
+}
