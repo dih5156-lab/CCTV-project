@@ -90,6 +90,10 @@ def install(node, source, dest, fleet_layout=None):
     kit_names = verify_sums(kit)
     if (HERE / "ops-tools").is_dir():
         shutil.copytree(HERE / "ops-tools", partial / "ops-tools")
+    version_meta = None
+    if (HERE / "VERSION.json").is_file():
+        shutil.copy2(HERE / "VERSION.json", partial / "VERSION.json")
+        version_meta = json.loads((HERE / "VERSION.json").read_text(encoding="utf-8"))
     fleet = json.loads((kit / "fleet.json").read_text())
     fleet.update(layout, camera_layout="four-pole", product_root=str(dest / "product"))
     (kit / "fleet.json").write_text(json.dumps(fleet, ensure_ascii=False, indent=2) + "\n")
@@ -117,6 +121,7 @@ def install(node, source, dest, fleet_layout=None):
     overlay_hashes = {rel: sha256(dest / "product" / rel) for rel in applied_overlays}
     result = {
         "node": node,
+        "version": version_meta,
         "source_product": str(source),
         "judge_sha256": overlay_hashes[JUDGE],
         "overlays_sha256": overlay_hashes,

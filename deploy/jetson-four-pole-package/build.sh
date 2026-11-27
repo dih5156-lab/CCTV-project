@@ -3,7 +3,8 @@
 set -euo pipefail
 W=/media/sawwave/Learning11/CCTV-project/.worktrees/jetson-field-package-20261126
 OUT=${1:?출력 폴더}
-NAME=${2:-hitron-four-pole-jetson-20261126-final}
+NAME=${2:-hitron-four-pole-jetson-20261127-final}
+VERSION=${3:-$NAME}
 P="$OUT/$NAME"
 [ ! -e "$P" ] || { echo "exists: $P"; exit 1; }
 mkdir -p \
@@ -38,6 +39,19 @@ cp "$W/scripts/ops/archive_owner_history.py" \
 cp "$W/deploy/jetson-four-pole-package/install.py" \
    "$W/deploy/jetson-four-pole-package/README.ko.md" \
    "$P/"
+# 현장 롤링 업데이트·롤백 시 설치 버전을 즉시 대조할 수 있도록 메타데이터를 묶음에 포함한다.
+GIT_COMMIT="$(git -C "$W" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+BUILT_AT="$(date -Iseconds)"
+python3 -c '
+import json, sys
+from pathlib import Path
+Path(sys.argv[1]).write_text(json.dumps({
+    "version": sys.argv[2],
+    "package_name": sys.argv[3],
+    "git_commit": sys.argv[4],
+    "built_at": sys.argv[5],
+}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+' "$P/VERSION.json" "$VERSION" "$NAME" "$GIT_COMMIT" "$BUILT_AT"
 (cd "$P/kit" && sha256sum -c --quiet SHA256SUMS)
 (cd "$P" && find . -type f ! -name PACKAGE_SHA256SUMS | sed 's|^\./||' | sort | xargs sha256sum > PACKAGE_SHA256SUMS)
 tar -C "$OUT" -czf "$OUT/$NAME.tar.gz" "$NAME"
