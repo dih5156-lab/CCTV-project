@@ -34,8 +34,23 @@ jobs:
       - name: Run ruff
         run: ruff check .
 
+      - name: Verify Jetson kit SHA256SUMS
+        run: (cd deploy/jetson-acd && sha256sum -c --quiet SHA256SUMS)
+
       - name: Run pytest
         run: pytest tests/ -v --tb=short --junitxml=test-results.xml
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run console JS tests
+        run: |
+          node --test \
+            tests/test_minipc_console.cjs \
+            tests/test_minipc_archive_view.cjs \
+            tests/test_automatic_console.mjs \
+            tests/test_node_status.mjs
 
       - uses: actions/upload-artifact@v4
         if: always()

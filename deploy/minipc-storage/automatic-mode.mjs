@@ -50,15 +50,19 @@ export function createAutomaticModeClient({request, newId = () => crypto.randomU
 }
 
 // 토큰은 호출자가 메모리에서 제공한다. 저장소·URL·로그에 기록하지 않는다.
-export function sameOriginModeRequest(getToken, fetcher = fetch) {
+export function sameOriginModeRequest(getToken, fetcher = fetch, {allowTrusted = () => false} = {}) {
   return async (method, path, body) => {
     if (path !== endpoint || !['GET', 'POST'].includes(method)) throw new Error('허용되지 않은 경로입니다.');
     const token = getToken();
-    if (!token) throw new Error('모드 전용 인증이 필요합니다.');
+    const trusted = !token && Boolean(allowTrusted());
+    if (!token && !trusted) throw new Error('모드 전용 인증이 필요합니다.');
+    const headers = {'Content-Type':'application/json'};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    else if (method === 'POST') headers['X-Operator-Confirm'] = 'confirmed';
     const response = await fetcher(path, {
       method, credentials:'same-origin', cache:'no-store', redirect:'error',
       signal:AbortSignal.timeout(8000),
-      headers:{Authorization:`Bearer ${token}`, 'Content-Type':'application/json'},
+      headers,
       ...(body ? {body:JSON.stringify(body)} : {}),
     });
     if (!response.ok) {
@@ -70,7 +74,7 @@ export function sameOriginModeRequest(getToken, fetcher = fetch) {
   };
 }
 
-export function mountAutomaticMode(root, client) {
+export function mountAutomaticMode(root, client, {confirmChange} = {}) {
   root.innerHTML = `<fieldset><legend>자동 오케스트레이션</legend>
     <p data-mode-status role="status" aria-live="polite">상태 확인 전</p>
     <p>OFF는 새 자동 인계를 차단합니다. 현재 영상 처리와 이미 예약된 인계는 계속될 수 있습니다.</p>
@@ -100,9 +104,13 @@ export function mountAutomaticMode(root, client) {
       find('error').textContent = client.pending ? '저장 여부 미확인입니다. 같은 요청을 재확인하세요.' : error.message;
     } finally { busy = false; render(); }
   }
+  function requestChange(enabled) {
+    if (typeof confirmChange === 'function' && !confirmChange(enabled)) return;
+    return run(() => client.change(enabled));
+  }
   find('refresh').onclick = () => run(() => client.refresh());
-  find('on').onclick = () => run(() => client.change(true));
-  find('off').onclick = () => run(() => client.change(false));
+  find('on').onclick = () => requestChange(true);
+  find('off').onclick = () => requestChange(false);
   find('retry').onclick = () => run(() => client.retry());
   render();
   return {refresh:() => run(() => client.refresh())};

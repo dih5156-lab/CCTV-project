@@ -121,5 +121,39 @@ class ProxyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             api.AutomaticModeProxy(self.config_file, "r" * 32)
 
+    def test_trusted_operator_cidr_requires_confirm_header_for_post(self):
+        self.app = api.ArchiveAPI(
+            self.root,
+            "r" * 32,
+            automatic_config=self.config_file,
+            operator_auto_cidrs="192.168.88.10/32",
+        )
+        # 미지정 IP는 토큰 없이 401 거부
+        self.assertEqual(self.request(HTTP_AUTHORIZATION="", REMOTE_ADDR="127.0.0.1", HTTP_X_FORWARDED_FOR="192.168.88.99")[0], 401)
+        # 지정 IP라도 잘못된 토큰을 명시하면 401 거부
+        self.assertEqual(self.request(token="wrong", REMOTE_ADDR="127.0.0.1", HTTP_X_FORWARDED_FOR="192.168.88.10")[0], 401)
+        # 지정 IP의 토큰 없는 GET은 허용
+        self.assertEqual(self.request(HTTP_AUTHORIZATION="", REMOTE_ADDR="127.0.0.1", HTTP_X_FORWARDED_FOR="192.168.88.10")[0], 200)
+        # 지정 IP의 토큰 없는 POST는 확인 헤더(X-Operator-Confirm: confirmed) 없으면 401 거부
+        data = {"request_id": REQUEST, "controller_boot_id": BOOT, "enabled": True, "expected_revision": "0"}
+        self.response.read.return_value = json.dumps(
+            {"enabled": True, "revision": "1", "controller_boot_id": BOOT, "acknowledged_request_id": REQUEST}
+        ).encode()
+        self.assertEqual(
+            self.request("POST", HTTP_AUTHORIZATION="", data=data, REMOTE_ADDR="127.0.0.1", HTTP_X_FORWARDED_FOR="192.168.88.10")[0],
+            401,
+        )
+        # 확인 헤더가 있으면 토큰 없이 POST 전환 성공
+        code, body = self.request(
+            "POST",
+            HTTP_AUTHORIZATION="",
+            data=data,
+            REMOTE_ADDR="127.0.0.1",
+            HTTP_X_FORWARDED_FOR="192.168.88.10",
+            HTTP_X_OPERATOR_CONFIRM="confirmed",
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(body["acknowledged_request_id"], REQUEST)
+
 if __name__ == "__main__":
     unittest.main()

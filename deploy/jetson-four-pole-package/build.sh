@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 4폴 현장 Jetson 최종 패키지를 워크트리 검증 소스에서 조립한다. 출력 폴더가 있으면 중단한다.
 set -euo pipefail
-W=/media/sawwave/Learning11/CCTV-project/.worktrees/jetson-field-package-20261126
+# 로컬 worktree와 GitHub Actions 러너 모두에서 동일하게 동작하도록 스크립트 위치 기준으로 저장소 루트를 계산한다.
+W="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT=${1:?출력 폴더}
 NAME=${2:-hitron-four-pole-jetson-20261127-final}
 VERSION=${3:-$NAME}

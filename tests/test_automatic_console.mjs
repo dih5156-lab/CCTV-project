@@ -71,3 +71,32 @@ test('실제 연결 모듈은 입력을 비우고 이탈 시 메모리 토큰을
     assert.doesNotMatch(source,/localStorage|sessionStorage/);
   } finally {Object.assign(globalThis,original);}
 });
+test('지정 관제PC 자동 인증 시 POST에 확인 헤더를 붙이고 취소하면 전송하지 않는다', async () => {
+  const {mountAutomaticMode} = await import('../deploy/minipc-storage/automatic-mode.mjs');
+  const sent = [];
+  const request = sameOriginModeRequest(() => '', async (path, options) => {
+    sent.push({path, options});
+    const payload = options.method === 'POST'
+      ? {...state, enabled:true, revision:'1', acknowledged_request_id:JSON.parse(options.body).request_id}
+      : state;
+    return {ok:true, json:async () => payload};
+  }, {allowTrusted: () => true});
+  const elements = new Map();
+  const element = key => {
+    if (!elements.has(key)) elements.set(key,{textContent:'',hidden:false,disabled:false});
+    return elements.get(key);
+  };
+  const root = {innerHTML:'', querySelector:element};
+  let allow = false;
+  const client = createAutomaticModeClient({newId:() => 'confirm-1', request});
+  const panel = mountAutomaticMode(root, client, {confirmChange: () => allow});
+  await panel.refresh();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].options.headers.Authorization, undefined);
+  await element('[data-mode-on]').onclick();
+  assert.equal(sent.length, 1);
+  allow = true;
+  await element('[data-mode-on]').onclick();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].options.headers['X-Operator-Confirm'], 'confirmed');
+});

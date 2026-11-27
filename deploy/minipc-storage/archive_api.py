@@ -8,6 +8,7 @@ import base64
 import fcntl
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import math
@@ -674,6 +675,7 @@ ENV_KEYS = frozenset({
     "ARCHIVE_AUTOMATIC_CONFIG",
     "ARCHIVE_NODES_CONFIG",
     "ARCHIVE_INDEX_INTERVAL",
+    "ARCHIVE_OPERATOR_AUTO_CIDRS",
 })
 
 
@@ -728,11 +730,19 @@ class AutomaticModeProxy:
             raise ValueError("reader, operator and backend roles must differ")
         self.authorization = ("Bearer " + operator).encode("ascii")
 
-    def request(self, environ):
-        authorization = environ.get("HTTP_AUTHORIZATION", "").encode("utf-8")
-        if len(authorization) > 135 or not hmac.compare_digest(authorization, self.authorization):
-            raise APIError(401, "UNAUTHORIZED")
+    def request(self, environ, *, allow_trusted=False):
+        raw_auth = environ.get("HTTP_AUTHORIZATION", "")
         method = environ.get("REQUEST_METHOD")
+        if raw_auth:
+            authorization = raw_auth.encode("utf-8")
+            if len(authorization) > 135 or not hmac.compare_digest(authorization, self.authorization):
+                raise APIError(401, "UNAUTHORIZED")
+        elif allow_trusted:
+            # 지정 관제PC CIDR 자동 인증에서는 POST 시 브라우저 확인 헤더가 있을 때만 쓰기를 허용한다.
+            if method == "POST" and environ.get("HTTP_X_OPERATOR_CONFIRM") != "confirmed":
+                raise APIError(401, "UNAUTHORIZED")
+        else:
+            raise APIError(401, "UNAUTHORIZED")
         if method not in {"GET", "POST"}:
             raise APIError(405, "METHOD_NOT_ALLOWED")
         if environ.get("QUERY_STRING") or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
@@ -869,13 +879,19 @@ class NodeStatusProxy:
 
 
 class ArchiveAPI:
-    def __init__(self, root, token, console_file=None, automatic_config=None, nodes_config=None):
+    def __init__(self, root, token, console_file=None, automatic_config=None, nodes_config=None, operator_auto_cidrs=None):
         self.root = Path(root)
         if not self.root.is_absolute() or ".." in self.root.parts:
             raise ValueError("absolute archive root required")
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
             raise ValueError("private random token required")
         self.authorization = ("Bearer " + token).encode("ascii")
+        # 명시적으로 지정한 관제PC CIDR에서만 수동 운영자 토큰 입력 대신 확인 창 전환을 허용한다(기본 비활성).
+        self.operator_auto_networks = tuple(
+            ipaddress.ip_network(item.strip(), strict=False)
+            for item in (operator_auto_cidrs or "").split(",")
+            if item.strip()
+        )
         self.automatic = AutomaticModeProxy(automatic_config, token) if automatic_config else None
         self.nodes = NodeStatusProxy(nodes_config, token) if nodes_config else None
         self.console = None
@@ -945,6 +961,23 @@ class ArchiveAPI:
             checked(data.startswith(b"\x89PNG\r\n\x1a\n") if png else data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"))
             return data, "image/png" if png else "image/jpeg"
 
+    def _operator_auto_allowed(self, environ):
+        if not self.operator_auto_networks:
+            return False
+        if environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+            return False
+        remote = environ.get("REMOTE_ADDR", "")
+        candidate = remote
+        if remote in ("127.0.0.1", "::1"):
+            forwarded = environ.get("HTTP_X_FORWARDED_FOR", "")
+            candidate = forwarded.split(",")[-1].strip() if forwarded else remote
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            return False
+        address = getattr(address, "ipv4_mapped", None) or address
+        return any(address in network for network in self.operator_auto_networks)
+
     def __call__(self, environ, start_response):
         status, content_type = 200, "application/json"
         try:
@@ -955,9 +988,12 @@ class ArchiveAPI:
             if path == MODE_PATH:
                 if self.automatic is None:
                     raise APIError(503, "MODE_NOT_CONFIGURED")
-                result = self.automatic.request(environ)
+                result = self.automatic.request(environ, allow_trusted=self._operator_auto_allowed(environ))
             elif path == "/console" and self.console and environ.get("REQUEST_METHOD") == "GET" and not query:
-                result, content_type = self.console[0], "text/html; charset=utf-8"
+                html_bytes = self.console[0]
+                if self.automatic and self._operator_auto_allowed(environ):
+                    html_bytes = html_bytes.replace(b'<body class="archive-only"', b'<body class="archive-only" data-operator-auto="enabled"', 1)
+                result, content_type = html_bytes, "text/html; charset=utf-8"
             elif path in STATIC and environ.get("REQUEST_METHOD") == "GET" and not query:
                 filename, content_type = STATIC[path]
                 result = receive.read_file(Path(__file__).parent / filename, receive.MAX_JSON)
@@ -1066,7 +1102,7 @@ def main():
             raise ValueError("private token required")
     except (OSError, ValueError, UnicodeDecodeError):
         parser.error("private owned token/env file, archive root, and unprivileged port required")
-    app = ArchiveAPI(root, token, console_file, automatic_config, nodes_config)
+    app = ArchiveAPI(root, token, console_file, automatic_config, nodes_config, env.get("ARCHIVE_OPERATOR_AUTO_CIDRS"))
     index_interval = float(env.get("ARCHIVE_INDEX_INTERVAL", "30"))
     stop_indexer, indexer = start_background_indexer(root, interval=index_interval)
     try:
