@@ -69,14 +69,18 @@ sys.path.insert(0, str(root))
 from client import api, settings
 cfg, ctx = settings(root)
 sec = json.loads((root / "credentials.json").read_text())
+def tok_for(ep):
+    # etcd 단순 토큰은 발급 멤버에서만 유효하므로 각 엔드포인트별로 인증한다.
+    return api(ep, ctx, "/v3/auth/authenticate", {"name": cfg["user"], "password": sec[cfg["user"]]})["token"]
 ep0 = cfg["endpoints"][0]
-tok = api(ep0, ctx, "/v3/auth/authenticate", {"name": cfg["user"], "password": sec[cfg["user"]]})["token"]
+tok0 = tok_for(ep0)
 enc = lambda s: base64.b64encode(s.encode()).decode()
 def get_key(suffix):
-    kvs = api(ep0, ctx, "/v3/kv/range", {"key": enc("/smartpole/owner-partitioned-v1/" + suffix)}, tok).get("kvs", [])
+    kvs = api(ep0, ctx, "/v3/kv/range", {"key": enc("/smartpole/owner-partitioned-v1/" + suffix)}, tok0).get("kvs", [])
     return json.loads(base64.b64decode(kvs[0]["value"])) if kvs else None
 members = []
 for ep in cfg["endpoints"]:
+    tok = tok0 if ep == ep0 else tok_for(ep)
     st = api(ep, ctx, "/v3/maintenance/status", {}, tok)
     al = api(ep, ctx, "/v3/maintenance/alarm", {"action": "GET"}, tok)
     members.append({
