@@ -2,14 +2,14 @@
 
 현장 4폴(폴당 Jetson 1대 + 미니PC 1대 + 카메라 4대 = 총 8대 장비, 16채널)에 **개발용 Jetson(`.176`) 없이** 독립 배포·운영·지속 업데이트하는 표준 절차다. 모든 배포 버전 이력과 체크섬은 [RELEASE_REGISTRY.md](RELEASE_REGISTRY.md)에 등록·관리한다.
 
-## 1. 배포 묶음 3종 (`four-pole-v1.0.0` 기준)
+## 1. 배포 묶음 3종 (`four-pole-v1.1.1` 기준)
 
-1. **미니PC 패키지**: `minipc-four-pole-20261127.tar.gz` (`four-pole-web-20261127-01`)
-   - 포함: `receive.py`, `prune_archive.py`, `cctv-minipc-prune.{service,timer}.example`, `console.tar.gz`(웹 콘솔·30초 백그라운드 색인기 포함 `archive_api.py`·로컬 `mediamtx-minipc-4ch.yml.example`), `prepare.py`, `SHA256SUMS`
+1. **미니PC 패키지**: `minipc-four-pole-20261130.tar.gz` (`four-pole-web-20261130-04`)
+   - 포함: `receive.py`, `prune_archive.py`, `cctv-minipc-prune.{service,timer}.example`, `console.tar.gz`(현장 단독 관제 UI·시간대별 위험단계 통계·빠른 사건 검색·30초 백그라운드 색인기 포함 `archive_api.py`·로컬 `mediamtx-minipc-4ch.yml.example`), `prepare.py`, `SHA256SUMS`
 2. **현장 설정 생성기**: `hitron-four-pole-site.tar.gz`
    - 포함: `configure_site.py`, `site.example.json`, `SITE_SETUP.ko.md`
-3. **Jetson 최종 패키지**: `hitron-four-pole-jetson-20261127-final.tar.gz`
-   - 포함: `VERSION.json`, `kit/`(16채널 `auto_pole.py`, 이어 송신 `serve.py`, `seal_legacy_backlog.py`, `prune_sessions.py`, 일일 자동 정리 systemd 타이머 예시), `overlay/`(9종), `ops-tools/`(`run_etcd_72h_prune.py`, `prune_owner_history.py`, `check_db_health.py` 등), `install.py`
+3. **Jetson 최종 패키지**: `hitron-four-pole-jetson-20261130-final.tar.gz` (`four-pole-v1.1.0`)
+   - 포함: `VERSION.json`, `kit/`(16채널·재기동 자가복구 `auto_pole.py`, 인증 갱신 3회 재시도 `serve.py`, `seal_legacy_backlog.py`, `prune_sessions.py`, 일일 자동 정리 systemd 타이머 예시), `overlay/`(10종, `edge_handoff.py` 포함), `ops-tools/`(`run_etcd_72h_prune.py`, `prune_owner_history.py`, `check_db_health.py` 등), `install.py`
 
 ## 2. 현장 제원값 설정 위치 (딱 3곳)
 
@@ -40,7 +40,7 @@
 각 미니PC의 **수신 전용 Ubuntu 계정**에서 실행한다(`a`와 `<미니PC-IP>`를 해당 폴 값으로 교체).
 
 ```bash
-tar -xzf minipc-four-pole-20261127.tar.gz && cd kit
+tar -xzf minipc-four-pole-20261130.tar.gz && cd kit
 sha256sum -c SHA256SUMS
 python3 -B prepare.py a <미니PC-A-IP> \
   --identity-file /home/sawwave/.ssh/minipc_sender \
@@ -76,12 +76,12 @@ python3 -B prepare.py a <미니PC-A-IP> \
 
 1. 각 Jetson에서 버전별 격리 폴더로 설치 및 16채널 6 FPS 정책 자동 검증:
    ```bash
-   tar -xzf hitron-four-pole-jetson-20261127-final.tar.gz
-   python3 -B hitron-four-pole-jetson-20261127-final/install.py \
+   tar -xzf hitron-four-pole-jetson-20261130-final.tar.gz
+   python3 -B hitron-four-pole-jetson-20261130-final/install.py \
      --node jetson-a \
-     --dest "$HOME/four-pole-v1.0.0" \
+     --dest "$HOME/four-pole-v1.1.0" \
      --fleet-layout "$HOME/poc-site-a-01/fleet-layout.json"
-   ln -sfn "$HOME/four-pole-v1.0.0" "$HOME/four-pole-current"
+   ln -sfn "$HOME/four-pole-v1.1.0" "$HOME/four-pole-current"
    ```
    - 출력 마지막 `"status": "POLICY_OK"` 및 `~/four-pole-current/VERSION.json`·`install-check.json` 확인.
 2. 운영 전환 전 **공용 자동 모드 OFF** 확인 후, `D → C → B → A` 순서로 `cctv-edge-auto-four-pole.conf.example` 반영 → 서비스 재시작:
