@@ -433,16 +433,62 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   let cameraOnlineMap = new Map();
 
 
-  // 노드 실측 보고가 갱신될 때마다 카메라별 ON/OFF 상태를 개요 카드에 반영한다.
+  // 노드 실측 보고가 갱신될 때마다 카메라별 ON/OFF 상태를 개요 카드에 반영하고,
+  // 4폴 현장 카메라(a-1~d-4 등)가 동적으로 연결된 경우에도 자동으로 목록에 병합한다.
+  function mergeDiscoveredCameras(extraIds) {
+    if (!Array.isArray(extraIds) || !extraIds.length) return false;
+    const known = new Set(overviewCameras.map((c) => String(c.camera_id || c.id || "")));
+    let added = false;
+    for (const rawId of extraIds) {
+      const cid = String(rawId || "").trim();
+      if (!cid || known.has(cid)) continue;
+      known.add(cid);
+      overviewCameras.push({
+        camera_id: cid,
+        name: cid,
+        location: "",
+        ip_label: "",
+        resolution: "",
+        target_fps: null,
+        note: "",
+      });
+      added = true;
+    }
+    if (added) {
+      overviewCameras.sort((a, b) => String(a.camera_id || a.id || "").localeCompare(String(b.camera_id || b.id || "")));
+      syncModelChannelOptions();
+      syncArchiveCameras();
+    }
+    return added;
+  }
+
   win.__cctvOnNodeUpdate = (data) => {
     const nextMap = new Map();
+    const discovered = [];
+    // 여러 노드 중 한 노드라도 정상 running으로 보고하면 ON으로 유지해, 비배정 피어의 stopped가 덮어쓰지 못하게 한다.
     for (const node of data?.nodes || []) {
       const nodeOnline = node.freshness === "online" && node.simulation === false;
       for (const cam of node.cameras || []) {
+        if (!cam?.camera_id) continue;
+        discovered.push(cam.camera_id);
         const isRunning = nodeOnline && cam.freshness === "online" && cam.reported_status === "running";
-        nextMap.set(cam.camera_id, isRunning);
+        if (isRunning) {
+          nextMap.set(cam.camera_id, true);
+        } else if (!nextMap.has(cam.camera_id)) {
+          nextMap.set(cam.camera_id, false);
+        }
       }
     }
+    for (const owner of data?.ownerships || []) {
+      if (!owner?.camera_id) continue;
+      discovered.push(owner.camera_id);
+      if (owner.status === "confirmed" && owner.executing_node) {
+        nextMap.set(owner.camera_id, true);
+      } else if (!nextMap.has(owner.camera_id)) {
+        nextMap.set(owner.camera_id, false);
+      }
+    }
+    mergeDiscoveredCameras(discovered);
     cameraOnlineMap = nextMap;
     renderOverviewCameras();
   };
@@ -544,26 +590,26 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       nameInput.type = "text";
       nameInput.maxLength = 64;
       nameInput.value = cam.name || "";
-      nameInput.placeholder = "예: 스마트폴 카메라 100";
+      nameInput.placeholder = "예: 1번 폴 정문 카메라";
 
       const locInput = doc.createElement("input");
       locInput.type = "text";
       locInput.maxLength = 96;
       locInput.value = cam.location || "";
-      locInput.placeholder = "예: 야탑교 1번 스마트폴";
+      locInput.placeholder = "예: 현장 1번 스마트폴";
 
       const ipInput = doc.createElement("input");
       ipInput.type = "text";
       ipInput.maxLength = 64;
       ipInput.value = cam.ip_label || defaults.ip_label;
-      ipInput.placeholder = "예: 192.168.0.100";
+      ipInput.placeholder = "예: 카메라 IP 또는 RTSP 주소";
 
       const resSelect = doc.createElement("select");
-      for (const optVal of ["1280x720", "1920x1080", "2560x1440", "640x480"]) {
+      for (const optVal of ["", "1280x720", "1920x1080", "2560x1440", "3840x2160", "640x480"]) {
         const opt = doc.createElement("option");
         opt.value = optVal;
-        opt.textContent = optVal;
-        if ((cam.resolution || defaults.resolution) === optVal) opt.selected = true;
+        opt.textContent = optVal || "자동 (카메라 원본)";
+        if ((cam.resolution || "") === optVal) opt.selected = true;
         resSelect.append(opt);
       }
 
@@ -571,7 +617,8 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       fpsInput.type = "number";
       fpsInput.min = "1";
       fpsInput.max = "60";
-      fpsInput.value = String(cam.target_fps || defaults.target_fps);
+      fpsInput.placeholder = "자동";
+      fpsInput.value = cam.target_fps ? String(cam.target_fps) : "";
 
       const noteInput = doc.createElement("input");
       noteInput.type = "text";
@@ -609,7 +656,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
           location: locInput.value.trim(),
           ip_label: ipInput.value.trim(),
           resolution: resSelect.value,
-          target_fps: Math.max(1, Math.min(60, Number(fpsInput.value) || 25)),
+          target_fps: fpsInput.value.trim() ? Math.max(1, Math.min(60, Number(fpsInput.value) || 25)) : null,
           note: noteInput.value.trim(),
         };
         saveBtn.disabled = true;
@@ -1120,6 +1167,10 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
             playAlertChime(fresh.some((item) => item.event_type === "fall_detected"));
           }
         }
+      }
+      if (!overviewCameras.length && Array.isArray(body.cameras) && body.cameras.length) {
+        mergeDiscoveredCameras(body.cameras);
+        renderOverviewCameras();
       }
       renderAlertBanner();
       syncArchiveCameras();

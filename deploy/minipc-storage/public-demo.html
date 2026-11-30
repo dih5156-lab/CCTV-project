@@ -2051,6 +2051,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
             <div class="panel-head">
               <h2>위험구역 그리기</h2>
               <div class="toolbar">
+                <button type="button" id="zone-model-toggle" class="zone-model-toggle" aria-pressed="true" title="위험구역 편집 중 라이브 화면의 AI 탐지 박스를 일시 숨기거나 다시 표시합니다">탐지 모델 그리기: ON</button>
                 <button id="load-zone-editor">불러오기</button>
                 <button id="finish-zone" class="primary">구역 추가</button>
               </div>
@@ -2233,9 +2234,9 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
 <section class="panel">
             <div class="panel-head"><h2>카메라별 처리 현황</h2><span class="badge" data-performance-status>실측 연결 전</span></div>
             <div class="performance-table" tabindex="0" role="region" aria-label="카메라별 처리 성능 표, 좁은 화면에서 좌우 스크롤">
-              <table><caption>필수 모델 추론 처리율(추론 처리 FPS, 입력 영상 FPS와 구분)·평균 추론 지연·누적 프레임 드롭·현재 대기량을 비교합니다. 값이 없거나 보고가 오래되면 미확인으로 표시합니다.</caption>
-                <thead><tr><th scope="col">카메라</th><th scope="col">장비</th><th scope="col">담당 상태</th><th scope="col">추론 처리 FPS</th><th scope="col">평균 추론</th><th scope="col">누적 드롭</th><th scope="col">대기 프레임</th><th scope="col">최근 보고</th></tr></thead>
-                <tbody data-performance-rows><tr><td colspan="8" class="monitor-empty">장비·카메라 보고 연결 전 · 실제 담당권과 성능은 아직 확인하지 않았습니다.</td></tr></tbody>
+              <table><caption>필수 모델 추론 처리율(추론 처리 FPS)·프레임 처리 간격·연속 가동 시간을 비교합니다. 미실행·지연 표본은 중지 또는 미확인으로 표시합니다.</caption>
+                <thead><tr><th scope="col">카메라</th><th scope="col">장비</th><th scope="col">담당 상태</th><th scope="col">추론 처리 FPS</th><th scope="col">프레임 간격</th><th scope="col">가동 시간</th><th scope="col">최근 보고</th></tr></thead>
+                <tbody data-performance-rows><tr><td colspan="7" class="monitor-empty">장비·카메라 보고 연결 전 · 실제 담당권과 성능은 아직 확인하지 않았습니다.</td></tr></tbody>
               </table>
             </div>
           </section>

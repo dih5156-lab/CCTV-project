@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {metric, nodeView, mountNodeStatus, remainingLifetime, ownershipText} from '../deploy/minipc-storage/node-status.mjs';
+import {metric, nodeView, mountNodeStatus, remainingLifetime, ownershipText, ownershipTooltip, formatUptime} from '../deploy/minipc-storage/node-status.mjs';
 
 test('표본 잔여시간에서 왕복 지연을 차감하고 만료 응답을 표시하지 않는다', () => {
   assert.equal(remainingLifetime({expires_in_seconds:1}, 250), 750);
@@ -99,10 +99,14 @@ test('상위 조회 실패시 이전 정상값을 남기지 않는다', async ()
 
 test('원래 담당과 배정·실행 관측을 구분하고 다른 노드 보고는 완료로 표시하지 않는다', () => {
   const owner = {camera_id:'camera_1', origin_node:'jetson-a', assigned_node:'jetson-b', executing_node:'jetson-b', status:'confirmed'};
-  assert.match(ownershipText(owner, 'jetson-b'), /원래 JETSON-A → 배정 JETSON-B.*조회 표본 기준 실행 확인/);
+  assert.equal(ownershipText(owner, 'jetson-b'), '대체 실행 (A→B)');
+  assert.equal(ownershipText({...owner, assigned_node:'jetson-a', executing_node:'jetson-a'}, 'jetson-a'), '정상 실행');
   assert.match(ownershipText(owner, 'jetson-a'), /불일치/);
   assert.match(ownershipText({...owner, origin_node:null}), /원래 미설정/);
-  assert.match(ownershipText({...owner, status:'execution_unverified', executing_node:null}), /실행 미확인/);
+  assert.equal(ownershipText({...owner, status:'execution_unverified', executing_node:null}), '대체 대기 (A→B)');
+  assert.equal(ownershipText({...owner, assigned_node:'jetson-a', status:'execution_unverified', executing_node:null}), '실행 미확인');
+  assert.match(ownershipTooltip(owner, 'jetson-b'), /원래 JETSON-A · 배정 JETSON-B · 실행 JETSON-B/);
+  assert.equal(formatUptime(3665), '1시간 1분');
 });
 
 test('보고가 없는 설정 카메라도 담당 조회 실패를 표시한다', async () => {
@@ -116,7 +120,7 @@ test('보고가 없는 설정 카메라도 담당 조회 실패를 표시한다'
     const cells = doc.querySelector('[data-performance-rows]').children[0].children;
     assert.equal(cells[0].textContent, 'camera_2');
     assert.equal(cells[1].textContent, '보고 없음');
-    assert.match(cells[2].textContent, /담당 조회 미확인/);
+    assert.match(cells[2].children[0].textContent, /담당 조회 미확인/);
     mounted.stop();
     assert.equal(doc.querySelector('[data-performance-rows]').children[0].children[0].textContent, '현재 장비·카메라 상태 미확인');
   } finally { mounted.stop(); }
@@ -132,7 +136,7 @@ test('4노드 구성에서 비배정 노드의 정상 stopped 대기 슬롯은 �
         node_id: 'jetson-a', freshness: 'online', simulation: false,
         resources: {cpu_percent: 25, gpu_percent: 40, memory_percent: 12},
         cameras: [
-          {camera_id: 'camera_100', freshness: 'online', reported_status: 'running', inference_fps: 10.0, observed_at: '2026-11-19T00:00:00Z'},
+          {camera_id: 'camera_100', freshness: 'online', reported_status: 'running', inference_fps: 10.0, avg_frame_ms: 100.0, uptime_seconds: 125, observed_at: '2026-11-19T00:00:00Z'},
           {camera_id: 'camera_200', freshness: 'online', reported_status: 'stopped', inference_fps: null, observed_at: '2026-11-19T00:00:00Z'},
         ],
       },
@@ -155,7 +159,8 @@ test('4노드 구성에서 비배정 노드의 정상 stopped 대기 슬롯은 �
     doc.querySelector('[data-node-token]').value = 'test-reader';
     doc.querySelector('[data-node-login]').listeners.submit({preventDefault(){}});
     await tick();
-    const rendered = doc.querySelector('[data-performance-rows]').children.map(tr => tr.children.map(td => td.textContent));
+    const cellText = td => td.children.length ? td.children[0].textContent : td.textContent;
+    const rendered = doc.querySelector('[data-performance-rows]').children.map(tr => tr.children.map(cellText));
     // jetson-a의 stopped camera_200은 숨겨지고, jetson-b의 비정상 running camera_100은 불일치로 노출되어야 한다.
     assert.equal(rendered.length, 3);
     assert.deepEqual(rendered.map(r => [r[0], r[1]]), [
@@ -163,7 +168,10 @@ test('4노드 구성에서 비배정 노드의 정상 stopped 대기 슬롯은 �
       ['camera_100', 'JETSON-B'],
       ['camera_200', 'JETSON-B'],
     ]);
+    assert.equal(rendered[0][2], '정상 실행');
+    assert.equal(rendered[0][4], '100.0 ms');
+    assert.equal(rendered[0][5], '2분 5초');
     assert.match(rendered[1][2], /불일치/);
-    assert.match(rendered[2][2], /원래 JETSON-A → 배정 JETSON-B.*조회 표본 기준 실행 확인/);
+    assert.equal(rendered[2][2], '대체 실행 (A→B)');
   } finally { mounted.stop(); }
 });

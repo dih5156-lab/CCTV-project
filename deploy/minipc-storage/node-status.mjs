@@ -9,6 +9,27 @@ export function formatNodeLabel(value) {
   return /^jetson-[a-z0-9_-]+$/i.test(value) ? value.toUpperCase() : value;
 }
 
+// 긴 장비명(jetson-a)을 담당 상태 배지에서는 짧은 약어(A)로 축약해 한 줄 가독성을 높인다.
+function shortNodeLabel(value) {
+  if (!value || typeof value !== 'string') return '미설정';
+  const match = /^jetson-([a-z0-9_-]+)$/i.exec(value);
+  return match ? match[1].toUpperCase() : value;
+}
+
+// 연속 가동 초(uptime_seconds)를 현장 운영자가 읽기 쉬운 한글 시간으로 변환한다.
+export function formatUptime(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '-';
+  const total = Math.floor(seconds);
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `${days}일 ${hours}시간`;
+  if (hours > 0) return `${hours}시간 ${mins}분`;
+  if (mins > 0) return `${mins}분 ${secs}초`;
+  return `${secs}초`;
+}
+
 // UTC ISO 시각을 한국 표준시(KST, Asia/Seoul) YYYY-MM-DD HH:mm:ss KST 형식으로 통일한다.
 function formatKst(value, fallback = '미수신') {
   if (!value || typeof value !== 'string') return fallback;
@@ -42,7 +63,7 @@ export function remainingLifetime(data, elapsedMs) {
 export function nodeView(node) {
   const measured = node.freshness === 'online' && node.simulation === false;
   const status = node.simulation === true ? '모형 보고' :
-    ({online: '최근 보고', stale: '보고 지연 · 연결 확인 필요', pending: '미수신'})[node.freshness] || '미확인';
+    ({online: '최근 보고', stale: '보고 지연', pending: '미수신'})[node.freshness] || '미확인';
   return {id: node.node_id, status, freshness: node.freshness,
     cpu: metric(measured ? node.resources?.cpu_percent : null, '%'),
     gpu: metric(measured ? node.resources?.gpu_percent : null, '%'),
@@ -51,29 +72,70 @@ export function nodeView(node) {
     gpuNum: measured && typeof node.resources?.gpu_percent === 'number' ? node.resources.gpu_percent : null,
     memoryNum: measured && typeof node.resources?.memory_percent === 'number' ? node.resources.memory_percent : null,
     sampled: formatKst(node.sampled_at, '미수신'),
-    cameras: (node.cameras || []).map(camera => ({
-      id: camera.camera_id,
-      reportedStatus: measured && camera.freshness === 'online' ? (camera.reported_status || null) : null,
-      status: measured && camera.freshness === 'online' ? `${camera.reported_status || '미확인'} · 담당권 미확인` : '현재 상태 미확인',
-      fps: metric(measured && camera.freshness === 'online' ? camera.inference_fps : null),
-      fpsNum: measured && camera.freshness === 'online' && typeof camera.inference_fps === 'number' ? camera.inference_fps : null,
-      observed: formatKst(camera.observed_at, '미수신')
-    }))};
+    cameras: (node.cameras || []).map(camera => {
+      const online = measured && camera.freshness === 'online';
+      const fpsNum = online && typeof camera.inference_fps === 'number' ? camera.inference_fps : null;
+      const frameMsNum = online && typeof camera.avg_frame_ms === 'number'
+        ? camera.avg_frame_ms
+        : (fpsNum && fpsNum > 0 ? Math.round((1000 / fpsNum) * 10) / 10 : null);
+      const uptimeNum = online && typeof camera.uptime_seconds === 'number' ? camera.uptime_seconds : null;
+      return {
+        id: camera.camera_id,
+        reportedStatus: online ? (camera.reported_status || null) : null,
+        status: online ? `${camera.reported_status || '미확인'} · 담당권 미확인` : '현재 상태 미확인',
+        fps: online && camera.reported_status === 'stopped' && fpsNum === null ? '중지' : metric(online ? camera.inference_fps : null),
+        fpsNum,
+        frameMs: frameMsNum !== null ? `${frameMsNum.toFixed(1)} ms` : '-',
+        uptime: uptimeNum !== null ? formatUptime(uptimeNum) : '-',
+        observed: formatKst(camera.observed_at, '미수신'),
+      };
+    })};
 }
 
+// 담당 상태를 한 줄로 읽히도록 간결하게 요약한다. (전체 경로는 tooltip에 유지)
 export function ownershipText(owner, reportingNode) {
   if (!owner) return '담당권 미확인';
+  if (owner.executing_node && reportingNode && owner.executing_node !== reportingNode) {
+    return '담당 불일치';
+  }
+  const hasOrigin = Boolean(owner.origin_node);
+  const handoff = hasOrigin && owner.assigned_node && owner.origin_node !== owner.assigned_node;
+  const route = handoff ? ` (${shortNodeLabel(owner.origin_node)}→${shortNodeLabel(owner.assigned_node)})` : '';
+  switch (owner.status) {
+    case 'confirmed':
+      return handoff ? `대체 실행${route}` : (hasOrigin ? '정상 실행' : '실행 확인 (원래 미설정)');
+    case 'switching':
+      return `인계 중${route}`;
+    case 'awaiting_results':
+      return `결과 대기${route}`;
+    case 'execution_unverified':
+      return handoff ? `대체 대기${route}` : '실행 미확인';
+    case 'preparing':
+      return '준비 중';
+    case 'unassigned':
+      return '배정 없음';
+    case 'unknown':
+      return '담당 조회 미확인';
+    default:
+      return '미확인';
+  }
+}
+
+export function ownershipTone(owner, reportingNode) {
+  if (!owner) return '';
+  if (owner.executing_node && reportingNode && owner.executing_node !== reportingNode) return 'bad';
+  if (owner.status === 'confirmed') return 'good';
+  if (owner.status === 'switching' || owner.status === 'preparing') return 'blue';
+  return 'warn';
+}
+
+export function ownershipTooltip(owner, reportingNode) {
+  if (!owner) return '';
   const origin = owner.origin_node ? formatNodeLabel(owner.origin_node) : '미설정';
   const assigned = owner.assigned_node ? formatNodeLabel(owner.assigned_node) : '미확인';
-  const states = {unknown:'담당 조회 미확인', unassigned:'배정 없음', preparing:'준비 중',
-    execution_unverified:'실행 미확인', awaiting_results:'최근 결과 대기',
-    confirmed:'조회 표본 기준 실행 확인', switching:'실행 관측 · 인계 준비 중'};
-  let state = states[owner.status] || '미확인';
-  if (owner.executing_node && reportingNode && owner.executing_node !== reportingNode) {
-    state = '이 보고는 현재 담당 실행과 불일치';
-  }
-  // 원래 담당은 설정값이고 실행 장비는 대조 결과다. 직전 담당으로 원래 값을 추정하지 않는다.
-  return `원래 ${origin} → 배정 ${assigned} · ${state}`;
+  const executing = owner.executing_node ? formatNodeLabel(owner.executing_node) : '미확인';
+  const mismatch = owner.executing_node && reportingNode && owner.executing_node !== reportingNode ? ' · 보고 장비 불일치' : '';
+  return `원래 ${origin} · 배정 ${assigned} · 실행 ${executing}${mismatch}`;
 }
 
 export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
@@ -92,7 +154,7 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
   let token = '', generation = 0, timer, expiry, controller;
   const history = [];
   const MAX_HISTORY = 30;
-  const SERIES_COLORS = ['#0f766e', '#2563eb', '#d97706', '#dc2626', '#7c3aed'];
+  const SERIES_COLORS = ['#0f766e', '#2563eb', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#be185d', '#4f46e5'];
   const element = (tag, text, className = '') => {
     const item = doc.createElement(tag);
     item.textContent = text;
@@ -103,7 +165,7 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
   function renderTrendChart(figure, seriesList, {maxY = 100, unit = '%', emptyText = '실측 이력 연결 전'} = {}) {
     if (!figure) return;
     const caption = typeof figure.querySelector === 'function' ? figure.querySelector('figcaption') : null;
-    const validSeries = seriesList.filter(s => s.values.some(v => typeof v === 'number' && Number.isFinite(v)));
+    const validSeries = seriesList.filter(s => s.alwaysShow || s.values.some(v => typeof v === 'number' && Number.isFinite(v)));
     figure.replaceChildren();
     if (!validSeries.length) {
       figure.append(element('div', emptyText, 'monitor-empty'));
@@ -129,7 +191,8 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
       const item = element('span', '', 'trend-legend-item');
       const sw = element('span', '', 'trend-legend-swatch');
       sw.style.background = color;
-      item.append(sw, doc.createTextNode(`${s.label} ${latest != null ? `${latest.toFixed(1)}${unit}` : '-'}`));
+      const suffix = s.stopped ? ' (중지)' : '';
+      item.append(sw, doc.createTextNode(`${s.label} ${latest != null ? `${latest.toFixed(1)}${unit}` : '-'}${suffix}`));
       legend.append(item);
 
       const pts = [];
@@ -142,7 +205,8 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
       });
       if (pts.length >= 2) {
         const poly = pts.map(([x, y]) => `${x},${y}`).join(' ');
-        svgParts.push(`<polyline fill="none" stroke="${color}" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="${poly}"/>`);
+        const dash = s.stopped ? ' stroke-dasharray="4 3"' : '';
+        svgParts.push(`<polyline fill="none" stroke="${color}" stroke-width="2.2"${dash} stroke-linejoin="round" stroke-linecap="round" points="${poly}"/>`);
       }
       if (pts.length >= 1) {
         const [lx, ly] = pts[pts.length - 1];
@@ -163,7 +227,8 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
       return;
     }
     const nodeIds = [...new Set(history.flatMap(h => Object.keys(h.nodes)))];
-    const camIds = [...new Set(history.flatMap(h => Object.keys(h.cameras)))];
+    const camIds = [...new Set(history.flatMap(h => Object.keys(h.cameras)))].sort();
+    const latestSample = history[history.length - 1];
     renderTrendChart(
       trendCpu,
       nodeIds.map(id => ({label: formatNodeLabel(id), values: history.map(h => h.nodes[id]?.cpu ?? null)})),
@@ -176,16 +241,22 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
     );
     const maxFpsSeen = Math.max(15, ...history.flatMap(h => Object.values(h.cameras).filter(v => typeof v === 'number')));
     const fpsCeiling = Math.ceil(maxFpsSeen / 5) * 5;
+    // 연결·배정된 모든 카메라가 중지 상태여도 범례와 그래프에서 누락되지 않고 0.0 FPS (중지)로 표시한다.
     renderTrendChart(
       trendFps,
-      camIds.map(id => ({label: id, values: history.map(h => h.cameras[id] ?? null)})),
+      camIds.map(id => ({
+        label: id,
+        values: history.map(h => h.cameras[id] ?? null),
+        alwaysShow: true,
+        stopped: Boolean(latestSample?.stoppedCams?.[id]),
+      })),
       {maxY: fpsCeiling, unit: ' FPS'}
     );
   }
   function clear(label) {
     grid.replaceChildren(element('div', label, 'panel monitor-empty'));
     const row = doc.createElement('tr'), cell = element('td', '현재 장비·카메라 상태 미확인');
-    cell.colSpan = 8; row.append(cell); rows.replaceChildren(row);
+    cell.colSpan = 7; row.append(cell); rows.replaceChildren(row);
     status.textContent = label;
     performanceStatus.textContent = '미확인';
   }
@@ -210,6 +281,7 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
     const seen = new Set();
     const sampleNodes = {};
     const sampleCams = {};
+    const stoppedCams = {};
     for (const raw of data.nodes) {
       const node = nodeView(raw);
       sampleNodes[node.id] = {cpu: node.cpuNum, gpu: node.gpuNum, memory: node.memoryNum};
@@ -239,26 +311,65 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
         // 4노드×4채널 구성에서 비배정 피어의 정상 대기(stopped) 감독자는 숨기고, 비정상 실행(running 등)만 불일치로 노출한다.
         if (owner && camera.reportedStatus === 'stopped' && owner.assigned_node !== node.id) continue;
         seen.add(camera.id);
-        if (typeof camera.fpsNum === 'number') sampleCams[camera.id] = camera.fpsNum;
+        if (typeof camera.fpsNum === 'number') {
+          sampleCams[camera.id] = camera.fpsNum;
+          stoppedCams[camera.id] = false;
+        } else if (!(camera.id in sampleCams)) {
+          // 배정되었지만 현재 중지(stopped)된 카메라도 추이 차트에 0.0 FPS(중지)로 표기해 4대 상태를 한눈에 확인하게 한다.
+          sampleCams[camera.id] = 0;
+          stoppedCams[camera.id] = true;
+        }
         const row = doc.createElement('tr');
-        const cameraStatus = owner ? ownershipText(owner, node.id) : camera.status;
-        for (const text of [camera.id, formatNodeLabel(node.id), cameraStatus, camera.fps, '미확인', '미확인', '미확인', camera.observed]) row.append(element('td', text));
+        const statusCell = doc.createElement('td');
+        const statusText = owner ? ownershipText(owner, node.id) : camera.status;
+        if (owner) {
+          const pill = element('span', statusText, `badge ownership-pill ${ownershipTone(owner, node.id)}`.trim());
+          pill.title = ownershipTooltip(owner, node.id);
+          statusCell.append(pill);
+        } else {
+          statusCell.textContent = statusText;
+        }
+        row.append(
+          element('td', camera.id),
+          element('td', formatNodeLabel(node.id)),
+          statusCell,
+          element('td', camera.fps),
+          element('td', camera.frameMs),
+          element('td', camera.uptime),
+          element('td', camera.observed),
+        );
         rows.append(row);
       }
     }
-    history.push({nodes: sampleNodes, cameras: sampleCams});
-    if (history.length > MAX_HISTORY) history.shift();
-    renderTrends();
-    // 실행 보고가 없는 설정 카메라도 배정 없음/조회 실패를 숨기지 않는다.
+    // 실행 보고가 없는 설정 카메라도 표와 추이 차트에서 누락되지 않게 표시한다.
     for (const owner of owners.values()) {
       if (seen.has(owner.camera_id)) continue;
+      if (!(owner.camera_id in sampleCams)) {
+        sampleCams[owner.camera_id] = 0;
+        stoppedCams[owner.camera_id] = true;
+      }
       const row = doc.createElement('tr');
-      for (const text of [owner.camera_id, '보고 없음', ownershipText(owner), '미확인', '미확인', '미확인', '미확인', formatKst(owner.observed_at, '미수신')]) row.append(element('td', text));
+      const statusCell = doc.createElement('td');
+      const pill = element('span', ownershipText(owner), `badge ownership-pill ${ownershipTone(owner)}`.trim());
+      pill.title = ownershipTooltip(owner);
+      statusCell.append(pill);
+      row.append(
+        element('td', owner.camera_id),
+        element('td', '보고 없음'),
+        statusCell,
+        element('td', '미확인'),
+        element('td', '-'),
+        element('td', '-'),
+        element('td', formatKst(owner.observed_at, '미수신')),
+      );
       rows.append(row);
     }
+    history.push({nodes: sampleNodes, cameras: sampleCams, stoppedCams});
+    if (history.length > MAX_HISTORY) history.shift();
+    renderTrends();
     if (!rows.children.length) {
       const row = doc.createElement('tr'), cell = element('td', '보고된 카메라 없음 · 담당권 미확인');
-      cell.colSpan = 8; row.append(cell); rows.append(row);
+      cell.colSpan = 7; row.append(cell); rows.append(row);
     }
     status.textContent = '조회됨'; performanceStatus.textContent = '노드 보고 기준';
     message.textContent = '원래 담당은 설정값이며 실행 확인은 조회 표본 기준입니다. 보고 지연은 통신 단절 확정이나 인계 완료를 뜻하지 않습니다.';

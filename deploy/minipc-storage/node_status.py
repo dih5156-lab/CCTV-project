@@ -96,10 +96,34 @@ def project_nodes(payload, expected_nodes, *, now=None):
             status = service.get("status")
             if status is not None:
                 identifier(status)
+            fps = number(service.get("inference_fps"), 10000) if usable else None
+            # 실측 보고의 inference_observation(elapsed_seconds/frames) 또는 inference_fps로 프레임 처리 간격(ms)을 계산한다.
+            avg_frame_ms = None
+            obs = service.get("inference_observation")
+            if usable and isinstance(obs, dict):
+                elapsed = number(obs.get("elapsed_seconds"), 86400)
+                frames = number(obs.get("frames"), 1000000)
+                if elapsed is not None and frames is not None and elapsed > 0 and frames > 0:
+                    avg_frame_ms = round((elapsed / frames) * 1000.0, 1)
+            if avg_frame_ms is None and fps is not None and fps > 0:
+                avg_frame_ms = round(1000.0 / fps, 1)
+            uptime_seconds = (
+                number(service.get("uptime_seconds"), 365 * 86400)
+                if usable and status == "running"
+                else None
+            )
+            models_verified = (
+                service.get("models_verified")
+                if usable and type(service.get("models_verified")) is bool
+                else None
+            )
             cameras.append({
                 "camera_id": camera_id, "freshness": "online" if usable else "stale",
                 "reported_status": status if usable else None,
-                "inference_fps": number(service.get("inference_fps"), 10000) if usable else None,
+                "inference_fps": fps,
+                "avg_frame_ms": avg_frame_ms,
+                "uptime_seconds": uptime_seconds,
+                "models_verified": models_verified,
                 "observed_at": observed.isoformat() if observed else None,
                 "ownership": "not_checked",
                 # 지연·드롭·대기량은 노드 보고에 없으므로 다른 지표로 대신하지 않는다.
