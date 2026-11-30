@@ -1196,7 +1196,91 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     return true;
   }
 
-  win.__cctvRenderHourlyChart = () => renderHourlySeverityChart(latestSummary);
+  // 개요 탭 상단 누적 KPI·유형별 도넛·시간별 위험단계 차트를 모두 오늘(KST) 미니PC 보관 집계 기준으로 통일한다.
+  function renderOverviewTodayAnalytics(summary) {
+    if (!summary || !Array.isArray(summary.hourly_today)) return false;
+
+    const todayTotal = Number(summary.today_total || 0);
+    const todayFall = Number(summary.today_fall ?? (summary.today_by_type?.fall_detected || 0));
+    const todayWarn = Number(summary.today_warning ?? (summary.today_by_type?.head || 0));
+
+    // 상단 KPI #2를 오늘(KST) 누적 보관 건수와 위험/경고 요약으로 일치시킨다.
+    const statEvents = doc.getElementById("stat-events");
+    if (statEvents) {
+      statEvents.textContent = `${todayTotal.toLocaleString("ko-KR")}건`;
+      const statCard = statEvents.closest?.(".stat") || statEvents.parentElement?.parentElement;
+      const statLabel = statCard?.querySelector?.(".stat-label");
+      const statSub = statCard?.querySelector?.(".stat-sub");
+      if (statLabel) statLabel.textContent = "오늘 누적 사건";
+      if (statSub) {
+        statSub.textContent = `위험·낙상 ${todayFall.toLocaleString("ko-KR")}건 · 경고·미착용 ${todayWarn.toLocaleString("ko-KR")}건`;
+      }
+    }
+
+    const chartScope = doc.getElementById("chart-scope");
+    if (chartScope) {
+      const indexed = Number(summary.total_indexed_events || 0);
+      chartScope.textContent = `${summary.today_kst || "오늘"} (한국 시각) 미니PC 오늘 전체 집계 · 누적 색인 ${indexed.toLocaleString("ko-KR")}건`;
+    }
+
+    // 왼쪽 '유형별 분포' 도넛 차트와 부제 라벨도 오늘(KST) 전체 기준으로 통일한다.
+    const mixEl = doc.getElementById("event-mix");
+    const mixCount = doc.getElementById("mix-count");
+    const mixLegend = doc.getElementById("mix-legend");
+    if (mixEl) {
+      const mixCard = mixEl.closest?.("article") || mixEl.parentElement?.parentElement;
+      const mixSubHead = mixCard?.querySelector?.(".chart-head small");
+      if (mixSubHead) mixSubHead.textContent = "오늘 전체 · 한국 시각";
+      const mixCenterSub = mixEl.querySelector?.("small");
+      if (mixCenterSub) mixCenterSub.textContent = "오늘 전체 사건";
+    }
+    const byType = summary.today_by_type || {};
+    const entries = Object.entries(byType).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+    const total = entries.reduce((acc, [, n]) => acc + n, 0);
+    if (mixCount) mixCount.textContent = total.toLocaleString("ko-KR");
+    if (mixEl) {
+      if (!total) {
+        mixEl.style.background = "#e6ecf4";
+      } else {
+        let cursor = 0;
+        const stops = entries.map(([kind, count]) => {
+          const color = ARCHIVE_EVENT_META[kind]?.color || "#6c87a4";
+          const start = cursor;
+          cursor += (count / total) * 360;
+          return `${color} ${start.toFixed(1)}deg ${cursor.toFixed(1)}deg`;
+        });
+        mixEl.style.background = `conic-gradient(${stops.join(", ")})`;
+      }
+    }
+    if (mixLegend) {
+      mixLegend.replaceChildren();
+      if (!entries.length) {
+        const li = doc.createElement("li");
+        li.className = "chart-empty";
+        li.textContent = "오늘 보관된 사건이 없습니다.";
+        mixLegend.append(li);
+      } else {
+        for (const [kind, count] of entries) {
+          const li = doc.createElement("li");
+          const dot = doc.createElement("i");
+          dot.style.background = ARCHIVE_EVENT_META[kind]?.color || "#6c87a4";
+          const name = doc.createElement("span");
+          name.textContent = ARCHIVE_EVENT_META[kind]?.label || kind;
+          const num = doc.createElement("strong");
+          num.textContent = `${Number(count).toLocaleString("ko-KR")}건`;
+          const pct = doc.createElement("small");
+          const ratio = (count / total) * 100;
+          pct.textContent = `${ratio < 1 ? ratio.toFixed(1) : Math.round(ratio)}%`;
+          li.append(dot, name, num, pct);
+          mixLegend.append(li);
+        }
+      }
+    }
+
+    return renderHourlySeverityChart(summary);
+  }
+
+  win.__cctvRenderHourlyChart = () => renderOverviewTodayAnalytics(latestSummary);
 
   function renderStorageHealth(health) {
     const badgeEl = doc.getElementById("storage-health-badge");
@@ -1449,7 +1533,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       }
       renderAlertBanner();
       syncArchiveCameras();
-      renderHourlySeverityChart(body);
+      renderOverviewTodayAnalytics(body);
       renderStandaloneOverview();
       return body;
     } catch {

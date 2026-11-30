@@ -4,7 +4,7 @@
 
 ## 1. 배포 묶음 3종 (`four-pole-v1.1.1` 기준)
 
-1. **미니PC 패키지**: `minipc-four-pole-20261130.tar.gz` (`four-pole-web-20261130-04`)
+1. **미니PC 패키지**: `minipc-four-pole-20261130.tar.gz` (`four-pole-web-20261130-05`)
    - 포함: `receive.py`, `prune_archive.py`, `cctv-minipc-prune.{service,timer}.example`, `console.tar.gz`(현장 단독 관제 UI·시간대별 위험단계 통계·빠른 사건 검색·30초 백그라운드 색인기 포함 `archive_api.py`·로컬 `mediamtx-minipc-4ch.yml.example`), `prepare.py`, `SHA256SUMS`
 2. **현장 설정 생성기**: `hitron-four-pole-site.tar.gz`
    - 포함: `configure_site.py`, `site.example.json`, `SITE_SETUP.ko.md`
