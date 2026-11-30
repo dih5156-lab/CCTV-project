@@ -22,7 +22,14 @@
 | **3. 현장 튜닝 값 (선택)** | ① `four-pole-6fps-policy.json` (`install.py` 생성)<br>② `a-1`~`d-4/cameras.json`의 `zones` | ① 자동 인계 기준 (`minimum_inference_fps=6.0`, GPU 임계치, 지속시간)<br>② 현장 화각에 맞춘 카메라별 ROI(감지 구역) | 서비스 1회 재시작으로 즉시 반영 |
 
 > [!IMPORTANT]
-> 개발실 Jetson 고정 IP(`.147` / `.191` / `.121` / `.119`)를 현장 스위치에서도 **그대로 유지**하면 `etcd` 클러스터·TLS 인증서·SROS2 DDS·`fleet.json`을 재생성할 필요가 없다. 현장 대역이 달라져 Jetson IP 자체를 변경해야 할 때만 `fleet.json`의 `last_reported_ip`, TLS 인증서(`prepare_auth.py`), `etcd` 멤버 주소를 새 IP로 갱신한다.
+> 개발실 Jetson 고정 IP(`.147` / `.191` / `.121` / `.119`)를 현장 스위치/AP 브리지에서도 **그대로 유지(A안)**하면 `etcd` 클러스터·TLS 인증서·SROS2 DDS·`fleet.json`을 재생성할 필요가 없다.
+>
+> ### 현장 AP 대역으로 전체 IP를 바꿀 때(B안 — 예: `192.168.0.x` + `sawwaveminpc1~4`)
+> AP가 고정 대역이라 Jetson·미니PC·CCTV 전체를 새 대역으로 옮겨야 할 때는 아래 **4단계**로 일괄 전환한다(`topology.py`·`serve.py`의 `fastdds.xml`·`prepare_auth.py`는 모두 `fleet.json`의 IP를 자동 참조하도록 통합됨).
+> 1. **고정 IP 표 확정 (DHCP 제외 구간 사용)**: 예) Jetson A~D `.11~.14`, 미니PC 1~4(`sawwaveminpc1~4`) `.21~.24`, CCTV 16대 `.101~.134`.
+> 2. **Jetson `install.py` 실행 시 `--node-ips` 전달**: `--node-ips jetson-a=192.168.0.11,jetson-b=192.168.0.12,jetson-c=192.168.0.13,jetson-d=192.168.0.14` → `kit/fleet.json`·`topology.ENDPOINTS`·`fastdds.xml` 자동 반영.
+> 3. **새 IP 기준 TLS 인증서 및 `etcd` 3멤버(A/B/C) 신규 기동**: `prepare_auth.py`로 새 IP SAN 서버 인증서·역할 설정을 생성하고, 현장용 새 8 GiB `etcd` 3멤버(A/B/C, `--restart unless-stopped`)를 새 IP로 기동(개발실 시험 이력 미포함, DB 0% 시작).
+> 4. **미니PC 4대(`sawwaveminpc1~4`)**: 각 미니PC에서 `prepare.py <a|b|c|d> <현장-미니PC-IP> ...` + `mediamtx`(`webrtcAdditionalHosts: [<현장-미니PC-IP>]`) + 현장 IP SAN TLS 인증서 + `sudo loginctl enable-linger sawwaveminpc<1~4>` 적용.
 
 ## 3. 개발용 Jetson(`.176`) 완전 분리 체크리스트 (반출 전 필수)
 

@@ -1849,3 +1849,31 @@ def test_auto_daemon_policy_evacuation_leader_and_systemd_template(modules):
     assert "--daemon" in unit
     assert "NoNewPrivileges=true" in unit
     serve.verify_files(kit)
+
+
+def test_fleet_ip_portability_fastdds_and_install_overlays(modules):
+    """현장 AP 대역 전환 시 fleet.json 기반 FastDDS·etcd·install.py 오버레이/IP 치환이 동작해야 한다."""
+    import xml.etree.ElementTree as ET
+
+    topology, _ = modules
+    serve = importlib.import_module("serve")
+    kit = Path(__file__).resolve().parents[1] / "deploy/jetson-acd"
+    custom_ips = ["192.168.0.11", "192.168.0.12", "192.168.0.13", "192.168.0.14"]
+
+    assert topology.peer_ips() == ["192.168.88.147", "192.168.88.191", "192.168.88.121", "192.168.88.119"]
+    rendered = serve.render_fastdds_xml((kit / "fastdds.template.xml").read_text(encoding="utf-8"), custom_ips)
+    parsed = ET.fromstring(rendered)
+    addresses = [el.text for el in parsed.iter() if el.tag.endswith("address")]
+    assert addresses == custom_ips
+
+    install_spec = importlib.util.spec_from_file_location(
+        "four_pole_install",
+        Path(__file__).resolve().parents[1] / "deploy/jetson-four-pole-package/install.py",
+    )
+    install_mod = importlib.util.module_from_spec(install_spec)
+    install_spec.loader.exec_module(install_mod)
+    assert "application/src/services/edge_handoff.py" in install_mod.OVERLAYS
+    assert install_mod.parse_node_ips("jetson-a=192.168.0.11,jetson-b=192.168.0.12") == {
+        "jetson-a": "192.168.0.11",
+        "jetson-b": "192.168.0.12",
+    }

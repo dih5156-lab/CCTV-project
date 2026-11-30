@@ -6,6 +6,7 @@
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 JUDGE = "application/src/services/edge_auto_handoff.py"
 OVERLAYS = (
     JUDGE,
+    "application/src/services/edge_handoff.py",
     "application/src/services/edge_orchestrator.py",
     "application/src/services/edge_result_dds.py",
     "application/src/services/edge_result_delivery.py",
@@ -61,7 +63,7 @@ def write_private(path, text):
     path.chmod(0o600)
 
 
-def install(node, source, dest, fleet_layout=None):
+def install(node, source, dest, fleet_layout=None, node_ips=None):
     verify_sums(HERE, "PACKAGE_SHA256SUMS")
     dest = Path(dest).expanduser().absolute()
     partial = dest.with_name(dest.name + ".partial")
@@ -74,8 +76,22 @@ def install(node, source, dest, fleet_layout=None):
     if missing:
         raise ValueError(f"원본 제품 무결성 목록에 오버레이 대상이 없습니다: {missing}")
     layout = json.loads(Path(fleet_layout).read_text()) if fleet_layout else {}
-    if set(layout) - {"camera_layout", "pole_cameras"} or layout.get("camera_layout", "four-pole") != "four-pole":
-        raise ValueError("fleet-layout은 configure_site.py가 만든 4폴 배치 두 항목이어야 합니다")
+    if set(layout) - {"camera_layout", "pole_cameras", "node_ips"} or layout.get("camera_layout", "four-pole") != "four-pole":
+        raise ValueError("fleet-layout은 configure_site.py가 만든 4폴 배치 항목이어야 합니다")
+    override_ips = dict(layout.pop("node_ips", None) or {})
+    if node_ips:
+        override_ips.update(node_ips)
+    if override_ips:
+        if set(override_ips) - set(NODES):
+            raise ValueError(f"알 수 없는 node_ips 키: {sorted(set(override_ips) - set(NODES))}")
+        seen_ips = set()
+        for ip_text in override_ips.values():
+            addr = ipaddress.IPv4Address(str(ip_text))
+            if not addr.is_private or addr.is_loopback or addr.is_unspecified or addr.is_link_local:
+                raise ValueError(f"사설 IPv4가 아닌 노드 주소: {ip_text}")
+            if str(addr) in seen_ips:
+                raise ValueError(f"중복된 노드 IP: {ip_text}")
+            seen_ips.add(str(addr))
 
     partial.mkdir(mode=0o700, parents=True)
     product = partial / "product"
@@ -96,6 +112,8 @@ def install(node, source, dest, fleet_layout=None):
         version_meta = json.loads((HERE / "VERSION.json").read_text(encoding="utf-8"))
     fleet = json.loads((kit / "fleet.json").read_text())
     fleet.update(layout, camera_layout="four-pole", product_root=str(dest / "product"))
+    for target_node, ip_text in override_ips.items():
+        fleet["nodes"][target_node]["last_reported_ip"] = str(ipaddress.IPv4Address(str(ip_text)))
     (kit / "fleet.json").write_text(json.dumps(fleet, ensure_ascii=False, indent=2) + "\n")
     reseal(kit, kit_names)
     os.replace(partial, dest)
@@ -133,15 +151,32 @@ def install(node, source, dest, fleet_layout=None):
     return result
 
 
+def parse_node_ips(raw):
+    """--node-ips jetson-a=192.168.0.11,... 형식을 딕셔너리로 파싱한다."""
+    if not raw:
+        return None
+    result = {}
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"node=ip 형식 필요: {item}")
+        key, val = item.split("=", 1)
+        result[key.strip()] = val.strip()
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node", choices=NODES, required=True)
     parser.add_argument("--dest", required=True, help="새 설치 폴더(존재하면 중단)")
     parser.add_argument("--source-product", default="~/product-owner-current", help="복사할 기존 제품 사본")
     parser.add_argument("--fleet-layout", help="configure_site.py가 만든 fleet-layout.json(생략 시 a-1~d-4)")
+    parser.add_argument("--node-ips", help="현장 대역 전환 시 4노드 IP 지정 (예: jetson-a=192.168.0.11,jetson-b=192.168.0.12,...)")
     args = parser.parse_args()
     os.umask(0o077)
-    result = install(args.node, args.source_product, args.dest, args.fleet_layout)
+    result = install(args.node, args.source_product, args.dest, args.fleet_layout, parse_node_ips(args.node_ips))
     print(json.dumps(result, ensure_ascii=False), flush=True)
     raise SystemExit(0 if result["check_returncode"] == 0 and result["check"]["status"] == "POLICY_OK" else 1)
 

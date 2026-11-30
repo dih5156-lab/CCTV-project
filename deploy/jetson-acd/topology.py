@@ -53,16 +53,24 @@ def product_root(fleet):
 
 
 _FLEET = json.loads(Path(__file__).with_name('fleet.json').read_text())
+# 현장 AP 대역으로 Jetson IP가 바뀌어도 fleet.json 한 곳만 수정하면 etcd·DDS·인증 경로가 함께 전환된다.
+for _node_name, _node_meta in (_FLEET.get('nodes') or {}).items():
+    if _node_name in NODES and isinstance(_node_meta, dict) and _node_meta.get('last_reported_ip'):
+        NODES[_node_name] = dict(NODES[_node_name], last_reported_ip=str(_node_meta['last_reported_ip']))
 LAYOUT, CAMERA_ORIGINS = channel_layout(_FLEET)
 CAMERAS = tuple(CAMERA_ORIGINS)
 # 이전 3노드 인증·런타임 기록을 덮어쓰지 않고 4노드 전용 새 경로를 사용한다.
 TARGET = Path('/home/sawwave/product-abcd-auth-01')
 DOMAIN = 83
 ENDPOINTS = [
-    'https://192.168.88.147:12379',
-    'https://192.168.88.191:12379',
-    'https://192.168.88.121:12379',
+    f"https://{NODES[name]['last_reported_ip']}:12379"
+    for name in ('jetson-a', 'jetson-b', 'jetson-c')
 ]
+
+
+def peer_ips():
+    """FastDDS unicast initialPeersList에 넣을 현재 4노드 IP 목록을 반환한다."""
+    return [NODES[name]['last_reported_ip'] for name in ('jetson-a', 'jetson-b', 'jetson-c', 'jetson-d')]
 CURRENT = product_root(_FLEET)
 # trial10(30/15) 런타임을 보존하고 30/10(DS_PRIMARY_INTERVAL=2) 시험은 새 격리 경로를 사용한다.
 RUNTIME = Path('/home/sawwave/product-abcd-runtime-02')

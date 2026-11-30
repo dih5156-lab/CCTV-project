@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import signal
 import socket
 import stat
@@ -26,6 +27,7 @@ from topology import (
     NODES,
     RUNTIME,
     TARGET,
+    peer_ips,
 )
 
 IMAGE = "ros@sha256:def377f78b58f925e26a2f1f082708d5efed8a602ed43f66449c73618df349a9"
@@ -33,6 +35,24 @@ IMAGE = "ros@sha256:def377f78b58f925e26a2f1f082708d5efed8a602ed43f66449c73618df3
 HERE = Path(__file__).resolve().parent
 BOOT_ID = "0f03050c-c839-43d0-9051-c1ee53181b46"
 MAX_MINIPC_DRAIN_PASSES = 16
+
+
+def render_fastdds_xml(template_text, ips):
+    """fleet.json의 실제 4노드 IP로 FastDDS initialPeersList를 렌더링한다."""
+    locators = "".join(
+        f"\n            <locator><udpv4><address>{ip}</address></udpv4></locator>"
+        for ip in ips
+    )
+    rendered, count = re.subn(
+        r"<initialPeersList>.*?</initialPeersList>",
+        f"<initialPeersList>{locators}\n          </initialPeersList>",
+        template_text,
+        count=1,
+        flags=re.DOTALL,
+    )
+    if count != 1:
+        raise ValueError("fastdds.template.xml에 initialPeersList가 없습니다")
+    return rendered
 
 
 def write_json(path, value):
@@ -304,7 +324,7 @@ class Session:
         write_json(self.root / "session.json", {"node_id": self.node, "ip": self.ip,
                    "machine_id": self.machine, "started_at": time.time(), "limit_seconds": getattr(self, "limit_seconds", 1200)})
         template = (HERE / "fastdds.template.xml").read_text()
-        (self.root / "fastdds.xml").write_text(template)
+        (self.root / "fastdds.xml").write_text(render_fastdds_xml(template, peer_ips()))
         self.refresh()
 
     def refresh(self):
