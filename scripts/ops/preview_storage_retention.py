@@ -70,7 +70,7 @@ def local_events(folder):
     return det["scope"], cursor.get("_destination"), saved, acks
 
 
-def preview(folders, peer, config, previous=None, clock=time.time):
+def preview(folders, peer, config, previous=None, clock=time.time, *, poc_receipt_complete=False):
     snapshot = Snapshot(peer)
     store = PartitionedStore(snapshot, config["cluster_id"], None, clock=clock)
     control, _ = store.read("control")
@@ -124,7 +124,8 @@ def preview(folders, peer, config, previous=None, clock=time.time):
                     or scope["camera_id"] not in state["cameras"]):
                 counts["evidence_mismatch"] += 1
                 continue
-            if row["delivery_state"] not in ("delivered", "discarded"):
+            # PoC 완료 기준 통일(2026-11-30): 외부 관제 연동 전에는 미니PC 저장 영수증 확인으로 완료 인정.
+            if not poc_receipt_complete and row["delivery_state"] not in ("delivered", "discarded"):
                 counts["central_delivery_unresolved"] += 1
                 continue
             aid = row["assignment_id"]
@@ -159,6 +160,11 @@ def main():
     parser.add_argument("--owner-config", type=Path, required=True)
     parser.add_argument("--previous", type=Path, help="직전 점검에서 생성한 신뢰된 로컬 관측 파일")
     parser.add_argument("--report", type=Path, required=True, help="관측을 보존할 새 파일")
+    parser.add_argument(
+        "--poc-receipt-complete",
+        action="store_true",
+        help="PoC 기준: 외부 관제 소비 대기 없이 원소속 미니PC 저장 영수증을 최종 완료로 인정",
+    )
     parser.add_argument("sessions", nargs="+", type=Path, help="cursor.json이 있는 세션 디렉터리")
     args = parser.parse_args()
     config = _private_json(args.owner_config)
@@ -173,7 +179,7 @@ def main():
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
                     raise ValueError("사용자 전용 관측 파일 필요")
                 previous = json.load(stream)
-        report = preview(args.sessions, peer, config, previous)
+        report = preview(args.sessions, peer, config, previous, poc_receipt_complete=args.poc_receipt_complete)
     # 새 파일에만 쓰므로 기존 원장·이전 관측 파일을 인자로 넘겨도 덮어쓰지 않는다.
     with os.fdopen(os.open(args.report, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
         json.dump(report, stream, allow_nan=False)

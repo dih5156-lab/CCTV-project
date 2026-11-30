@@ -530,9 +530,18 @@ def main() -> int:
     parser.add_argument("--minipc-stored", type=Path, required=True, help="미니PC CCTV-Data 저장 사건 ID JSON 목록")
     parser.add_argument("--minipc-config", type=Path, required=True, help="CCTV-Owner-Archive용 Remote 설정 JSON")
     parser.add_argument("--chunk-bundles", type=int, default=DEFAULT_CHUNK_BUNDLES)
+    parser.add_argument(
+        "--retention-hours",
+        type=int,
+        default=24,
+        help="미니PC 저장 확인 후 etcd 보관 시간(기본 24, 최소 24; 미확인 사건은 72시간 단절 버퍼로 보호)",
+    )
     parser.add_argument("--stage", choices=("export", "upload", "apply", "reclaim"), required=True)
     parser.add_argument("--compatible-readers", action="store_true", help="4노드 혼합 읽기 배포 확인 시 지정")
     args = parser.parse_args()
+    if args.retention_hours < 24:
+        parser.error("--retention-hours는 24 이상이어야 합니다")
+    retention_seconds = args.retention_hours * 3600
 
     os.umask(0o077)
     config, context, cluster_id, token, refresh_auth = _load_admin_client(args.admin_kit)
@@ -545,9 +554,13 @@ def main() -> int:
                 peer,
                 cluster_id,
                 args.work_dir,
-                cutoff=time.time() - prune.RETENTION_SECONDS,
+                cutoff=time.time() - retention_seconds,
                 minipc_stored_ids=stored_ids,
                 chunk_bundles=args.chunk_bundles,
+            )
+            summary["retention_seconds"] = retention_seconds
+            (args.work_dir / "export-summary.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
             )
         finally:
             peer.close()
@@ -570,6 +583,7 @@ def main() -> int:
         try:
             store = PartitionedStore(peer, cluster_id, None, clock=time.time, compact_observations=False)
             cutoff = float(export_summary["cutoff"])
+            saved_retention = int(export_summary.get("retention_seconds", retention_seconds))
             minipc_cb = lambda eid, row: eid in stored_ids  # noqa: E731
             txn_counter = 0
 
@@ -594,7 +608,10 @@ def main() -> int:
                     continue
                 # 장시간 청크 적용 중 etcd 인증 토큰 만료(기본 5분)를 막기 위해 청크마다 토큰을 갱신한다.
                 peer.token = refresh_auth()
-                plan = prune.build_plan(cdir, live_receipt, store, cutoff=cutoff, minipc_stored=minipc_cb)
+                plan = prune.build_plan(
+                    cdir, live_receipt, store, cutoff=cutoff, minipc_stored=minipc_cb,
+                    retention_seconds=saved_retention,
+                )
                 res = prune.apply_plan(
                     store,
                     cdir,

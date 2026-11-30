@@ -115,3 +115,13 @@ def test_blocked_evidence_never_ages(case, condition, reason):
     after = preview([folder], peer, cfg, first, clock=lambda: 1000 + DAY)
     assert after["counts"][reason] == 1
     assert after["observed"] == {}
+
+
+def test_poc_receipt_complete_accepts_pending_central_delivery(case):
+    # PoC 완료 기준(2026-11-30): 외부 관제 소비 전이라도 미니PC 영수증이 검증되면 24시간 뒤 정리 후보로 집계된다.
+    folder, peer, cfg, _ = case
+    peer.rows["results/saved"]["delivery_state"] = "pending"
+    first = preview([folder], peer, cfg, clock=lambda: 100000, poc_receipt_complete=True)
+    assert first["counts"]["waiting_24h"] == 1
+    after = preview([folder], peer, cfg, first, clock=lambda: 100000 + DAY, poc_receipt_complete=True)
+    assert after["counts"]["eligible"] == 1

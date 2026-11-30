@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""보관이 확인된 72시간 경과 판정 장부(results·requests·sequences 묶음)를 삭제 계획으로 만든다.
+"""보관이 확인된 24시간(기본) 이상 경과 판정 장부(results·requests·sequences 묶음)를 삭제 계획으로 만든다.
 
 CLI는 보관 스냅샷과 etcd 현재 control·progress를 읽어 계획만 작성하며 키를 삭제하지 않는다.
 삭제는 승인된 운영 도구가 apply_plan()을 직접 호출할 때만 수행한다.
@@ -29,8 +29,10 @@ from src.services.edge_shared_owner.partitioned_storage import (
     sequence_key,
 )
 
-# 사용자 결정(2026-11-27): 단절 복구 보장 기간과 같은 72시간만 남긴다.
-RETENTION_SECONDS = 72 * 3600
+# 사용자 결정(2026-11-30): 현장 16채널 8 GiB 한도 대응을 위해 미니PC 저장 영수증 확인 + 담당권 종료 후 24시간 보관.
+# 미전송·미확정 사건은 minipc_unconfirmed/protected로 보호되어 72시간 통신 단절 복구 버퍼를 유지한다.
+MIN_RETENTION_SECONDS = 24 * 3600
+RETENTION_SECONDS = 24 * 3600
 # compact 도구와 같은 32건 단위. 묶음(결과·순번·요청)은 한 txn에서 함께 지워 반쪽 상태를 남기지 않는다.
 MAX_TXN_KEYS = 32
 _CLOSED_STATES = ('retired', 'aborted')
@@ -84,13 +86,15 @@ def _protected(store, control, assignment_ids):
     return assignments, events
 
 
-def build_plan(directory, receipt, store, *, cutoff, minipc_stored=None):
+def build_plan(directory, receipt, store, *, cutoff, minipc_stored=None, retention_seconds=RETENTION_SECONDS):
     """보관 스냅샷의 묶음 중 조건을 모두 만족하는 것만 후보로 만들고 확인 불가 묶음은 제외한다.
 
     minipc_stored(event_id, row)는 승인 사건의 원소속 미니PC 저장 확인 콜백이며, 없으면 승인 사건은 모두 제외한다.
     """
     if type(cutoff) not in (int, float) or cutoff <= 0:
         raise ValueError('invalid cutoff')
+    if type(retention_seconds) not in (int, float) or retention_seconds < MIN_RETENTION_SECONDS:
+        raise ValueError('retention_seconds below minimum 24h')
     catalog, catalog_sha, records = compact.archived_records(directory, receipt)
     if store.cluster_id != catalog['cluster_id']:
         raise ValueError('cluster mismatch')
@@ -164,7 +168,7 @@ def build_plan(directory, receipt, store, *, cutoff, minipc_stored=None):
         keys += len(bundle)
     return dict(version=1, cluster_id=catalog['cluster_id'], catalog_sha256=catalog_sha,
                 source_revision=catalog['revision'], control_revision=control_revision,
-                cutoff=cutoff, retention_seconds=RETENTION_SECONDS, candidates=candidates,
+                cutoff=cutoff, retention_seconds=retention_seconds, candidates=candidates,
                 candidate_count=len(candidates), key_count=keys, excluded=excluded,
                 scope='results/requests/sequences bundle deletion; MVCC compaction and defrag are separate')
 
@@ -216,11 +220,15 @@ def apply_plan(store, directory, receipt, plan, *, compatible_readers=False, min
         raise ValueError('invalid start_index')
     if max_deletes is not None and (type(max_deletes) is not int or max_deletes < MAX_TXN_KEYS):
         raise ValueError('invalid max_deletes')
-    # 계획 시각 이후 시계가 뒤로 가거나 기준을 앞당긴 계획은 거절한다.
-    if plan.get('cutoff', float('inf')) > store.clock() - RETENTION_SECONDS:
+    # 계획 시각 이후 시계가 뒤로 가거나 최소 보관 기간(24시간) 안쪽으로 앞당긴 계획은 거절한다.
+    plan_retention = plan.get('retention_seconds', RETENTION_SECONDS)
+    if type(plan_retention) not in (int, float) or plan_retention < MIN_RETENTION_SECONDS:
+        raise ValueError('invalid retention_seconds in plan')
+    if plan.get('cutoff', float('inf')) > store.clock() - plan_retention:
         raise ValueError('cutoff inside retention window')
     # 현재 보호 목록·보관 영수증 재조회로 계획을 다시 만들어 변조와 control 변경을 거절한다.
-    expected = build_plan(directory, receipt, store, cutoff=plan['cutoff'], minipc_stored=minipc_stored)
+    expected = build_plan(directory, receipt, store, cutoff=plan['cutoff'], minipc_stored=minipc_stored,
+                          retention_seconds=plan_retention)
     if archive.wire(expected) != archive.wire(plan):
         raise ValueError('plan, control or protection mismatch')
     control, control_revision = store.read('control')
@@ -323,8 +331,12 @@ def main():
     parser.add_argument('--client-kit', type=Path, required=True, help='기존의 신뢰된 노드별 client.py 묶음')
     parser.add_argument('--endpoint', required=True)
     parser.add_argument('--minipc-stored', type=Path, help='미니PC 저장 확인 사건 ID JSON 목록; 없으면 승인 사건 제외')
+    parser.add_argument('--retention-hours', type=int, default=24, help='저장 확인 후 중앙 보관 시간(기본 24, 최소 24)')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
+    if args.retention_hours < 24:
+        parser.error('--retention-hours는 24 이상이어야 합니다')
+    retention_seconds = args.retention_hours * 3600
     os.umask(0o077)
     root = args.client_kit.resolve(strict=True)
     sys.path.insert(0, str(root))
@@ -345,8 +357,9 @@ def main():
         store = PartitionedStore(peer, str(pin['cluster_id']), None, clock=time.time, compact_observations=False)
         plan = build_plan(args.archive, lambda batch: json.loads(
             (args.receipts / (batch['batch_id'] + '.json')).read_bytes()), store,
-            cutoff=time.time() - RETENTION_SECONDS,
-            minipc_stored=None if stored is None else (lambda event_id, row: event_id in stored))
+            cutoff=time.time() - retention_seconds,
+            minipc_stored=None if stored is None else (lambda event_id, row: event_id in stored),
+            retention_seconds=retention_seconds)
     finally:
         peer.connection.close()
     archive.save(args.output, archive.wire(plan))

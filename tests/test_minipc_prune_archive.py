@@ -33,9 +33,9 @@ class PruneArchiveTests(unittest.TestCase):
         self.root = self.home / "CCTV-Data"
         self.log = self.home / "prune.jsonl"
 
-    def store(self, batch, root=None):
+    def store(self, batch, root=None, payload_bytes=b'{"event_id":"e1"}\n'):
         root = root or self.root
-        data = b'{"event_id":"e1"}\n'
+        data = payload_bytes
         manifest = {"version": 1, "batch_id": batch,
                     "files": [{"path": "detections.jsonl", "bytes": len(data),
                                "sha256": hashlib.sha256(data).hexdigest()}]}
@@ -145,6 +145,44 @@ class PruneArchiveTests(unittest.TestCase):
         stop.set()
         worker.join(timeout=2)
         self.assertFalse(worker.is_alive())
+
+    def test_b_plan_normal_14d_vs_alert_90d_and_disk_pressure(self):
+        # B안 기준: 일반 사람 검출은 14일 뒤 만료, 위험·경고(fall_detected/head)는 90일간 보존,
+        # 디스크 80% 초과 시에도 최근 24시간 묶음과 90일 미만 위험·경고 묶음은 보호한다.
+        from types import SimpleNamespace
+
+        normal_batch = self.store("1" * 32, payload_bytes=b'{"event_id":"n1","event_type":"person_detected"}\n')
+        alert_batch = self.store("2" * 32, payload_bytes=b'{"event_id":"a1","event_type":"fall_detected"}\n')
+        warn_batch = self.store("3" * 32, payload_bytes=b'{"event_id":"w1","event_type":"head"}\n')
+        base_dt = datetime.fromisoformat(warn_batch["stored_at"])
+
+        # 15일 경과: 일반 검출만 만료, 위험·경고 2건은 90일 미만이라 보존된다.
+        plan_15d = prune_archive.prune(self.root, now=base_dt + timedelta(days=15), normal_days=14, alert_days=90)
+        self.assertEqual([item["batch_id"] for item in plan_15d["items"]], ["1" * 32])
+        self.assertEqual(plan_15d["items"][0]["tier"], "normal")
+
+        # 91일 경과: 위험·경고 포함 3건 모두 만료된다.
+        plan_91d = prune_archive.prune(self.root, now=base_dt + timedelta(days=91), normal_days=14, alert_days=90)
+        self.assertEqual(plan_91d["batches"], 3)
+
+        # 디스크 85% 압박(저장 후 3일 경과): 일반 검출 1건만 disk_pressure로 선별되고 위험·경고 2건은 보호된다.
+        high_disk = lambda _p: SimpleNamespace(total=1000, used=850, free=150)  # noqa: E731
+        plan_press = prune_archive.prune(
+            self.root, now=base_dt + timedelta(days=3), normal_days=14, alert_days=90,
+            max_disk_percent=80.0, target_disk_percent=75.0, disk_usage_fn=high_disk,
+        )
+        self.assertEqual([item["batch_id"] for item in plan_press["items"]], ["1" * 32])
+        self.assertEqual(plan_press["items"][0]["reason"], "disk_pressure")
+        self.assertEqual(plan_press["disk_pressure_batches"], 1)
+
+        # 저장 후 12시간(24시간 안전 하한 이내)에는 디스크 85% 압박이어도 삭제하지 않는다.
+        plan_recent = prune_archive.prune(
+            self.root, now=base_dt + timedelta(hours=12), normal_days=14, alert_days=90,
+            max_disk_percent=80.0, target_disk_percent=75.0, disk_usage_fn=high_disk,
+        )
+        self.assertEqual(plan_recent["batches"], 0)
+        self.assertIsNotNone(normal_batch)
+        self.assertIsNotNone(alert_batch)
 
 
 if __name__ == "__main__":
