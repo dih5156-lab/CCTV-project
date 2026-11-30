@@ -928,15 +928,24 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     if (!Number.isFinite(peak) || peak <= 4) return 4;
     const exp = 10 ** Math.floor(Math.log10(peak));
     const norm = peak / exp;
-    const step = norm <= 1.2 ? 1.2 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+    const step = norm <= 1.2 ? 1.2 : norm <= 2 ? 2 : norm <= 3 ? 3 : norm <= 4 ? 4 : norm <= 5 ? 5 : norm <= 6 ? 6 : norm <= 8 ? 8 : 10;
     return Math.max(4, Math.ceil(step * exp));
   }
 
   function fmtCompactNum(n) {
     const val = Number(n || 0);
-    if (val >= 10000) return `${(val / 1000).toFixed(1)}k`;
-    if (val >= 1000) return `${(val / 1000).toFixed(val % 1000 === 0 ? 0 : 1)}k`;
+    if (val >= 1000) {
+      const k = (val / 1000).toFixed(1).replace(/\.0$/, "");
+      return `${k}k`;
+    }
     return String(val);
+  }
+
+  function fmtSharePct(count, total) {
+    if (!total || !count) return "0%";
+    const ratio = (count / total) * 100;
+    if (ratio < 0.1) return "<0.1%";
+    return ratio < 1 ? `${ratio.toFixed(1)}%` : `${Math.round(ratio)}%`;
   }
 
   function svgEl(tag, attrs = {}) {
@@ -993,7 +1002,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       const lbl = doc.createElement("span");
       lbl.textContent = label;
       const num = doc.createElement("strong");
-      const pctText = showPct && todayTotal > 0 ? ` (${((count / todayTotal) * 100).toFixed(count * 100 / todayTotal < 1 ? 1 : 0)}%)` : "";
+      const pctText = showPct && todayTotal > 0 ? ` (${fmtSharePct(count, todayTotal)})` : "";
       num.textContent = `${count.toLocaleString("ko-KR")}건${pctText}`;
       chip.append(lbl, num);
       chips.append(chip);
@@ -1269,8 +1278,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
           const num = doc.createElement("strong");
           num.textContent = `${Number(count).toLocaleString("ko-KR")}건`;
           const pct = doc.createElement("small");
-          const ratio = (count / total) * 100;
-          pct.textContent = `${ratio < 1 ? ratio.toFixed(1) : Math.round(ratio)}%`;
+          pct.textContent = fmtSharePct(count, total);
           li.append(dot, name, num, pct);
           mixLegend.append(li);
         }
