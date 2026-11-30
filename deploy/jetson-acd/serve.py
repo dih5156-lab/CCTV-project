@@ -10,6 +10,7 @@ import platform
 import re
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -240,6 +241,7 @@ class Session:
         self.minipc_template = None
         self.minipc_configs = {}
         self.minipc_drain_ok = True
+        self.receipt_positions = {}
         self.stop = threading.Event()
         self.processes = {}
         self.containers = {}
@@ -453,9 +455,45 @@ class Session:
             for service in sorted(folder.glob("service-*")):
                 config = service / "minipc-storage.json"
                 database = service / "results-context.sqlite3"
-                if config.is_file() and database.is_file() and not (service / "minipc-legacy-drained.json").is_file():
+                marker = service / "minipc-legacy-drained.json"
+                # 구버전 idle 표식은 승인·저장 원장을 대조하지 않았으므로 한 번 재검증한다.
+                if marker.is_file() and json.loads(marker.read_text()).get("ledger_verified") is True:
+                    continue
+                if config.is_file() and database.is_file():
                     found.append((service, config, database))
         return found
+
+    def recover_closed_receipts(self, database):
+        """종료 원문의 중앙 영수증만 순환 조회한다. 404인 사건은 대기 상태로 보존한다."""
+        from src.services.edge_node_agent import RegistryClient
+        from src.services.edge_result_context import EdgeResultContext
+
+        context = EdgeResultContext(database)
+        try:
+            rows = context.db.execute(
+                "SELECT rowid,event_id,sha256 FROM node_outbox WHERE state='pending' AND rowid>? "
+                "AND json_extract(body,'$.edge.node_id')=? ORDER BY rowid LIMIT 16",
+                (self.receipt_positions.get(database, 0), self.node),
+            ).fetchall()
+            if not rows:
+                self.receipt_positions.pop(database, None)
+                return
+            client = RegistryClient(f"https://{self.ip}:18443", _private_regular_file(self.auth / "node.token").read_text().strip(),
+                                    ca_file=self.auth / "ca.crt", timeout=1)
+            for pos, eid, sha in rows:
+                if self.stop.is_set():
+                    break
+                code, receipt = client.request("GET", f"/v1/nodes/{self.node}/receipts/{eid}")
+                if code == 200:
+                    if (receipt.get("event_id") != eid or receipt.get("sha256") != sha
+                            or receipt.get("decision") not in ("accepted", "observed", "rejected")):
+                        raise ValueError("중앙 영수증 불일치")
+                    context.confirm(receipt)
+                elif code != 404:
+                    raise ValueError(f"중앙 영수증 조회 실패 HTTP {code}")
+                self.receipt_positions[database] = pos
+        finally:
+            context.close()
 
     def drain_legacy_once(self):
         """종료 세션 원장을 한 바퀴씩 이어서 보내고, 전부 idle이면 완료 표식을 남겨 다음부터 건너뛴다."""
@@ -466,7 +504,12 @@ class Session:
                 break
             key = service.parent.name + "/" + service.name
             try:
-                outcome = self.command([self.python, "-B", script, "--config", config,
+                self.recover_closed_receipts(database)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                # 중앙 조회가 일시 실패해도 이미 승인된 사건은 독립적으로 미니PC에 전달한다.
+                results[key + "/receipts"] = "retry:" + type(error).__name__
+            try:
+                outcome = self.command([self.python, "-B", script, "--closed-service", "--config", config,
                                         "--service-context", database, "--node-id", self.node], timeout=45)
                 lines = outcome.stdout.decode("utf-8").strip().splitlines()
                 payload = json.loads(lines[-1]) if lines else {}
@@ -477,9 +520,11 @@ class Session:
                 # 미니PC 장애·원장 잠금은 다음 주기에 다시 시도하고 원문·커서는 그대로 둔다.
                 results[key] = "retry:" + type(error).__name__
                 continue
-            if all(item.get("status") == "idle" for item in sessions):
-                write_private_json(service / "minipc-legacy-drained.json",
-                                   {"drained_at": time.time(), "sessions": len(sessions), "by": self.root.name})
+            if payload.get("ledger_verified") is True:
+                # 같은 디렉터리에서 원자 교체해 구형 표식과 재기동 중 부분 기록을 처리한다.
+                with tempfile.NamedTemporaryFile(mode="w", dir=service, delete=False) as marker:
+                    json.dump({"drained_at": time.time(), "by": self.root.name, "ledger_verified": True}, marker)
+                os.replace(marker.name, service / "minipc-legacy-drained.json")
                 results[key] = "drained"
             else:
                 results[key] = "progress"
@@ -557,7 +602,7 @@ class Session:
             for attempt in range(1, MAX_MINIPC_DRAIN_PASSES + 1):
                 try:
                     outcome = self.command(
-                        [self.python, "-B", script, "--config", config_path,
+                        [self.python, "-B", script, "--closed-service", "--config", config_path,
                          "--service-context", database, "--node-id", self.node],
                         timeout=45,
                     )
@@ -577,13 +622,19 @@ class Session:
                     settled = True
                     break
                 stored_batches += sum(1 for item in sessions if item.get("status") == "stored")
-                if all(item.get("status") == "idle" for item in sessions):
+                if payload.get("ledger_verified") is True:
                     summary[camera] = {
                         "ok": True,
                         "passes": attempt,
                         "stored_batches": stored_batches,
                         "sessions": len(sessions),
                     }
+                    settled = True
+                    break
+                if not sessions:
+                    # 중앙 영수증만 남으면 같은 종료 루프에서 반복하지 않고 다음 기동에 인계한다.
+                    summary[camera] = {"ok": False, "passes": attempt, "stored_batches": stored_batches,
+                                       "reason": "unverified_closed_ledger"}
                     settled = True
                     break
             if not settled:

@@ -1028,7 +1028,7 @@ def test_close_drains_minipc_after_relays_and_preserves_failure_evidence(modules
         if camera == fail_camera:
             raise subprocess.CalledProcessError(1, [str(x) for x in args], output=b'{"status":"retry_required"}')
         status = "stored" if camera == "camera_101" and counts[camera] == 1 else "idle"
-        body = {"status": "checked", "sessions": [{"session_id": "s1", "status": status}]}
+        body = {"status": "checked", "sessions": [{"session_id": "s1", "status": status}], "ledger_verified": status == "idle"}
         return SimpleNamespace(stdout=(json.dumps(body) + "\n").encode())
 
     session.command = fake_command

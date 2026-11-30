@@ -666,10 +666,19 @@ def deliver(config, state_dir, remote=None, *, event_id=None):
             raise ValueError("wire manifest exceeds receiver limit")
         manifest_hash = digest(wire_bytes)
     remote = remote or Remote(config)
-    receipt = remote.receiver("Status", manifest["batch_id"], manifest_hash)
-    if receipt["status"] != "stored":
-        remote.upload(transfer, read_json(transfer / "manifest.json"))
-        receipt = remote.receiver("Commit", manifest["batch_id"], manifest_hash)
+    # 원격 오류 본문에는 접속 정보가 있을 수 있어 단계와 묶음 ID만 상태 파일에 남긴다.
+    phase = "Status"
+    try:
+        receipt = remote.receiver("Status", manifest["batch_id"], manifest_hash)
+        if receipt["status"] != "stored":
+            phase = "Upload"
+            remote.upload(transfer, read_json(transfer / "manifest.json"))
+            phase = "Commit"
+            receipt = remote.receiver("Commit", manifest["batch_id"], manifest_hash)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        error.delivery_phase = phase
+        error.batch_id = manifest["batch_id"]
+        raise
     if (receipt.get("status") != "stored" or receipt.get("batch_id") != manifest["batch_id"]
             or receipt.get("manifest_sha256") != manifest_hash
             or receipt.get("files") != manifest["files"]):
@@ -695,7 +704,29 @@ def deliver(config, state_dir, remote=None, *, event_id=None):
             "stored_at": receipt["stored_at"], "relative_path": receipt["relative_path"]}
 
 
-def sync_sessions(config, state_dir, database, node_id):
+def closed_service_work(db, state_dir):
+    """종료 서비스에서 저장 영수증이 없는 승인 사건과 전송 중 묶음을 찾는다."""
+    waiting = db.execute("SELECT 1 FROM node_outbox WHERE state='pending' LIMIT 1").fetchone()
+    remaining = {}
+    for sid, eid, sha in db.execute(
+        "SELECT json_extract(body,'$.edge.session_id'),event_id,sha256 FROM node_outbox "
+        "WHERE state='committed' AND json_extract(body,'$.kind')='event' "
+        "AND json_extract(receipt,'$.decision')='accepted'"
+    ):
+        remaining.setdefault(sid, set()).add((eid, sha))
+    for ledger in state_dir.glob("*/archived.sqlite3"):
+        sid = ledger.parent.name
+        if sid not in remaining:
+            continue
+        with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True)) as ack:
+            if ack.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_acks'").fetchone():
+                remaining[sid].difference_update(ack.execute("SELECT event_id,sha FROM storage_acks"))
+    needed = {sid for sid, ids in remaining.items() if ids}
+    needed.update(folder.parent.name for folder in state_dir.glob("*/pending"))
+    return needed, not needed and waiting is None
+
+
+def sync_sessions(config, state_dir, database, node_id, *, closed_service=False):
     """현재·종료 세션의 확정 사건을 각각의 영속 커서로 전달한다."""
     if (not isinstance(config.get("camera_destinations"), dict)
             or not config["camera_destinations"] or config.get("product_outbox")
@@ -721,11 +752,19 @@ def sync_sessions(config, state_dir, database, node_id):
         active_session = active_row[0] if active_row else None
         all_rows = db.execute("SELECT session_id,identity FROM sessions ORDER BY rowid").fetchall()
         # 송신·확정이 끝난 종료 세션은 표식으로 건너뛰어 장기 운용에서도 활성·미완료 세션 상한(64개)만 유지한다.
+        needed = None
+        verified = False
+        if closed_service:
+            # 종료 원장 전수 대조는 다음 기동의 별도 작업에서만 수행한다.
+            db.set_progress_handler(None, 0)
+            needed, verified = closed_service_work(db, state_dir)
         rows = []
         skipped_drained = 0
         for session_id, body in all_rows:
             folder = state_dir / session_id
-            if (session_id != active_session
+            if needed is not None and session_id not in needed:
+                continue
+            if (needed is None and session_id != active_session
                     and (folder / "session-drained.json").is_file()
                     and not (folder / "pending").exists()):
                 skipped_drained += 1
@@ -785,9 +824,15 @@ def sync_sessions(config, state_dir, database, node_id):
             outcomes.append({"session_id": session_id, **result})
         except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
             # 한 미니PC의 장애가 다른 세션을 막지 않으며 원문·pending은 다음 실행까지 남긴다.
-            outcomes.append({"session_id": session_id, "status": "retry_required", "error_type": type(error).__name__, "stage": stage})
+            outcome = {"session_id": session_id, "status": "retry_required", "error_type": type(error).__name__,
+                       "stage": getattr(error, "delivery_phase", stage)}
+            if hasattr(error, "batch_id"):
+                outcome["batch_id"] = error.batch_id
+            outcomes.append(outcome)
     result = {"status": "retry_required" if any(o["status"] == "retry_required" for o in outcomes) else "checked",
               "checked_at": time.time(), "skipped_drained": skipped_drained, "sessions": outcomes}
+    if closed_service:
+        result["ledger_verified"] = verified
     write_json(state_dir / "service-status.json", result)
     return result
 
@@ -798,9 +843,12 @@ def main():
     parser.add_argument("--initialize", choices=["end", "latest", "product"])
     parser.add_argument("--service-context", type=Path)
     parser.add_argument("--node-id")
+    parser.add_argument("--closed-service", action="store_true", help="종료 원장 영수증을 대조해 남은 세션만 송신")
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--event-id", help="카메라별 제품 설정으로 지정한 승인 사건 한 건만 송신")
     args = parser.parse_args()
+    if args.closed_service and (not args.service_context or args.watch):
+        parser.error("--closed-service requires a single service-context pass")
     config = read_json(args.config)
     if args.event_id is not None and (args.initialize or args.service_context or args.watch):
         raise ValueError("single event requires one product session")
@@ -816,7 +864,8 @@ def main():
             with (state_dir / "lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 while not stop.is_set():
-                    result = sync_sessions(config, state_dir, args.service_context, args.node_id)
+                    result = sync_sessions(config, state_dir, args.service_context, args.node_id,
+                                           closed_service=args.closed_service)
                     print(json.dumps(result), flush=True)
                     if not args.watch:
                         if result["status"] == "retry_required":

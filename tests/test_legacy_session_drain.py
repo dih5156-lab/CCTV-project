@@ -39,7 +39,7 @@ def _session_folder(home, name, *, closed=True, sealed=False, drained=False, uns
     if sealed:
         (folder / "minipc-sealed.json").write_text("{}")
     if drained:
-        (service / "minipc-legacy-drained.json").write_text("{}")
+        (service / "minipc-legacy-drained.json").write_text('{"ledger_verified": true}')
     return folder
 
 
@@ -58,20 +58,62 @@ def test_new_stack_continues_ended_sessions_until_idle(monkeypatch, tmp_path):
     session.stop = threading.Event()
     # 봉인·완료·미종료·다른 노드 세션은 이어 송신 대상이 아니다.
     assert [s.parent.name for s, _, _ in session.legacy_sessions()] == ["product-acd-jetson-a-old1"]
-    statuses = iter(["stored", "idle"])
+    session.recover_closed_receipts = lambda database: None
+    statuses = iter(["stored"] * 16 + ["idle", "verified"])
     calls = []
 
     def fake_command(args, *, timeout=30):
         calls.append(args)
-        body = {"status": "checked", "sessions": [{"session_id": "s1", "status": next(statuses)}]}
+        status = next(statuses)
+        body = {"status": "checked", "sessions": [], "ledger_verified": status == "verified"}
         return SimpleNamespace(stdout=(json.dumps(body) + "\n").encode())
 
     session.command = fake_command
-    assert session.drain_legacy_once() == {"product-acd-jetson-a-old1/service-camera_100": "progress"}
+    for _ in range(17):
+        assert session.drain_legacy_once() == {"product-acd-jetson-a-old1/service-camera_100": "progress"}
     assert session.drain_legacy_once() == {"product-acd-jetson-a-old1/service-camera_100": "drained"}
     assert (pending / "service-camera_100/minipc-legacy-drained.json").stat().st_mode & 0o777 == 0o600
     # 완료 표식 뒤에는 다시 송신기를 띄우지 않는다.
-    assert session.drain_legacy_once() == {} and len(calls) == 2
+    assert session.drain_legacy_once() == {} and len(calls) == 18
+
+
+def test_closed_receipt_lookup_passes_unstored_ids_and_confirms_only_matching_node(monkeypatch, tmp_path):
+    from src.services import edge_node_agent
+    from src.services.edge_result_context import EdgeResultContext
+
+    serve = _serve(monkeypatch)
+    tmp_path.chmod(0o700)
+    database = tmp_path / "results-context.sqlite3"
+    (tmp_path / "node.token").write_text("local-fixture")
+    (tmp_path / "node.token").chmod(0o600)
+    context = EdgeResultContext(database, create=True)
+    try:
+        with context.db:
+            for index in range(18):
+                context.db.execute(
+                    "INSERT INTO node_outbox(event_id,body,sha256) VALUES(?,?,?)",
+                    (f"e{index}", json.dumps({"edge": {"node_id": "jetson-a"}}), "a" * 64),
+                )
+        seen = []
+
+        def request(method, path):
+            assert method == "GET" and path.startswith("/v1/nodes/jetson-a/receipts/")
+            eid = path.rsplit("/", 1)[1]
+            seen.append(eid)
+            if eid == "e16":
+                return 200, {"event_id": eid, "sha256": "a" * 64, "stored": True, "decision": "accepted"}
+            return 404, {}
+
+        monkeypatch.setattr(edge_node_agent, "RegistryClient", lambda *a, **kw: SimpleNamespace(request=request))
+        session = object.__new__(serve.Session)
+        session.ip, session.auth, session.node = "127.0.0.1", tmp_path, "jetson-a"
+        session.stop, session.receipt_positions = threading.Event(), {}
+        session.recover_closed_receipts(database)
+        session.recover_closed_receipts(database)
+        assert seen == [f"e{i}" for i in range(18)]
+        assert [r[0] for r in context.db.execute("SELECT event_id FROM node_outbox WHERE state='committed'")] == ["e16"]
+    finally:
+        context.close()
 
 
 def test_seal_tool_keeps_ledger_and_lists_unsent(monkeypatch, tmp_path, capsys):

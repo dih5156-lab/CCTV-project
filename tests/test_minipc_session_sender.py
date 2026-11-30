@@ -82,6 +82,27 @@ class SessionSenderTests(unittest.TestCase):
         self.assertEqual(self.uploads, 2)
         self.assertEqual([o["status"] for o in self.step()["sessions"]], ["idle", "idle"])
 
+    def test_closed_service_verifies_pending_and_acceptance_even_with_old_marker(self):
+        def closeout():
+            return sender.sync_sessions(self.config, self.worker_state, self.database, "jetson-b", closed_service=True)
+
+        self.put("late", state="pending")
+        self.assertFalse(closeout()["ledger_verified"])
+        self.context.end()
+        folder = self.worker_state / self.scope["session_id"]
+        folder.mkdir(exist_ok=True)
+        (folder / "session-drained.json").write_text("{}")
+        with self.db:
+            self.db.execute("UPDATE node_outbox SET state='committed' WHERE event_id='late'")
+        self.lose_ack = True
+        failed = closeout()["sessions"][0]
+        self.assertEqual(failed["stage"], "Commit")
+        self.assertEqual(failed["batch_id"], sender.read_json(folder / "pending/manifest.json")["batch_id"])
+        self.lose_ack = False
+        self.assertFalse(closeout()["ledger_verified"])
+        self.assertTrue(closeout()["ledger_verified"])
+        self.assertEqual(self.uploads, 1)
+
     def test_route_change_and_missing_route_are_visible_and_preserve_pending(self):
         self.put()
         self.lose_ack = True
