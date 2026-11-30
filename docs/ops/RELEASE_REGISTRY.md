@@ -37,7 +37,7 @@
 | `jetson-b` (`.191`) | Pole B + etcd 멤버 2 | `v1.0.0` 스테이징 완료 | 현장 전환 대기 | 반출 전 `sudo docker image prune -f` 권장 |
 | `jetson-c` (`.121`) | Pole C + etcd 멤버 3 | `v1.0.0` 스테이징 완료 | 현장 전환 대기 | WAL 6분 3ch 재검증 0% 만료 통과 |
 | `jetson-d` (`.119`) | Pole D (etcd 클라이언트) | `v1.0.0` 스테이징 완료 | 현장 전환 대기 | — |
-| `minipc-a` (`.136`) | Pole A 저장·관제 | **`four-pole-web-20261127-01` (`v1.0.0`)** | 2026-11-27 | 실반영·HTTPS 1~2초 검증 완료 (롤백: `20261126-02`) |
-| `minipc-b` | Pole B 저장·관제 | 미설치 | 현장/사전 설치 대기 | `minipc-four-pole-20261127.tar.gz` 적용 예정 |
-| `minipc-c` | Pole C 저장·관제 | 미설치 | 현장/사전 설치 대기 | `minipc-four-pole-20261127.tar.gz` 적용 예정 |
-| `minipc-d` | Pole D 저장·관제 | 미설치 | 현장/사전 설치 대기 | `minipc-four-pole-20261127.tar.gz` 적용 예정 |
+| `minipc-a` (`.136`) | Pole A 저장·관제 | **`four-pole-web-20261130-01` (`v1.1.0`)** | 2026-11-30 | 실반영·HTTPS `200`(77ms)·신규 `/summary`·`/storage-health` 검증 완료 (롤백: `20261127-01`) |
+| `minipc-b` | Pole B 저장·관제 | 미설치 | 현장/사전 설치 대기 | `minipc-four-pole-20261130.tar.gz` 적용 예정 |
+| `minipc-c` | Pole C 저장·관제 | 미설치 | 현장/사전 설치 대기 | `minipc-four-pole-20261130.tar.gz` 적용 예정 |
+| `minipc-d` | Pole D 저장·관제 | 미설치 | 현장/사전 설치 대기 | `minipc-four-pole-20261130.tar.gz` 적용 예정 |
