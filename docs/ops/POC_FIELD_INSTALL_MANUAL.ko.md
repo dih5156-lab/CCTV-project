@@ -38,8 +38,15 @@
 - GUI: `설정 → 네트워크 → 유선(톱니바퀴) → IPv4 → 수동`
   - 주소: 위 표의 자기 장비 IP (예: `192.168.0.61`)
   - 넷마스크: `255.255.255.0`
-  - 게이트웨이: `192.168.0.1` (현장 AP 게이트웨이)
+  - 게이트웨이: **폐쇄망이면 비워둠(공란)**, 인터넷/공유기가 있을 때만 해당 게이트웨이 입력
   - 적용 후 유선 껐다 켜기 → `ip -4 a`로 고정 IP 확인.
+- CLI (`nmcli`, GUI 메뉴가 없거나 게이트웨이 공란 적용이 안 될 때):
+  ```bash
+  nmcli con show   # 유선 연결 이름 확인 (예: "Wired connection 1")
+  sudo nmcli con mod "Wired connection 1" ipv4.method manual ipv4.addresses 192.168.0.61/24 ipv4.gateway ""
+  sudo nmcli con up "Wired connection 1"
+  ```
+- *(참고: 현장 AP가 `0번대`가 아닌 다른 대역(예: `192.168.10.x`)을 강제하면, 고정 IP를 새 대역으로 바꾼 뒤 `setup_poc_minipc.py`를 새 IP로 다시 실행하면 5초 만에 인증서·설정이 깔끔하게 덮어씌워집니다.)*
 
 ---
 
@@ -96,6 +103,9 @@ chmod 600 ~/CCTV-Console-Secrets/mediamtx.yml
 nano ~/CCTV-Console-Secrets/mediamtx.yml
 ```
 맨 아래 `paths:`의 4개 카메라(`a-1`~`a-4`, Pole B는 `b-1`~`b-4` 등)에 실제 CCTV RTSP 주소와 계정·비밀번호를 넣고 저장(`Ctrl+O` → Enter → `Ctrl+X`)합니다.
+- 하이트론 RTSP 경로 규칙 (개발실 실물 기준):
+  - 블릿(`NUN-220J1`, 1~3번): `rtsp://<계정>:<비밀번호>@192.168.0.10:554/media/1/1/Profile1`
+  - PTZ(`SMH-52652A1BV`, 4번): `rtsp://<계정>:<비밀번호>@192.168.0.110:554/1/stream1/Profile1`
 ```bash
 systemctl --user enable --now cctv-minipc-mediamtx.service
 ```
@@ -141,9 +151,13 @@ done
 
 > 이미 A/B/C/D 4대의 `~/poc-setup/hitron-20261130/`에 `hitron-four-pole-jetson-20261130-final.tar.gz`가, `~/poc-setup/hitron-20261126/`에 `hitron-four-pole-site.tar.gz`가 사전 배치되어 있습니다. USB의 파일로 덮어써도 동일합니다.
 
-### 4-1. `site.json` 1장 작성 (USB의 `site.0band.template.json` 복사 후 사용)
-USB의 `poc-release-20261130/site.0band.template.json`에는 이미 `192.168.0.x` IP와 `sawwaveminpc1~4`, CCTV 16대 IP(`.10~.113`)가 채워져 있습니다.
-- `models` 항목의 `rtsp_port`(보통 `554`)와 `stream_path`(하이트론 블릿·PTZ 실제 RTSP 경로)만 확인해 채운 뒤, 같은 `site.json`을 Jetson 4대의 `~/poc-setup/hitron-20261126/site.json`으로 복사합니다.
+### 4-1. `site.json` 1장 준비 (USB의 `site.0band.template.json` 바로 사용)
+USB의 `poc-release-20261130/site.0band.template.json`에는 `192.168.0.x` IP, `sawwaveminpc1~4`, CCTV 16대 IP(`.10~.113`), 그리고 하이트론 RTSP 경로(블릿 `/media/1/1/Profile1`, PTZ `/1/stream1/Profile1`)가 이미 모두 채워져 있습니다.
+- `0번대` 그대로라면 이 파일을 Jetson 4대의 `~/poc-setup/hitron-20261126/site.json`으로 바로 복사해 사용하면 됩니다.
+- 만약 현장 AP가 다른 대역(예: `192.168.10.x`)이라면 아래 한 줄로 대역만 바꿔서 복사합니다:
+  ```bash
+  sed 's/192\.168\.0\./192.168.10./g' site.0band.template.json > ~/poc-setup/hitron-20261126/site.json
+  ```
 
 ### 4-2. 각 Jetson에서 현장 16채널 설정 생성 (`configure_site.py`)
 각 Jetson(`sawwave` 계정)에서 자기 폴 이름(`a/b/c/d`)에 맞춰 실행 (실행 시 카메라 RTSP 계정·비밀번호를 터미널에 입력):
