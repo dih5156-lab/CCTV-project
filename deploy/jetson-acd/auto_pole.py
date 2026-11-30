@@ -796,6 +796,63 @@ def select_down_peer_for_evacuation(
     return None
 
 
+def select_stalled_local_cameras_for_recovery(
+    local_node,
+    entries,
+    progress_by_camera,
+    *,
+    stalled_after_seconds=15.0,
+    now=None,
+    observed_stalled=None,
+):
+    """감독자 재기동(boot_id 변경) 뒤 stopped 상태로 고립된 로컬 담당 카메라를 선별한다."""
+    current_time = time.time() if now is None else float(now)
+    tracker = observed_stalled if observed_stalled is not None else {}
+    by_id = {entry["node_id"]: entry for entry in entries if isinstance(entry, dict) and "node_id" in entry}
+    local_entry = by_id.get(local_node) or {}
+    report = local_entry.get("report")
+    if (
+        local_entry.get("freshness") != "online"
+        or not isinstance(report, dict)
+        or report.get("simulation") is not False
+    ):
+        tracker.clear()
+        return []
+    services = report.get("services")
+    if not isinstance(services, dict):
+        tracker.clear()
+        return []
+
+    ready = []
+    for cam in sorted(progress_by_camera):
+        prog = progress_by_camera.get(cam) or {}
+        active = prog.get("active")
+        # 진행 중인 인계가 없고 이 노드가 현재 etcd 담당이면서, 새 boot_id 감독자가 stopped일 때만 자가복구 대상이다.
+        if (
+            prog.get("pending") is not None
+            or not isinstance(active, dict)
+            or active.get("node_id") != local_node
+        ):
+            tracker.pop(cam, None)
+            continue
+        service = services.get(cam)
+        if not isinstance(service, dict):
+            tracker.pop(cam, None)
+            continue
+        restarted_and_stopped = (
+            service.get("status") == "stopped"
+            and bool(service.get("supervisor_boot_id"))
+            and service.get("supervisor_boot_id") != active.get("supervisor_boot_id")
+        )
+        if not restarted_and_stopped:
+            tracker.pop(cam, None)
+            continue
+        first_seen = tracker.setdefault(cam, current_time)
+        if current_time - first_seen >= stalled_after_seconds:
+            ready.append(cam)
+    return ready
+
+
 def _write_or_replace_private_json(path, value):
     """데몬 재시작 시에도 동일 정책 파일을 안전하게(0600) 갱신한다."""
     tmp_path = Path(str(path) + f".tmp-{os.getpid()}-{time.time_ns()}")
@@ -923,6 +980,7 @@ def run_auto_daemon(
     print(f"AUTO_DAEMON_READY: node={node} (controlled by shared automatic mode)", flush=True)
 
     last_key = None
+    observed_stalled = {}
     poll_seconds = float(policy.get("poll_seconds", 1.0))
     try:
         while not stop.is_set():
@@ -976,6 +1034,7 @@ def run_auto_daemon(
                                         stop=stop,
                                         automatic_revision=automatic_revision,
                                         allow_down_previous=True,
+                                        allow_restarted_previous=True,
                                         down_after_seconds=down_after_seconds,
                                     )
                                     print(
@@ -991,6 +1050,57 @@ def run_auto_daemon(
                                 t.start()
                             for t in threads:
                                 t.join(200)
+                    else:
+                        # 로컬 스택 재기동 뒤 owner_execution_changed 상태로 멈춘 자기 담당 채널을 자동 자가복구한다.
+                        stalled_cams = select_stalled_local_cameras_for_recovery(
+                            node,
+                            entries,
+                            progress_by_cam,
+                            stalled_after_seconds=15.0,
+                            observed_stalled=observed_stalled,
+                        )
+                        if stalled_cams:
+                            mode = read(reader, "/v1/orchestration/automatic-mode/status")
+                            if mode["enabled"] is not True:
+                                stop.wait(poll_seconds)
+                                continue
+                            revision = mode["revision"]
+                            if not isinstance(revision, str) or not revision:
+                                raise ValueError("자가복구에 필요한 공용 자동 모드 개정이 없습니다")
+                            manifests = policy.get("manifests") or {}
+                            manifest_id = manifests.get(node, "product-pose-helmet-v1")
+                            print(
+                                "AUTO_LOCAL_RECOVERY_START:",
+                                json.dumps({"node": node, "cameras": stalled_cams}, ensure_ascii=False),
+                                flush=True,
+                            )
+                            rec_dir = root / f"recover-{node}-{int(time.time())}"
+                            rec_dir.mkdir(mode=0o700, exist_ok=True)
+                            for cam_id in stalled_cams:
+                                if stop.is_set():
+                                    break
+                                observed_stalled.pop(cam_id, None)
+                                task = EdgeHandoff.from_file(
+                                    auth / "auto-handoff.json",
+                                    rec_dir / f"handoff-{cam_id}-{node}",
+                                )
+                                try:
+                                    out = task.run(
+                                        cam_id,
+                                        node,
+                                        manifest_id,
+                                        timeout=150,
+                                        stop=stop,
+                                        automatic_revision=revision,
+                                        allow_restarted_previous=True,
+                                    )
+                                    print(
+                                        "AUTO_LOCAL_RECOVERY_RESULT:",
+                                        json.dumps({"camera": cam_id, "node": node, "status": out.get("status"), "error": out.get("last_error")}, ensure_ascii=False),
+                                        flush=True,
+                                    )
+                                finally:
+                                    task.close()
             except Exception as err:
                 err_key = ("error", type(err).__name__, str(err))
                 if err_key != last_key:

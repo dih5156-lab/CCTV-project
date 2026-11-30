@@ -318,14 +318,28 @@ class Session:
         with (self.root / "token-refresh.jsonl").open("a") as stream:
             stream.write(json.dumps(result) + "\n")
 
-    def refresh_loop(self):
-        while not self.stop.wait(60):
+    def refresh_loop(self, *, interval=60, retry_interval=10, max_failures=3):
+        # 일시적 etcd 지연 1회로 전체 스택이 내려가지 않도록 짧은 간격으로 연속 3회까지 재시도한다.
+        failures = 0
+        wait_seconds = interval
+        while not self.stop.wait(wait_seconds):
             try:
                 self.refresh()
+                if failures:
+                    print(f"AUTH_REFRESH_RECOVERED: after_failures={failures}", flush=True)
+                failures = 0
+                wait_seconds = interval
             except Exception as error:
-                self.refresh_error = type(error).__name__
-                self.stop.set()
-                return
+                failures += 1
+                print(
+                    f"AUTH_REFRESH_RETRY: attempt={failures}/{max_failures} error={type(error).__name__}",
+                    flush=True,
+                )
+                if failures >= max_failures:
+                    self.refresh_error = type(error).__name__
+                    self.stop.set()
+                    return
+                wait_seconds = retry_interval
 
     def start_host(self, role, args):
         # 부모 중단 시 기존 PDEATHSIG 경계를 재사용한다. 정상 종료 유예는 별도로 보장한다.

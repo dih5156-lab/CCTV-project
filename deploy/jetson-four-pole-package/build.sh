@@ -15,8 +15,9 @@ mkdir -p \
   "$P/overlay/integration" \
   "$P/ops-tools"
 rsync -a --exclude __pycache__ --exclude .ruff_cache "$W/deploy/jetson-acd/" "$P/kit/"
-# 16채널+창수정 판단기, DDS 영수증 조회 분리+72h 차단, 사람 중복 병합, etcd 축약 관측 영수증, 64세션 완료 건너뛰기
+# 16채널+창수정 판단기, 감독자 재기동 자가복구(edge_handoff), DDS 영수증 조회 분리+72h 차단, 사람 중복 병합, etcd 축약 관측 영수증, 64세션 완료 건너뛰기
 cp "$W/src/services/edge_auto_handoff.py" \
+   "$W/src/services/edge_handoff.py" \
    "$W/src/services/edge_orchestrator.py" \
    "$W/src/services/edge_result_dds.py" \
    "$W/src/services/edge_result_delivery.py" \

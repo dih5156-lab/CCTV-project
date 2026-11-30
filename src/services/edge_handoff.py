@@ -337,8 +337,15 @@ class EdgeHandoff:
         if snapshot["node_id"] != node:
             raise ValueError("handoff node identity changed")
         service = snapshot["service"]
-        # 새 세대/다른 배정을 중지하지 않는다. 이전 실행의 종료 확인과 구분해 기록한다.
+        # 새 세대/다른 배정을 중지하지 않는다. 감독자 재기동(boot_id 변경)으로 기존 실행이 이미 사라진 경우를 구분한다.
         if not self._matches(service, assignment):
+            active_assignment = self.state.get("assignment") if self.state else None
+            boot_changed = snapshot.get("boot_id") != assignment["supervisor_boot_id"]
+            if boot_changed and (
+                service.get("status") == "stopped"
+                or (active_assignment is not None and self._matches(service, active_assignment))
+            ):
+                return "boot_replaced"
             return "replaced"
         if service["status"] == "stopped":
             return "stopped"
@@ -420,7 +427,17 @@ class EdgeHandoff:
                 previous=previous,
                 target_boot_id=target["supervisor_boot_id"],
             )
-            if previous and previous["node_id"] == node:
+            # 같은 노드라도 감독자가 재기동(boot_id 변경+stopped)된 자가복구 모드면 새 세대로 다시 준비·활성화한다.
+            same_live_execution = (
+                previous is not None
+                and previous["node_id"] == node
+                and not (
+                    state.get("allow_restarted_previous")
+                    and previous["supervisor_boot_id"] != target["supervisor_boot_id"]
+                    and target["status"] == "stopped"
+                )
+            )
+            if same_live_execution:
                 state.update(assignment=previous, previous=None)
             self._save()
             return False
@@ -580,7 +597,15 @@ class EdgeHandoff:
                 if not stopped:
                     return False
                 state["previous_stop"] = stopped
-                if stopped != "stopped" and not (stopped == "node_down" and state.get("allow_down_previous")):
+                accepted_stop = (
+                    stopped == "stopped"
+                    or (stopped == "node_down" and state.get("allow_down_previous"))
+                    or (
+                        stopped == "boot_replaced"
+                        and (state.get("allow_restarted_previous") or state.get("allow_down_previous"))
+                    )
+                )
+                if not accepted_stop:
                     self._status("reconcile_required", "previous_execution_changed")
                     return True
             state["completed_at"] = self.clock()
@@ -684,6 +709,7 @@ class EdgeHandoff:
         expected_owner=None,
         automatic_revision=None,
         allow_down_previous=False,
+        allow_restarted_previous=False,
         down_after_seconds=3.0,
     ):
         intent = {
@@ -697,7 +723,12 @@ class EdgeHandoff:
             or not 0 < timeout <= 600
         ):
             raise ValueError("configured target and timeout within (0,600] required")
-        if type(allow_down_previous) is not bool or type(down_after_seconds) not in (int, float) or not 1 <= down_after_seconds <= 60:
+        if (
+            type(allow_down_previous) is not bool
+            or type(allow_restarted_previous) is not bool
+            or type(down_after_seconds) not in (int, float)
+            or not 1 <= down_after_seconds <= 60
+        ):
             raise ValueError("invalid node-down evacuation option")
         self.down_after = down_after_seconds
         if expected_owner is not None:
@@ -731,8 +762,9 @@ class EdgeHandoff:
                 "intent": intent,
                 "expected_owner": expected_owner,
                 "automatic_revision": automatic_revision,
-                # 노드 장애 대피 허용 여부도 journal에 고정해 재시작 후 다른 정책으로 이어가지 않는다.
+                # 노드 장애 대피·감독자 재기동 복구 허용 여부도 journal에 고정해 재시작 후 다른 정책으로 이어가지 않는다.
                 "allow_down_previous": allow_down_previous,
+                "allow_restarted_previous": allow_restarted_previous,
                 "status": "initializing",
                 "last_error": None,
                 "history": [],
@@ -752,6 +784,7 @@ class EdgeHandoff:
             or self.state.get("expected_owner") != expected_owner
             or self.state.get("automatic_revision") != automatic_revision
             or bool(self.state.get("allow_down_previous")) != allow_down_previous
+            or bool(self.state.get("allow_restarted_previous")) != allow_restarted_previous
         ):
             raise ValueError(
                 "handoff journal belongs to another request or configuration"
