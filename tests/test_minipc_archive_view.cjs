@@ -107,3 +107,46 @@ test('image hash mismatch clears detail and never creates a blob URL', async () 
   await ui.connect(); await ui.detail(); for (let i = 0; i < 30; i++) await flush();
   assert.equal(ui.urls.length, 0); assert.match(ui.element('detail-status').textContent, /SHA/);
 });
+test('Korean severity badges, quick date presets, download link, and safe CSV export', async () => {
+  const fallItem = {...item, event_type: 'fall_detected', event_id: '=CMD()'};
+  const bytes = Buffer.from([255,216,255,217]);
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  const detail = {...fallItem, images: [{image_name: sha + '.jpg', sha256: sha, bytes: bytes.length}]};
+  const blobs = [];
+  const elements = new Map(), calls = [], urls = [], events = {};
+  const element = (k) => { if (!elements.has(k)) elements.set(k, new Element()); return elements.get(k); };
+  const context = {
+    document: {getElementById: element, createElement: (tag) => { const el = new Element(tag); el.click = () => { el.clicked = true; }; return el; }},
+    window: {addEventListener: (name, cb) => { events[name] = cb; }},
+    location: {protocol: 'https:', hostname: 'poc.example', origin: 'https://poc.example'},
+    fetch: async (...args) => { calls.push(args); const u = args[0]; return response(u.includes('/images/') ? new Blob([bytes], {type: 'image/jpeg'}) : u.includes('?') ? list([fallItem]) : {success: true, data: detail}); },
+    AbortController, URLSearchParams, Blob,
+    URL: {createObjectURL: (b) => { blobs.push(b); const u = 'blob:csv/' + urls.length; urls.push(u); return u; }, revokeObjectURL: () => {}},
+    crypto: webcrypto, Uint8Array, setTimeout, clearTimeout, Date,
+  };
+  vm.runInNewContext(source, context);
+  element('token').value = 't'.repeat(32); element('connect-form').fire('submit'); await flush();
+  // 한글 위험 배지와 사건ID 원문 보존 확인
+  const kindCell = element('event-rows').children[0].children[2];
+  assert.equal(kindCell.children[0].textContent, '낙상');
+  assert.equal(kindCell.children[0].className, 'ev-badge ev-danger');
+  // CSV 내보내기 시 수식 주입(=CMD()) 방지 확인
+  assert.equal(element('export-csv').disabled, false);
+  element('export-csv').fire('click');
+  assert.equal(blobs.length, 1);
+  const csvText = await blobs[0].text();
+  assert(csvText.includes('"\'=CMD()"'));
+  // 오늘 빠른 기간 필터 클릭 확인
+  element('preset-today').fire('click'); await flush();
+  assert.match(calls.at(-1)[0], /stored_from=\d{4}-\d{2}-\d{2}&stored_to=\d{4}-\d{2}-\d{2}/);
+  // 동일 출처 카메라 목록 메시지 수신 확인
+  events.message({origin: 'https://poc.example', data: {type: 'set-cameras', cameras: ['a-1', 'b-2']}});
+  assert.deepEqual(element('camera-options').children.map((o) => o.value), ['a-1', 'b-2']);
+  // 상세 이미지에 원본 다운로드 링크 포함 및 figure.children[0] === img 유지 확인
+  element('event-rows').children[0].children[4].children[0].fire('click');
+  for (let i = 0; i < 30 && element('images').children.length === 0; i++) await flush();
+  const fig = element('images').children[0];
+  assert.equal(fig.children[0].tag, 'img');
+  assert.equal(fig.children[2].tag, 'a');
+  assert.equal(fig.children[2].download, 'camera_1_' + sha + '.jpg');
+});

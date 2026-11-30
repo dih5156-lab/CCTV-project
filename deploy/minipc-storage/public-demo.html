@@ -3124,7 +3124,13 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const systemEnabled = document.body.dataset.nodeStatus === "enabled" || document.body.dataset.automaticMode === "enabled";
       const liveEnabled = document.body.dataset.liveStreams === "enabled";
       const edgeEnabled = document.body.dataset.edgeGateway === "enabled";
-      if (ARCHIVE_ONLY && !edgeEnabled && name !== "archive" && !(name === "system" && systemEnabled) && !(name === "live" && liveEnabled)) return;
+      const standaloneEnabled = document.body.dataset.standaloneConsole === "enabled";
+      const allowedInArchive = edgeEnabled
+        || name === "archive"
+        || (standaloneEnabled && (name === "overview" || name === "settings"))
+        || (name === "system" && systemEnabled)
+        || (name === "live" && liveEnabled);
+      if (ARCHIVE_ONLY && !allowedInArchive) return;
       document.querySelectorAll(".tab").forEach((el) => el.classList.remove("active"));
       document.querySelectorAll(".nav button").forEach((el) => {
         const active = el.dataset.tab === name;
@@ -3135,6 +3141,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       $("page-title").textContent = pageCopy[name][0];
       $("page-desc").textContent = pageCopy[name][1];
       if (!ARCHIVE_ONLY && name === "live") renderCameraPreview();
+      if (ARCHIVE_ONLY && !edgeEnabled) return;
       if (ARCHIVE_ONLY && edgeEnabled && !apiKey()) return;
       if (name === "overview" && ARCHIVE_ONLY && edgeEnabled) refreshEdgeOverview();
       if (name === "events") loadEvents();
@@ -4911,6 +4918,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const systemEnabled = document.body.dataset.nodeStatus === "enabled" || document.body.dataset.automaticMode === "enabled";
       const liveEnabled = document.body.dataset.liveStreams === "enabled";
       const edgeEnabled = document.body.dataset.edgeGateway === "enabled";
+      const standaloneEnabled = document.body.dataset.standaloneConsole === "enabled";
       document.querySelectorAll("#nav button").forEach((button) => {
         // 개발 작업중(외형검색·얼굴인식) 메뉴는 클릭을 막고 작업중으로 표시한다.
         if (button.dataset.wip === "true" || button.dataset.tab === "appearance" || button.dataset.tab === "faces") {
@@ -4919,6 +4927,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
           return;
         }
         const allowed = edgeEnabled
+          || (standaloneEnabled && (button.dataset.tab === "overview" || button.dataset.tab === "settings"))
           || button.dataset.tab === "archive"
           || (button.dataset.tab === "system" && systemEnabled)
           || (button.dataset.tab === "live" && liveEnabled);
@@ -4927,10 +4936,14 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         else button.addEventListener("click", () => switchTab(button.dataset.tab));
       });
       $("live-jump-archive").addEventListener("click", () => switchTab("archive"));
-      switchTab(edgeEnabled && liveEnabled ? "live" : "archive");
-      $("side-status").textContent = edgeEnabled ? "통합 관제 (전체 메뉴)" : (liveEnabled ? "보관·4채널 관제" : "보관 조회 전용");
-      $("side-api-base").textContent = edgeEnabled ? "미니PC 통합 게이트웨이" : "미니PC 저장소";
-      $("last-refresh").textContent = edgeEnabled ? "인증 대기" : "보관 화면에서 수동 조회";
+      switchTab(edgeEnabled ? (liveEnabled ? "live" : "overview") : (standaloneEnabled ? "overview" : "archive"));
+      $("side-status").textContent = edgeEnabled
+        ? "통합 관제 (전체 메뉴)"
+        : (standaloneEnabled ? "현장 단독 관제" : (liveEnabled ? "보관·4채널 관제" : "보관 조회 전용"));
+      $("side-api-base").textContent = edgeEnabled
+        ? "미니PC 통합 게이트웨이"
+        : (standaloneEnabled ? "미니PC 단독 관제" : "미니PC 저장소");
+      $("last-refresh").textContent = (edgeEnabled || standaloneEnabled) ? "인증 대기" : "보관 화면에서 수동 조회";
       $("archive-frame").src = "/archive";
     }
 
@@ -4957,8 +4970,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       if (document.body.dataset.liveStreams === "enabled") import('/live-console.mjs').then(m => m.mountLiveConsole(document));
       // 자동 ON/OFF 프록시가 설정된 경우에만 운영자 제어 모듈을 연결한다.
       if (document.body.dataset.automaticMode === "enabled") import('/automatic-console.mjs');
-      // 페어링된 엣지 운영 게이트웨이가 설정된 경우 전체 운영 메뉴와 상단 통합 로그인을 연결한다.
-      if (document.body.dataset.edgeGateway === "enabled") import('/edge-console.mjs').then(m => m.mountEdgeConsole(document, window));
+      // 엣지 게이트웨이 또는 현장 단독 관제 모드에서는 통합 인증·개요·위험 알림·저장소 상태 모듈을 연결한다.
+      if (document.body.dataset.edgeGateway === "enabled" || document.body.dataset.standaloneConsole === "enabled") import('/edge-console.mjs').then(m => m.mountEdgeConsole(document, window));
     } else {
       document.querySelectorAll("#nav button").forEach((button) => button.addEventListener("click", () => switchTab(button.dataset.tab)));
       bindOperationalConsoleEvents();

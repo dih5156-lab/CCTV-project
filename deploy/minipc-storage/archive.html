@@ -31,10 +31,19 @@
       <form id="filter-form" class="filters">
         <label>보관 시작일 (한국)<input id="date-from" type="date"></label>
         <label>보관 종료일 (한국)<input id="date-to" type="date"></label>
-        <label>카메라 ID<input id="camera-filter" maxlength="128" placeholder="전체 카메라"></label>
-        <label>사건 종류<select id="type-filter"><option value="">전체 종류</option><option value="person">사람</option><option value="fall_detected">낙상</option></select></label>
+        <label>카메라 ID<input id="camera-filter" list="camera-options" maxlength="128" placeholder="전체 카메라"><datalist id="camera-options"></datalist></label>
+        <label>사건 종류<select id="type-filter"><option value="">전체 종류</option><option value="fall_detected">낙상</option><option value="head">안전모 미착용</option><option value="helmet">안전모 착용</option><option value="person">사람</option></select></label>
         <button id="refresh" type="submit" disabled>조회하기</button>
       </form>
+      <div class="quick-bar" aria-label="빠른 기간 및 내보내기">
+        <div class="quick-presets">
+          <button id="preset-today" class="secondary preset-btn" type="button">오늘</button>
+          <button id="preset-3d" class="secondary preset-btn" type="button">최근 3일</button>
+          <button id="preset-7d" class="secondary preset-btn" type="button">최근 7일</button>
+          <button id="preset-all" class="secondary preset-btn" type="button">전체</button>
+        </div>
+        <button id="export-csv" class="secondary preset-btn" type="button" disabled>CSV 내보내기</button>
+      </div>
       <p id="scope" class="hint">연결 후 보관시각 최신순으로 조회합니다.</p>
       <div class="table-scroll"><table><caption class="sr-only">보관 사건 목록. 상세 버튼으로 사건을 선택하세요.</caption><thead><tr><th scope="col">보관시각 (한국)</th><th scope="col">카메라</th><th scope="col">종류</th><th scope="col">사건 ID</th><th scope="col">조회</th></tr></thead><tbody id="event-rows"></tbody></table></div>
       <p id="empty">아직 조회하지 않았습니다.</p>

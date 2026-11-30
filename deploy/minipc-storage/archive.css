@@ -49,6 +49,16 @@ button:disabled { background: #eef1f3; border-color: #dbe1e5; color: #72818c; cu
 #connect-form .controls { margin-top: 6px; }
 .filters { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
 .filters label { flex: 1; min-width: 120px; }
+.quick-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.quick-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.preset-btn { min-height: 32px; padding: 4px 11px; font-size: 12px; border-radius: 999px; }
+.ev-badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; line-height: 1.4; white-space: nowrap; border: 1px solid #dbe4ec; background: #edf3f6; color: #405662; }
+.ev-badge.ev-danger { background: #fceff1; color: #a93643; border-color: #f2c6cc; }
+.ev-badge.ev-warn { background: #fff5e4; color: #8b5e0c; border-color: #ebd2a0; }
+.ev-badge.ev-good { background: #eaf5ef; color: #176547; border-color: #bed9d1; }
+.ev-badge.ev-neutral { background: #edf3f6; color: #405662; border-color: #d8e2ea; }
+.img-download { display: inline-flex; align-items: center; margin-top: 8px; padding: 5px 11px; border: 1px solid #cfdcde; border-radius: 6px; background: #fff; color: #245d59; font-size: 12px; font-weight: 650; text-decoration: none; }
+.img-download:hover { background: #eef6f4; border-color: #97bbb6; }
 .hint, footer { font-size: 12px; color: var(--muted); }
 #token-help { margin: 10px 0 0; }
 #status { color: #405f69; font-size: 12px; font-weight: 600; }

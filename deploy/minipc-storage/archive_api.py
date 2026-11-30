@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import sqlite3
 import ssl
 import stat
@@ -22,7 +23,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.client import HTTPSConnection
 from itertools import groupby
@@ -36,6 +37,8 @@ from node_status import identifier, project_nodes, project_ownership
 PREFIX = "/api/v1/archive/events"
 # 실장비 다채널 스냅샷/크롭 포함 최근 100배치(~40~80MiB) 및 연속 운전 영수증 누적을 수용하되 상한은 유지한다.
 MAX_QUERY_BYTES = 256 * 1024 * 1024
+# 관제 단일 HTML 껍데기는 256KiB를 넘을 수 있어 JSON 영수증 상한(receive.MAX_JSON)과 분리한다.
+MAX_CONSOLE_HTML = 512 * 1024
 MAX_INDEX_ENTRIES = 100000
 MAX_ROWS = 10000
 RULE_TOPICS = {"cctv/rules/intrusion/filtered": "intrusion_confidence_filter",
@@ -44,7 +47,11 @@ IMAGE_KEYS = {"snapshot_path", "crop_path", "image_path", "snapshot_url", "image
 RECORD = re.compile(r"([a-f0-9]{32}):([1-9][0-9]{0,9})")
 IMAGE = re.compile(r"[a-f0-9]{64}\.(jpg|jpeg|png)")
 NODES_PATH = "/api/v1/system/nodes"
+ARCHIVE_SUMMARY_PATH = "/api/v1/archive/summary"
+STORAGE_HEALTH_PATH = "/api/v1/system/storage-health"
 MODE_PATH = "/v1/orchestration/automatic-mode"
+KST = timezone(timedelta(hours=9))
+ALERT_EVENT_TYPES = ("fall_detected", "head")
 STATIC = {"/node-status.mjs": ("node-status.mjs", "text/javascript; charset=utf-8"),"/automatic-mode.mjs": ("automatic-mode.mjs", "text/javascript; charset=utf-8"),
           "/automatic-console.mjs": ("automatic-console.mjs", "text/javascript; charset=utf-8"),"/archive": ("archive.html", "text/html; charset=utf-8"),
           "/archive.js": ("archive.js", "text/javascript; charset=utf-8"),
@@ -607,6 +614,188 @@ def start_background_indexer(root, *, interval=30.0):
     return stop, worker
 
 
+def _search_db_path(root):
+    """검색 색인 SQLite 경로를 검증해 반환한다."""
+    root = Path(root)
+    directory = root.with_name(root.name + "-Search")
+    if not directory.exists():
+        return None
+    receive.plain_path(directory)
+    info = directory.stat()
+    checked(info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    path = directory / "events-v2.sqlite3"
+    if not path.exists():
+        return None
+    receive.plain_path(path)
+    checked(path.is_file() and path.stat().st_nlink == 1)
+    return path
+
+
+def _receipt_count_fast(root):
+    """색인 생성 전 보관 묶음 개수를 영수증 디렉터리에서 빠르게 집계한다."""
+    receipts = Path(root) / ".receipts"
+    if not receipts.is_dir():
+        return 0
+    receive.plain_path(receipts)
+    count = 0
+    with os.scandir(receipts) as entries:
+        for entry in entries:
+            if not entry.name.startswith(".write-") and entry.name.endswith(".json"):
+                count += 1
+    return count
+
+
+def _read_release_id(asset_dir):
+    """배포 번들의 release-manifest.json에서 현재 릴리스 식별자만 안전하게 읽는다."""
+    if asset_dir is None:
+        return None
+    manifest = Path(asset_dir) / "release-manifest.json"
+    try:
+        if not manifest.is_file():
+            return None
+        data = parse_json(receive.read_file(manifest, 65536))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    value = data.get("release") or data.get("release_id")
+    return value.strip()[:64] if isinstance(value, str) and value.strip() else None
+
+
+def archive_summary(root):
+    """WAL 검색 색인에서 오늘(KST) 집계와 최근 위험 알림을 쓰기 잠금 없이 반환한다."""
+    root = Path(root)
+    now_kst = datetime.now(KST)
+    today_kst = now_kst.date().isoformat()
+    today_start_ts = datetime(now_kst.year, now_kst.month, now_kst.day, tzinfo=KST).timestamp()
+    # UTC 기준 day 인덱스 전처리를 위해 전날부터 좁히고 실제 KST 자정 이후는 stamp로 정확히 거른다.
+    day_floor = (now_kst.date() - timedelta(days=1)).isoformat()
+
+    path = _search_db_path(root)
+    if path is None and _receipt_count_fast(root) > 0:
+        warm_search_index(root)
+        path = _search_db_path(root)
+
+    today_by_type = {}
+    today_by_camera = {}
+    cameras = []
+    recent_alerts = []
+    total_indexed_batches = 0
+    total_indexed_events = 0
+    latest_stored_at = None
+
+    if path is not None:
+        try:
+            with closing(sqlite3.connect(path, timeout=5, isolation_level=None)) as db:
+                db.execute("PRAGMA busy_timeout=5000")
+                existing = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if {"batches", "events"}.issubset(existing):
+                    for kind, count in db.execute(
+                        "SELECT events.kind, count(*) FROM batches JOIN events USING(batch) "
+                        "WHERE batches.day >= ? AND batches.stamp >= ? GROUP BY events.kind",
+                        (day_floor, today_start_ts),
+                    ):
+                        today_by_type[str(kind)] = int(count)
+                    for cam, count in db.execute(
+                        "SELECT events.camera, count(*) FROM batches JOIN events USING(batch) "
+                        "WHERE batches.day >= ? AND batches.stamp >= ? GROUP BY events.camera "
+                        "ORDER BY count(*) DESC, events.camera",
+                        (day_floor, today_start_ts),
+                    ):
+                        today_by_camera[str(cam)] = int(count)
+                    cameras = [str(row[0]) for row in db.execute(
+                        "SELECT DISTINCT camera FROM events ORDER BY camera LIMIT 64"
+                    )]
+                    placeholders = ",".join("?" for _ in ALERT_EVENT_TYPES)
+                    for record_id, cam, kind, stamp, day in db.execute(
+                        f"SELECT events.batch || ':' || events.line, events.camera, events.kind, batches.stamp, batches.day "
+                        f"FROM batches JOIN events USING(batch) WHERE events.kind IN ({placeholders}) "
+                        f"ORDER BY batches.stamp DESC, events.batch DESC, events.line DESC LIMIT 10",
+                        ALERT_EVENT_TYPES,
+                    ):
+                        recent_alerts.append({
+                            "record_id": str(record_id),
+                            "camera_id": str(cam),
+                            "event_type": str(kind),
+                            "stored_at": datetime.fromtimestamp(float(stamp), tz=timezone.utc).isoformat(),
+                            "day": str(day),
+                        })
+                    batch_row = db.execute("SELECT count(*), max(stamp) FROM batches").fetchone()
+                    total_indexed_batches = int(batch_row[0] or 0)
+                    if batch_row[1] is not None:
+                        latest_stored_at = datetime.fromtimestamp(float(batch_row[1]), tz=timezone.utc).isoformat()
+                    total_indexed_events = int(db.execute("SELECT count(*) FROM events").fetchone()[0] or 0)
+        except sqlite3.Error as error:
+            raise APIError(503, "SEARCH_INDEX_UNAVAILABLE") from error
+
+    today_total = sum(today_by_type.values())
+    today_critical = sum(today_by_type.get(kind, 0) for kind in ALERT_EVENT_TYPES)
+    return {
+        "success": True,
+        "today_kst": today_kst,
+        "today_total": today_total,
+        "today_critical": today_critical,
+        "today_by_type": today_by_type,
+        "today_by_camera": today_by_camera,
+        "cameras": cameras,
+        "recent_alerts": recent_alerts,
+        "total_indexed_events": total_indexed_events,
+        "total_indexed_batches": total_indexed_batches,
+        "latest_stored_at": latest_stored_at,
+        "timestamp": timestamp(),
+    }
+
+
+def storage_health(root, asset_dir=None):
+    """미니PC 저장소 용량, 색인 규모, 30일 보관 정책 및 현재 릴리스 식별자를 반환한다."""
+    root = Path(root)
+    receive.plain_path(root)
+    checked(root.is_absolute() and root.is_dir())
+    usage = shutil.disk_usage(root)
+    used_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total > 0 else 0.0
+
+    stored_batches = 0
+    indexed_events = 0
+    latest_stored_at = None
+    path = _search_db_path(root)
+    if path is not None:
+        try:
+            with closing(sqlite3.connect(path, timeout=5, isolation_level=None)) as db:
+                db.execute("PRAGMA busy_timeout=5000")
+                existing = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if {"batches", "events"}.issubset(existing):
+                    batch_row = db.execute("SELECT count(*), max(stamp) FROM batches").fetchone()
+                    stored_batches = int(batch_row[0] or 0)
+                    if batch_row[1] is not None:
+                        latest_stored_at = datetime.fromtimestamp(float(batch_row[1]), tz=timezone.utc).isoformat()
+                    indexed_events = int(db.execute("SELECT count(*) FROM events").fetchone()[0] or 0)
+        except sqlite3.Error:
+            stored_batches = _receipt_count_fast(root)
+    else:
+        stored_batches = _receipt_count_fast(root)
+
+    try:
+        retention_days = int(os.environ.get("ARCHIVE_RETENTION_DAYS", "30"))
+        if not 1 <= retention_days <= 3650:
+            retention_days = 30
+    except ValueError:
+        retention_days = 30
+
+    return {
+        "success": True,
+        "disk_total_bytes": int(usage.total),
+        "disk_used_bytes": int(usage.used),
+        "disk_free_bytes": int(usage.free),
+        "disk_used_pct": used_pct,
+        "stored_batches": stored_batches,
+        "indexed_events": indexed_events,
+        "latest_stored_at": latest_stored_at,
+        "retention_days": retention_days,
+        "release_id": _read_release_id(asset_dir),
+        "timestamp": timestamp(),
+    }
+
+
 def timestamp():
     return datetime.now(timezone.utc).isoformat()
 
@@ -897,7 +1086,7 @@ class ArchiveAPI:
         self.console = None
         if console_file is not None:
             # 명시한 화면만 시작 시 고정하고 원본 운영 HTML은 덮어쓰지 않는다.
-            text = receive.read_file(Path(console_file), receive.MAX_JSON).decode("utf-8")
+            text = receive.read_file(Path(console_file), MAX_CONSOLE_HTML).decode("utf-8")
             scripts = re.findall(r"<script>(.*?)</script>", text, re.DOTALL)
             if text.count("<body>") != 1 or len(scripts) != 1 or "initializeArchiveConsole" not in scripts[0]:
                 raise ValueError("archive console candidate required")
@@ -1009,6 +1198,14 @@ class ArchiveAPI:
                     if self.nodes is None:
                         raise APIError(503, "NODES_NOT_CONFIGURED")
                     result = self.nodes.read()
+                elif path == ARCHIVE_SUMMARY_PATH:
+                    if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                        raise APIError(400, "INVALID_REQUEST")
+                    result = archive_summary(self.root)
+                elif path == STORAGE_HEALTH_PATH:
+                    if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                        raise APIError(400, "INVALID_REQUEST")
+                    result = storage_health(self.root, Path(__file__).parent)
                 else:
                     result, content_type = self.query(path, query)
             body = result if isinstance(result, bytes) else json.dumps(result, ensure_ascii=True, allow_nan=False).encode()

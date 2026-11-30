@@ -51,6 +51,10 @@ export function mountLiveConsole(doc, {
   const messageEl = doc.querySelector('[data-live-message]');
   const allWebrtcBtn = doc.querySelector('[data-live-mode-webrtc]');
   const allPreviewBtn = doc.querySelector('[data-live-mode-preview]');
+  const layout1Btn = doc.querySelector('[data-live-layout="1ch"]');
+  const layout4Btn = doc.querySelector('[data-live-layout="4ch"]');
+  const fullscreenBtn = doc.querySelector('[data-live-fullscreen]');
+  const liveStageEl = doc.querySelector('#tab-live .live-stage');
 
   const dialog = doc.getElementById('camera-modal-backdrop');
   const modalTitle = doc.getElementById('camera-modal-title');
@@ -623,6 +627,25 @@ export function mountLiveConsole(doc, {
   allPreviewBtn?.addEventListener('click', () => {
     if (!previewConfigured) return;
     for (const camState of cardStates.values()) applyCardMode(camState, 'preview', generation);
+  });
+
+  // 현장 관제 화면의 1분할/4분할 레이아웃 전환과 전체화면 토글을 지원한다.
+  function setLiveLayout(mode) {
+    const isOne = mode === '1ch';
+    root.classList?.toggle?.('grid-1ch', isOne);
+    root.classList?.toggle?.('grid-4ch', !isOne);
+    layout1Btn?.setAttribute?.('aria-pressed', String(isOne));
+    layout4Btn?.setAttribute?.('aria-pressed', String(!isOne));
+  }
+  layout1Btn?.addEventListener('click', () => setLiveLayout('1ch'));
+  layout4Btn?.addEventListener('click', () => setLiveLayout('4ch'));
+  fullscreenBtn?.addEventListener('click', () => {
+    const target = liveStageEl || root;
+    if (doc.fullscreenElement && typeof doc.exitFullscreen === 'function') {
+      doc.exitFullscreen().catch?.(() => {});
+    } else if (target && typeof target.requestFullscreen === 'function') {
+      target.requestFullscreen().catch?.(() => {});
+    }
   });
 
   modalCloseBtn?.addEventListener('click', closeModal);

@@ -22,7 +22,7 @@ class Element {
   addEventListener(name, callback) { this.events[name] = callback; }
 }
 
-function setup(nodesEnabled = false) {
+function setup(nodesEnabled = false, extraDataset = {}) {
   const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(match => [match[1], new Element(match[1])]));
   const nav = [...html.matchAll(/data-tab="([^"]+)"/g)].map(match => new Element('', [], match[1]));
   const tabs = [...elements.values()].filter(element => element.id.startsWith('tab-'));
@@ -41,8 +41,13 @@ function setup(nodesEnabled = false) {
     localStorage: new Proxy({}, {get: forbidden}), sessionStorage: new Proxy({}, {get: forbidden}),
   };
   context.document.body.dataset.nodeStatus = nodesEnabled ? 'enabled' : undefined;
+  Object.assign(context.document.body.dataset, extraDataset);
   // 동적 모듈 본체는 별도 시험하고 여기서는 메뉴 권한과 운영 요청 차단만 확인한다.
-  const executable = source.replace("import('/node-status.mjs').then(m => m.mountNodeStatus(document))", 'Promise.resolve()');
+  const executable = source
+    .replace("import('/node-status.mjs').then(m => m.mountNodeStatus(document))", 'Promise.resolve()')
+    .replace("import('/live-console.mjs').then(m => m.mountLiveConsole(document))", 'Promise.resolve()')
+    .replace("import('/automatic-console.mjs')", 'Promise.resolve()')
+    .replace("import('/edge-console.mjs').then(m => m.mountEdgeConsole(document, window))", 'Promise.resolve()');
   vm.runInNewContext(executable, context);
   return {context, elements, nav, tabs};
 }
@@ -81,4 +86,18 @@ test('노드 설정이 있을 때만 시스템 메뉴를 열고 다른 운영 �
   for (const name of ['live', 'events', 'control', 'cameras']) context.switchTab(name);
   assert.equal(elements.get('tab-system').classList.contains('active'), true);
   assert.equal(nav.find(button => button.dataset.tab === 'live').disabled, true);
+});
+
+test('현장 단독 모드는 핵심 5개 탭만 열고 미구현·게이트웨이 메뉴를 차단한다', () => {
+  const {context, nav, elements} = setup(true, {liveStreams: 'enabled', standaloneConsole: 'enabled'});
+  assert.equal(elements.get('side-status').textContent, '현장 단독 관제');
+  assert.equal(elements.get('tab-overview').classList.contains('active'), true);
+  const enabledTabs = Array.from(new Set(nav.filter(b => !b.disabled).map(b => b.dataset.tab))).sort();
+  assert.deepEqual(enabledTabs, ['archive', 'live', 'overview', 'settings', 'system']);
+  for (const blocked of ['events', 'sensors', 'appearance', 'cameras', 'faces', 'control']) {
+    context.switchTab(blocked);
+    assert.equal(elements.get('tab-overview').classList.contains('active'), true);
+  }
+  context.switchTab('settings');
+  assert.equal(elements.get('tab-settings').classList.contains('active'), true);
 });

@@ -5,12 +5,13 @@
  * 4채널 라이브·시스템·보관 사건 iframe·7개 운영 탭 및 실시간 AI 모델 토글에 자동 전파한다.
  */
 
-const ALL_CAMERA_IDS = ["camera_100", "camera_101", "camera_102", "camera_200"];
-const DEFAULT_CAMERA_SPECS = {
-  camera_100: { ip_label: "192.168.0.100", resolution: "1280x720", target_fps: 25 },
-  camera_101: { ip_label: "192.168.0.101", resolution: "1280x720", target_fps: 25 },
-  camera_102: { ip_label: "192.168.0.102", resolution: "1280x720", target_fps: 25 },
-  camera_200: { ip_label: "192.168.0.200", resolution: "1280x720", target_fps: 25 },
+// 현장 4폴 카메라 ID(a-1~d-4 등)는 /api/v1/live/cameras와 /api/v1/archive/summary에서 동적으로 적재한다.
+const DEFAULT_CAMERA_SPEC = { ip_label: "", resolution: "1280x720", target_fps: 25 };
+const ARCHIVE_EVENT_META = {
+  fall_detected: { label: "낙상", level: "위험", tone: "bad", color: "#c93b4b" },
+  head: { label: "안전모 미착용", level: "주의", tone: "warn", color: "#d98a1c" },
+  helmet: { label: "안전모 착용", level: "일반", tone: "good", color: "#1b8a5a" },
+  person: { label: "사람", level: "일반", tone: "blue", color: "#2d68c4" },
 };
 // 현장 스마트폴 실장비 기준 기본 제원 (개발용 Jetson .126 제외, 실제 함체 A=.147 / B=.191 / C=.121 / D=.119 반영)
 const DEFAULT_HARDWARE_DEVICES = [
@@ -20,7 +21,6 @@ const DEFAULT_HARDWARE_DEVICES = [
   { device_id: "jetson-c", name: "JETSON-C (함체 C · AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "192.168.88.121", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 C", note: "분산 오케스트레이션 · etcd 멤버 C" },
   { device_id: "jetson-d", name: "JETSON-D (함체 D · AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "192.168.88.119", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 D", note: "분산 오케스트레이션 AI 노드" },
 ];
-const WARNING_RANK = { 긴급: 4, 경고: 3, 일반: 2, 미분류: 1 };
 
 const MODEL_SWITCH_DEFS = [
   { key: "use_helmet", label: "안전모(헬멧)", wip: false },
@@ -37,8 +37,13 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   const hooks = win.__cctvEdgeHooks;
   if (!mainEl || !hooks) return null;
 
-  hooks.initializeUrls();
-  hooks.bindEvents();
+  const edgeEnabled = doc.body.dataset.edgeGateway === "enabled";
+  const standaloneEnabled = doc.body.dataset.standaloneConsole === "enabled";
+
+  if (edgeEnabled) {
+    hooks.initializeUrls();
+    hooks.bindEvents();
+  }
 
   // 1. 상단 단일 인증 바 (전체 앱에서 유일한 토큰 입력창)
   const bar = doc.createElement("form");
@@ -55,16 +60,39 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     </details>
     <button type="submit" class="primary" data-unified-connect>통합 연결</button>
     <button type="button" data-unified-disconnect hidden>연결 해제</button>
-    <span class="badge warn" data-unified-status aria-live="polite">미연결 — 토큰을 한 번 입력하면 4채널 라이브·보관함·시스템이 모두 자동 연결됩니다</span>
+    <span class="badge warn" data-unified-status aria-live="polite">미연결 — 토큰을 한 번 입력하면 라이브·보관함·시스템이 모두 자동 연결됩니다</span>
+  `;
+
+  // 1-b. 실시간 위험 사건(낙상·안전모 미착용) 상단 경보 배너 및 알림음 토글
+  const alertBanner = doc.createElement("div");
+  alertBanner.id = "live-alert-banner";
+  alertBanner.className = "live-alert-banner";
+  alertBanner.setAttribute("role", "status");
+  alertBanner.setAttribute("aria-live", "polite");
+  alertBanner.dataset.alertActive = "false";
+  alertBanner.hidden = true;
+  alertBanner.innerHTML = `
+    <div class="live-alert-main">
+      <span class="badge" data-alert-badge>실시간 감시</span>
+      <strong data-alert-text>위험 사건 감시 대기 중</strong>
+      <small class="muted" data-alert-meta></small>
+    </div>
+    <div class="live-alert-actions">
+      <button type="button" class="primary" data-alert-open hidden>상세 확인</button>
+      <button type="button" data-alert-dismiss hidden>확인</button>
+      <button type="button" data-alert-sound aria-pressed="true">알림음 켜짐</button>
+    </div>
   `;
 
   if (topbar && topbar.nextSibling) {
     mainEl.insertBefore(bar, topbar.nextSibling);
+    mainEl.insertBefore(alertBanner, bar.nextSibling);
   } else {
+    mainEl.prepend(alertBanner);
     mainEl.prepend(bar);
   }
 
-  // 2. 라이브 화면 상단 실시간 AI 모델 ON/OFF 토글 스위치 바
+  // 2. 라이브 화면 상단 실시간 AI 모델 ON/OFF 토글 스위치 바 (엣지 게이트웨이 활성 시)
   const liveBody = doc.querySelector("#tab-live .live-stage > .panel-body");
   const cameraPreviewEl = doc.getElementById("camera-preview");
   let modelBar = null;
@@ -80,18 +108,14 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   };
   let modelManaged = false;
 
-  if (liveBody && cameraPreviewEl) {
+  if (edgeEnabled && liveBody && cameraPreviewEl) {
     modelBar = doc.createElement("div");
     modelBar.id = "live-model-bar";
     modelBar.className = "live-model-bar";
     modelBar.innerHTML = `
       <strong style="font-size:12px">실시간 AI 모델 ON/OFF</strong>
       <select data-live-model-camera aria-label="모델 제어 대상 채널">
-        <option value="__all__" selected>전체 4채널 일괄 제어</option>
-        <option value="camera_100">CH1 · 스마트폴 100 (0.100)</option>
-        <option value="camera_101">CH2 · 스마트폴 101 (0.101)</option>
-        <option value="camera_102">CH3 · 스마트폴 102 (0.102)</option>
-        <option value="camera_200">CH4 · 스마트폴 200 (0.200)</option>
+        <option value="__all__" selected>전체 채널 일괄 제어</option>
       </select>
       ${MODEL_SWITCH_DEFS.map(
         (m) => `
@@ -120,7 +144,153 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
 
   let activeToken = "";
   let refreshTimer = null;
+  let alertPollTimer = null;
   let archiveSynced = false;
+  let latestSummary = null;
+  let latestStorageHealth = null;
+  let alertInitialized = false;
+  const seenAlertIds = new Set();
+  let activeAlertRecord = null;
+  let unreadAlertCount = 0;
+  let soundEnabled = true;
+
+  const alertBadgeEl = alertBanner.querySelector("[data-alert-badge]");
+  const alertTextEl = alertBanner.querySelector("[data-alert-text]");
+  const alertMetaEl = alertBanner.querySelector("[data-alert-meta]");
+  const alertOpenBtn = alertBanner.querySelector("[data-alert-open]");
+  const alertDismissBtn = alertBanner.querySelector("[data-alert-dismiss]");
+  const alertSoundBtn = alertBanner.querySelector("[data-alert-sound]");
+
+  function getKnownCameraIds() {
+    const ids = new Set();
+    for (const cam of overviewCameras) {
+      const id = cam.camera_id || cam.id;
+      if (id) ids.add(String(id));
+    }
+    for (const id of latestSummary?.cameras || []) {
+      if (id) ids.add(String(id));
+    }
+    return Array.from(ids);
+  }
+
+  function syncModelChannelOptions() {
+    if (!modelChannelSelect) return;
+    const prev = modelChannelSelect.value || "__all__";
+    const opts = [doc.createElement("option")];
+    opts[0].value = "__all__";
+    opts[0].textContent = `전체 ${overviewCameras.length || ""}채널 일괄 제어`;
+    for (const cam of overviewCameras) {
+      const id = cam.camera_id || cam.id;
+      if (!id) continue;
+      const opt = doc.createElement("option");
+      opt.value = id;
+      opt.textContent = cam.name ? `${cam.name} (${id})` : id;
+      opts.push(opt);
+    }
+    modelChannelSelect.replaceChildren(...opts);
+    if (opts.some((o) => o.value === prev)) modelChannelSelect.value = prev;
+  }
+
+  function syncArchiveCameras() {
+    if (!archiveFrame?.contentWindow || !win.location?.origin) return;
+    const cameras = getKnownCameraIds();
+    if (!cameras.length) return;
+    try {
+      archiveFrame.contentWindow.postMessage({ type: "set-cameras", cameras }, win.location.origin);
+    } catch {
+      // 동일 출처 iframe 준비 전에는 load 이벤트에서 다시 동기화한다.
+    }
+  }
+
+  function jumpToArchiveRecord(recordId) {
+    if (!recordId) return;
+    hooks.switchTab?.("archive");
+    if (activeToken && !archiveSynced) syncArchiveFrame(activeToken);
+    if (archiveFrame?.contentWindow && win.location?.origin) {
+      try {
+        archiveFrame.contentWindow.postMessage({ type: "open-record", record_id: recordId }, win.location.origin);
+      } catch {
+        // iframe 로드 지연 시 무시
+      }
+    }
+  }
+
+  function playAlertChime(isCritical = true) {
+    if (!soundEnabled) return;
+    const AudioCtor = win.AudioContext || win.webkitAudioContext;
+    if (typeof AudioCtor !== "function") return;
+    try {
+      const ctx = new AudioCtor();
+      const now = ctx.currentTime;
+      const freqs = isCritical ? [880, 1174] : [660, 880];
+      freqs.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, now + idx * 0.16);
+        gain.gain.setValueAtTime(0.08, now + idx * 0.16);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.16 + 0.14);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.16);
+        osc.stop(now + idx * 0.16 + 0.15);
+      });
+      setTimeout(() => ctx.close?.().catch?.(() => {}), 600);
+    } catch {
+      // 브라우저 자동재생 정책으로 오디오 컨텍스트가 차단되어도 UI 경보는 유지한다.
+    }
+  }
+
+  function renderAlertBanner() {
+    if (!activeToken) {
+      alertBanner.hidden = true;
+      return;
+    }
+    alertBanner.hidden = false;
+    if (activeAlertRecord) {
+      const meta = ARCHIVE_EVENT_META[activeAlertRecord.event_type] || { label: activeAlertRecord.event_type, tone: "warn" };
+      alertBanner.dataset.alertActive = "true";
+      alertBanner.dataset.alertTone = meta.tone === "bad" ? "bad" : "warn";
+      alertBadgeEl.className = `badge ${meta.tone}`;
+      alertBadgeEl.textContent = unreadAlertCount > 1 ? `${meta.label} +${unreadAlertCount - 1}` : meta.label;
+      alertTextEl.textContent = `[긴급 알림] ${activeAlertRecord.camera_id}에서 ${meta.label} 사건이 감지되었습니다.`;
+      alertMetaEl.textContent = hooks.fmtTime ? hooks.fmtTime(activeAlertRecord.stored_at) : (activeAlertRecord.stored_at || "");
+      alertOpenBtn.hidden = false;
+      alertDismissBtn.hidden = false;
+    } else {
+      alertBanner.dataset.alertActive = "false";
+      delete alertBanner.dataset.alertTone;
+      const todayCrit = Number(latestSummary?.today_critical || 0);
+      alertBadgeEl.className = todayCrit > 0 ? "badge warn" : "badge good";
+      alertBadgeEl.textContent = todayCrit > 0 ? `오늘 위험 ${todayCrit}건` : "위험 감시 정상";
+      alertTextEl.textContent = todayCrit > 0
+        ? "신규 위험 경보는 모두 확인했습니다. 보관 사건 탭에서 이전 기록을 조회할 수 있습니다."
+        : "실시간 낙상·안전모 미착용 위험 사건을 감시하고 있습니다.";
+      alertMetaEl.textContent = latestSummary?.latest_stored_at
+        ? `최근 보관 ${hooks.fmtTime ? hooks.fmtTime(latestSummary.latest_stored_at) : latestSummary.latest_stored_at}`
+        : "";
+      alertOpenBtn.hidden = true;
+      alertDismissBtn.hidden = true;
+    }
+  }
+
+  alertSoundBtn?.addEventListener("click", () => {
+    soundEnabled = !soundEnabled;
+    alertSoundBtn.setAttribute("aria-pressed", String(soundEnabled));
+    alertSoundBtn.textContent = soundEnabled ? "알림음 켜짐" : "알림음 음소거";
+  });
+  alertOpenBtn?.addEventListener("click", () => {
+    const targetId = activeAlertRecord?.record_id;
+    activeAlertRecord = null;
+    unreadAlertCount = 0;
+    renderAlertBanner();
+    if (targetId) jumpToArchiveRecord(targetId);
+  });
+  alertDismissBtn?.addEventListener("click", () => {
+    activeAlertRecord = null;
+    unreadAlertCount = 0;
+    renderAlertBanner();
+  });
 
   function setStatus(tone, text) {
     statusEl.className = `badge ${tone}`;
@@ -143,9 +313,17 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   }
 
   async function loadLiveModelSettings() {
-    if (!activeToken || !modelChannelSelect || !modelStatusBadge) return;
-    const rawSelection = modelChannelSelect.value || "camera_100";
-    const camId = rawSelection === "__all__" ? "camera_100" : rawSelection;
+    if (!edgeEnabled || !activeToken || !modelChannelSelect || !modelStatusBadge) return;
+    const known = getKnownCameraIds();
+    const rawSelection = modelChannelSelect.value || "__all__";
+    const camId = rawSelection === "__all__" ? (known[0] || "") : rawSelection;
+    if (!camId) {
+      modelManaged = false;
+      renderModelSwitches();
+      modelStatusBadge.className = "badge";
+      modelStatusBadge.textContent = "연결된 카메라 없음";
+      return;
+    }
     modelStatusBadge.className = "badge blue";
     modelStatusBadge.textContent = "모델 상태 확인 중...";
     try {
@@ -167,7 +345,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       renderModelSwitches();
       modelStatusBadge.className = "badge good";
       modelStatusBadge.textContent = rawSelection === "__all__"
-        ? "4채널 AI 탐지 활성 (클릭 시 전체 채널 즉시 ON/OFF)"
+        ? `${known.length}채널 AI 탐지 활성 (클릭 시 전체 채널 즉시 ON/OFF)`
         : "실시간 AI 탐지 활성 (클릭 시 즉시 ON/OFF)";
     } catch {
       modelManaged = false;
@@ -178,10 +356,12 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   }
 
   async function toggleLiveModelFlag(flagKey) {
-    if (WIP_MODEL_KEYS.has(flagKey)) return;
+    if (!edgeEnabled || WIP_MODEL_KEYS.has(flagKey)) return;
     if (!activeToken || !modelManaged || !modelChannelSelect || !modelStatusBadge) return;
-    const rawSelection = modelChannelSelect.value || "camera_100";
-    const targetIds = rawSelection === "__all__" ? ALL_CAMERA_IDS : [rawSelection];
+    const known = getKnownCameraIds();
+    const rawSelection = modelChannelSelect.value || "__all__";
+    const targetIds = rawSelection === "__all__" ? known : [rawSelection];
+    if (!targetIds.length) return;
     const nextFlags = {
       ...currentModelFlags,
       [flagKey]: !currentModelFlags[flagKey],
@@ -228,7 +408,6 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   // 2-b. 개요 탭 연결 카메라 현황(읽기 전용 요약) + 좌측 4채널별 실시간 이벤트 스택 + 전용 설정 탭
   const overviewCamGrid = doc.getElementById("overview-cameras-grid");
   const overviewCamCount = doc.getElementById("overview-cameras-count");
-  const priorityEventEl = doc.getElementById("priority-event");
   const settingsHardwareGrid = doc.getElementById("settings-hardware-grid");
   const settingsMinipcGrid = doc.getElementById("settings-minipc-grid");
   const settingsJetsonGrid = doc.getElementById("settings-jetson-grid");
@@ -250,13 +429,9 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   }
   let overviewCameras = [];
   let hardwareSpecs = {};
-  let latestRawEvents = [];
   let cameraModelMap = new Map();
   let cameraOnlineMap = new Map();
 
-  function getCameraById(camId) {
-    return overviewCameras.find((c) => (c.camera_id || c.id) === camId) || null;
-  }
 
   // 노드 실측 보고가 갱신될 때마다 카메라별 ON/OFF 상태를 개요 카드에 반영한다.
   win.__cctvOnNodeUpdate = (data) => {
@@ -307,7 +482,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       locEl.textContent = cam.location || "상세 위치 미설정";
       titleBox.append(nameEl, locEl);
 
-      // 사용자 요청(2026-11-20): 개요 카드는 이름·상세위치·ON/OFF 상태만 간결하게 표시한다.
+      card.dataset.flowCamera = String(camId);
       const badge = doc.createElement("span");
       badge.className = isOn ? "badge good" : "badge bad";
       badge.textContent = isOn ? "ON" : "OFF";
@@ -316,100 +491,8 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       card.append(head);
       overviewCamGrid.append?.(card);
     }
+    hooks.renderCameraInflows?.();
   }
-
-  // 개요 좌측 이벤트 패널을 단일 카드 대신 4채널(100·101·102·200) 세로 스택으로 표시한다.
-  function renderOverviewCameraEvents(rawEvents = latestRawEvents) {
-    if (!priorityEventEl || !hooks.eventWarningLevel || !hooks.eventLabel || !hooks.eventCameraId) return;
-    if (Array.isArray(rawEvents)) latestRawEvents = rawEvents;
-    const cameraIds = [...ALL_CAMERA_IDS];
-    for (const cam of overviewCameras) {
-      const id = cam.camera_id || cam.id;
-      if (id && !cameraIds.includes(id)) cameraIds.push(id);
-    }
-
-    // 카메라별 최우선(위험도 우선, 동률 시 최신) 사건 1건을 추출한다.
-    const bestByCam = new Map();
-    for (const ev of latestRawEvents) {
-      const cid = hooks.eventCameraId(ev);
-      if (!cid) continue;
-      const lvl = hooks.eventWarningLevel(ev);
-      const rank = WARNING_RANK[lvl?.label] || 0;
-      const prev = bestByCam.get(cid);
-      if (!prev || rank > prev.rank) {
-        bestByCam.set(cid, { ev, lvl, rank });
-      }
-    }
-
-    priorityEventEl.className = "priority-event priority-camera-stack";
-    priorityEventEl.replaceChildren?.();
-    for (const camId of cameraIds) {
-      const cam = getCameraById(camId);
-      const picked = bestByCam.get(camId);
-      const tone = picked ? (picked.lvl?.tone || "") : "";
-      const row = doc.createElement("div");
-      row.className = `priority-cam-row ${tone}`.trim();
-      row.dataset.cameraId = camId;
-
-      const info = doc.createElement("div");
-      info.className = "priority-cam-info";
-
-      const badges = doc.createElement("div");
-      badges.className = "priority-cam-badges";
-      if (picked) {
-        const typeBadge = doc.createElement("span");
-        typeBadge.className = `badge ${tone}`.trim();
-        typeBadge.textContent = hooks.eventLabel(picked.ev);
-        const lvlBadge = doc.createElement("span");
-        lvlBadge.className = `badge ${tone}`.trim();
-        lvlBadge.textContent = picked.lvl?.label || "미분류";
-        badges.append(typeBadge, lvlBadge);
-      } else {
-        const okBadge = doc.createElement("span");
-        okBadge.className = "badge good";
-        okBadge.textContent = activeToken ? "정상" : "대기";
-        badges.append(okBadge);
-      }
-
-      const nameEl = doc.createElement("strong");
-      nameEl.className = "camera-title-name";
-      nameEl.textContent = cam?.name || camId;
-
-      const locEl = doc.createElement("span");
-      locEl.className = "camera-title-location";
-      locEl.textContent = cam?.location ? `${cam.location} · ${camId}` : camId;
-
-      const meta = doc.createElement("div");
-      meta.className = "priority-cam-meta";
-      if (picked) {
-        const conf = picked.ev.confidence != null ? `신뢰도 ${Math.round(Number(picked.ev.confidence) * 100)}%` : "";
-        const timeStr = hooks.fmtTime ? hooks.fmtTime(picked.ev.received_at || picked.ev.timestamp) : "";
-        meta.textContent = [timeStr, conf].filter(Boolean).join(" · ") || "최근 감지됨";
-      } else {
-        meta.textContent = activeToken ? "최근 이상 이벤트 없음" : "인증 후 카메라별 이벤트를 표시합니다.";
-      }
-
-      info.append(badges, nameEl, locEl, meta);
-
-      const jumpBtn = doc.createElement("button");
-      jumpBtn.type = "button";
-      jumpBtn.textContent = "카메라 이벤트";
-      jumpBtn.addEventListener("click", () => {
-        const filterSel = doc.getElementById("event-camera");
-        if (filterSel) {
-          filterSel.value = camId;
-          const EvCtor = win.Event || Event;
-          filterSel.dispatchEvent(new EvCtor("change", { bubbles: true }));
-        }
-        hooks.switchTab?.("events");
-      });
-
-      row.append(info, jumpBtn);
-      priorityEventEl.append?.(row);
-    }
-  }
-  // public-demo.html의 renderPriorityEvent가 단일 카드로 덮어쓰지 못하도록 1×4 스택 렌더러를 등록한다.
-  win.__cctvRenderPriorityStack = renderOverviewCameraEvents;
 
   // 전용 설정 탭: 카메라별 이름(16px)·상세위치(12px)·제원값(IP/해상도/FPS/메모) 및 개별 AI 모델 스위치 관리
   function renderSettingsCameras() {
@@ -425,7 +508,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
 
     for (const cam of overviewCameras) {
       const camId = cam.camera_id || cam.id || "";
-      const defaults = DEFAULT_CAMERA_SPECS[camId] || { ip_label: "", resolution: "1280x720", target_fps: 25 };
+      const defaults = DEFAULT_CAMERA_SPEC;
       const card = doc.createElement("div");
       card.className = "settings-cam-card";
       card.dataset.settingsCamera = camId;
@@ -548,7 +631,6 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
           saveStatus.className = "badge good";
           saveStatus.textContent = "저장 완료";
           renderOverviewCameras();
-          renderOverviewCameraEvents();
           win.__cctvLiveController?.updateCameraLocation?.(camId, payload.name, payload.location);
         } catch {
           saveStatus.className = "badge bad";
@@ -558,60 +640,63 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         }
       });
 
-      // 채널별 개별 AI 모델 ON/OFF 스위치
-      const modelRow = doc.createElement("div");
-      modelRow.className = "settings-model-row";
-      const flags = cameraModelMap.get(camId) || { ...currentModelFlags };
-      for (const def of MODEL_SWITCH_DEFS) {
-        const btn = doc.createElement("button");
-        btn.type = "button";
-        btn.className = `pill-switch${def.wip ? " wip" : ""}`;
-        btn.setAttribute("role", "switch");
-        const checked = !def.wip && Boolean(flags[def.key]);
-        btn.setAttribute("aria-checked", checked ? "true" : "false");
-        if (def.wip) {
-          btn.setAttribute("aria-disabled", "true");
-          btn.disabled = true;
-          btn.title = "개발 작업중";
-        } else {
-          btn.disabled = !activeToken;
-          btn.addEventListener("click", async () => {
-            if (!activeToken) return;
-            const cur = cameraModelMap.get(camId) || { ...currentModelFlags };
-            const next = { ...cur, [def.key]: !cur[def.key], use_face: false, use_appearance: false };
+      // 엣지 게이트웨이 활성 시에만 채널별 개별 AI 모델 ON/OFF 스위치를 노출한다.
+      if (edgeEnabled) {
+        const modelRow = doc.createElement("div");
+        modelRow.className = "settings-model-row";
+        const flags = cameraModelMap.get(camId) || { ...currentModelFlags };
+        for (const def of MODEL_SWITCH_DEFS) {
+          const btn = doc.createElement("button");
+          btn.type = "button";
+          btn.className = `pill-switch${def.wip ? " wip" : ""}`;
+          btn.setAttribute("role", "switch");
+          const checked = !def.wip && Boolean(flags[def.key]);
+          btn.setAttribute("aria-checked", checked ? "true" : "false");
+          if (def.wip) {
+            btn.setAttribute("aria-disabled", "true");
             btn.disabled = true;
-            try {
-              const resp = await fetch(`/model-api/cameras/${encodeURIComponent(camId)}/models`, {
-                method: "POST",
-                headers: { Authorization: `Bearer ${activeToken}`, "Content-Type": "application/json" },
-                body: JSON.stringify(next),
-              });
-              if (!resp.ok) throw new Error(String(resp.status));
-              const body = await resp.json();
-              const updated = { ...next, ...(body.model_settings || {}) };
-              cameraModelMap.set(camId, updated);
-              btn.setAttribute("aria-checked", updated[def.key] ? "true" : "false");
-              saveStatus.className = "badge good";
-              saveStatus.textContent = `${def.label} ${updated[def.key] ? "ON" : "OFF"} 반영`;
-              loadLiveModelSettings();
-            } catch {
-              saveStatus.className = "badge bad";
-              saveStatus.textContent = "모델 변경 실패";
-            } finally {
-              btn.disabled = false;
-            }
-          });
+            btn.title = "개발 작업중";
+          } else {
+            btn.disabled = !activeToken;
+            btn.addEventListener("click", async () => {
+              if (!activeToken) return;
+              const cur = cameraModelMap.get(camId) || { ...currentModelFlags };
+              const next = { ...cur, [def.key]: !cur[def.key], use_face: false, use_appearance: false };
+              btn.disabled = true;
+              try {
+                const resp = await fetch(`/model-api/cameras/${encodeURIComponent(camId)}/models`, {
+                  method: "POST",
+                  headers: { Authorization: `Bearer ${activeToken}`, "Content-Type": "application/json" },
+                  body: JSON.stringify(next),
+                });
+                if (!resp.ok) throw new Error(String(resp.status));
+                const body = await resp.json();
+                const updated = { ...next, ...(body.model_settings || {}) };
+                cameraModelMap.set(camId, updated);
+                btn.setAttribute("aria-checked", updated[def.key] ? "true" : "false");
+                saveStatus.className = "badge good";
+                saveStatus.textContent = `${def.label} ${updated[def.key] ? "ON" : "OFF"} 반영`;
+                loadLiveModelSettings();
+              } catch {
+                saveStatus.className = "badge bad";
+                saveStatus.textContent = "모델 변경 실패";
+              } finally {
+                btn.disabled = false;
+              }
+            });
+          }
+          const dot = doc.createElement("span");
+          dot.className = "pill-switch-dot";
+          dot.setAttribute("aria-hidden", "true");
+          const labelSpan = doc.createElement("span");
+          labelSpan.textContent = def.label;
+          btn.append(dot, labelSpan);
+          modelRow.append(btn);
         }
-        const dot = doc.createElement("span");
-        dot.className = "pill-switch-dot";
-        dot.setAttribute("aria-hidden", "true");
-        const labelSpan = doc.createElement("span");
-        labelSpan.textContent = def.label;
-        btn.append(dot, labelSpan);
-        modelRow.append(btn);
+        card.append(head, form, modelRow);
+      } else {
+        card.append(head, form);
       }
-
-      card.append(head, form, modelRow);
       settingsCamGrid.append?.(card);
     }
   }
@@ -623,14 +708,18 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         headers: { Authorization: `Bearer ${activeToken}` },
         cache: "no-store",
       });
-      if (!resp.ok) return;
-      const body = await resp.json();
-      overviewCameras = Array.isArray(body.cameras) ? body.cameras : [];
+      if (resp.ok) {
+        const body = await resp.json();
+        overviewCameras = Array.isArray(body.cameras) ? body.cameras : [];
+      } else {
+        overviewCameras = [];
+      }
     } catch {
       overviewCameras = [];
     }
+    syncModelChannelOptions();
+    syncArchiveCameras();
     renderOverviewCameras();
-    renderOverviewCameraEvents();
   }
 
   // 연결 장비(미니PC · Jetson A~D) 제원 설정 카드를 세부 분류별(미니PC / Jetson) 그리드에 분리 렌더링한다.
@@ -782,22 +871,312 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     renderSettingsHardware();
   }
 
+  function formatGiB(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return "-";
+    return (bytes / (1024 ** 3)).toFixed(1) + " GiB";
+  }
+
+  function renderStorageHealth(health) {
+    const badgeEl = doc.getElementById("storage-health-badge");
+    const pctEl = doc.getElementById("storage-disk-pct");
+    const meterEl = doc.getElementById("storage-disk-meter");
+    const detailEl = doc.getElementById("storage-disk-detail");
+    const batchEl = doc.getElementById("storage-batch-count");
+    const eventEl = doc.getElementById("storage-event-count");
+    const retentionEl = doc.getElementById("storage-retention");
+    const releaseEl = doc.getElementById("storage-release-id");
+    if (!badgeEl) return;
+    if (!health) {
+      badgeEl.className = "badge";
+      badgeEl.textContent = activeToken ? "조회 대기" : "연결 대기";
+      if (pctEl) pctEl.textContent = "-";
+      if (meterEl) meterEl.value = 0;
+      if (detailEl) detailEl.textContent = "연결 후 확인";
+      if (batchEl) batchEl.textContent = "-";
+      if (eventEl) eventEl.textContent = "최근 보관 시각 확인 대기";
+      if (retentionEl) retentionEl.textContent = "-";
+      if (releaseEl) releaseEl.textContent = "-";
+      return;
+    }
+    const pct = Number(health.disk_used_pct || 0);
+    const tone = pct >= 88 ? "bad" : (pct >= 75 ? "warn" : "good");
+    badgeEl.className = `badge ${tone}`;
+    badgeEl.textContent = tone === "good" ? "저장소 정상" : (tone === "warn" ? "용량 주의" : "용량 경고");
+    if (pctEl) {
+      pctEl.textContent = `${pct.toFixed(1)}%`;
+      if (pctEl.parentElement) pctEl.parentElement.dataset.tone = tone;
+    }
+    if (meterEl) meterEl.value = Math.max(0, Math.min(100, pct));
+    if (detailEl) {
+      detailEl.textContent = `여유 ${formatGiB(health.disk_free_bytes)} / 전체 ${formatGiB(health.disk_total_bytes)}`;
+    }
+    if (batchEl) batchEl.textContent = `${Number(health.stored_batches || 0).toLocaleString("ko-KR")} 묶음`;
+    if (eventEl) {
+      const latest = health.latest_stored_at && hooks.fmtTime ? ` · 최근 ${hooks.fmtTime(health.latest_stored_at)}` : "";
+      eventEl.textContent = `색인 사건 ${Number(health.indexed_events || 0).toLocaleString("ko-KR")}건${latest}`;
+    }
+    if (retentionEl) retentionEl.textContent = `최근 ${health.retention_days || 30}일`;
+    if (releaseEl) releaseEl.textContent = health.release_id || "로컬 개발본";
+  }
+
+  function renderStandaloneOverview() {
+    if (edgeEnabled || !activeToken) return;
+    const summary = latestSummary;
+    const health = latestStorageHealth;
+    const camCount = overviewCameras.length || (summary?.cameras?.length || 0);
+    const statCams = doc.getElementById("stat-cameras");
+    const statEvents = doc.getElementById("stat-events");
+    const lastReceipt = doc.getElementById("last-receipt");
+    const receiptCam = doc.getElementById("receipt-camera");
+    const chartScope = doc.getElementById("chart-scope");
+    const mixEl = doc.getElementById("event-mix");
+    const mixCount = doc.getElementById("mix-count");
+    const mixLegend = doc.getElementById("mix-legend");
+    const flowEl = doc.getElementById("event-flow");
+    const overviewEventsEl = doc.getElementById("overview-events");
+    const opsSummary = doc.getElementById("ops-summary");
+    const opsTitle = doc.getElementById("ops-title");
+    const opsDetail = doc.getElementById("ops-detail");
+    const opsNext = doc.getElementById("ops-next");
+    const lastRefreshEl = doc.getElementById("last-refresh");
+
+    if (statCams) statCams.textContent = camCount ? `${camCount}대` : "-";
+    if (summary) {
+      if (statEvents) statEvents.textContent = `${Number(summary.today_total || 0).toLocaleString("ko-KR")}건`;
+      if (lastReceipt) {
+        lastReceipt.textContent = summary.latest_stored_at && hooks.fmtTime
+          ? hooks.fmtTime(summary.latest_stored_at)
+          : "보관 없음";
+      }
+      if (receiptCam) {
+        receiptCam.textContent = `오늘 위험 ${summary.today_critical || 0}건 · 색인 ${Number(summary.total_indexed_events || 0).toLocaleString("ko-KR")}건`;
+      }
+      if (chartScope) chartScope.textContent = `${summary.today_kst} (한국 시각) 미니PC 보관 집계`;
+      if (lastRefreshEl && hooks.fmtTime) lastRefreshEl.textContent = hooks.fmtTime(new Date().toISOString());
+
+      // 유형별 분포 도넛 차트
+      const byType = summary.today_by_type || {};
+      const entries = Object.entries(byType).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+      const total = entries.reduce((acc, [, n]) => acc + n, 0);
+      if (mixCount) mixCount.textContent = String(total);
+      if (mixEl) {
+        if (!total) {
+          mixEl.style.background = "#e6ecf4";
+        } else {
+          let cursor = 0;
+          const stops = entries.map(([kind, count]) => {
+            const color = ARCHIVE_EVENT_META[kind]?.color || "#6c87a4";
+            const start = cursor;
+            cursor += (count / total) * 360;
+            return `${color} ${start.toFixed(1)}deg ${cursor.toFixed(1)}deg`;
+          });
+          mixEl.style.background = `conic-gradient(${stops.join(", ")})`;
+        }
+      }
+      if (mixLegend) {
+        mixLegend.replaceChildren();
+        if (!entries.length) {
+          const li = doc.createElement("li");
+          li.className = "chart-empty";
+          li.textContent = "오늘 보관된 사건이 없습니다.";
+          mixLegend.append(li);
+        } else {
+          for (const [kind, count] of entries) {
+            const li = doc.createElement("li");
+            const dot = doc.createElement("i");
+            dot.style.background = ARCHIVE_EVENT_META[kind]?.color || "#6c87a4";
+            const name = doc.createElement("span");
+            name.textContent = ARCHIVE_EVENT_META[kind]?.label || kind;
+            const num = doc.createElement("strong");
+            num.textContent = `${count}건`;
+            const pct = doc.createElement("small");
+            pct.textContent = `${Math.round((count / total) * 100)}%`;
+            li.append(dot, name, num, pct);
+            mixLegend.append(li);
+          }
+        }
+      }
+
+      // 카메라별 오늘 유입 막대
+      if (flowEl) {
+        const byCam = summary.today_by_camera || {};
+        const camEntries = Object.entries(byCam);
+        flowEl.replaceChildren();
+        if (!camEntries.length) {
+          flowEl.textContent = "오늘 카메라별 보관 유입이 없습니다.";
+        } else {
+          const maxVal = Math.max(...camEntries.map(([, n]) => n), 1);
+          const list = doc.createElement("div");
+          list.className = "standalone-flow-list";
+          for (const [cid, cnt] of camEntries.slice(0, 8)) {
+            const row = doc.createElement("div");
+            row.className = "standalone-flow-row";
+            const lbl = doc.createElement("code");
+            lbl.textContent = cid;
+            const track = doc.createElement("div");
+            track.className = "standalone-flow-bar";
+            const fill = doc.createElement("i");
+            fill.style.width = `${Math.max(4, Math.round((cnt / maxVal) * 100))}%`;
+            track.append(fill);
+            const val = doc.createElement("strong");
+            val.textContent = `${cnt}건`;
+            row.append(lbl, track, val);
+            list.append(row);
+          }
+          flowEl.append(list);
+        }
+      }
+
+      // 최근 위험 사건 표 (클릭 시 보관 사건 상세로 바로 이동)
+      if (overviewEventsEl) {
+        const alerts = Array.isArray(summary.recent_alerts) ? summary.recent_alerts : [];
+        overviewEventsEl.replaceChildren();
+        if (!alerts.length) {
+          const tr = doc.createElement("tr");
+          const td = doc.createElement("td");
+          td.colSpan = 4;
+          td.className = "muted";
+          td.textContent = "최근 낙상·안전모 미착용 위험 사건이 없습니다.";
+          tr.append(td);
+          overviewEventsEl.append(tr);
+        } else {
+          for (const item of alerts.slice(0, 8)) {
+            const meta = ARCHIVE_EVENT_META[item.event_type] || { label: item.event_type, tone: "warn" };
+            const tr = doc.createElement("tr");
+            tr.className = "overview-alert-row";
+            tr.title = "클릭하여 보관 사건 상세 및 스냅샷 확인";
+            const tdTime = doc.createElement("td");
+            tdTime.textContent = hooks.fmtTime ? hooks.fmtTime(item.stored_at) : (item.stored_at || "-");
+            const tdType = doc.createElement("td");
+            const badgeEl = doc.createElement("span");
+            badgeEl.className = `badge ${meta.tone}`;
+            badgeEl.textContent = meta.label;
+            tdType.append(badgeEl);
+            const tdCam = doc.createElement("td");
+            const codeEl = doc.createElement("code");
+            codeEl.textContent = item.camera_id || "-";
+            tdCam.append(codeEl);
+            const tdAction = doc.createElement("td");
+            const btn = doc.createElement("button");
+            btn.type = "button";
+            btn.textContent = "상세";
+            btn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              jumpToArchiveRecord(item.record_id);
+            });
+            tdAction.append(btn);
+            tr.append(tdTime, tdType, tdCam, tdAction);
+            tr.addEventListener("click", () => jumpToArchiveRecord(item.record_id));
+            overviewEventsEl.append(tr);
+          }
+        }
+      }
+
+      // 하단 운영 요약 배너
+      if (opsSummary && opsTitle && opsDetail) {
+        const crit = Number(summary.today_critical || 0);
+        const diskPct = health ? Number(health.disk_used_pct || 0) : null;
+        const isWarn = crit > 0 || (diskPct !== null && diskPct >= 80);
+        opsSummary.className = `panel pad ops-summary ${isWarn ? "warn" : "good"}`;
+        opsTitle.textContent = crit > 0
+          ? `오늘 위험 사건 ${crit}건 확인 필요`
+          : "미니PC 현장 단독 관제 정상 동작 중";
+        const diskPart = health
+          ? `디스크 ${diskPct.toFixed(1)}% 사용 (여유 ${formatGiB(health.disk_free_bytes)}) · 버전 ${health.release_id || "로컬"}`
+          : "저장소 상태 조회 중";
+        opsDetail.textContent = `오늘 보관 ${summary.today_total || 0}건 · 전체 ${summary.total_indexed_batches || 0}묶음 · ${diskPart}`;
+        if (opsNext) {
+          opsNext.textContent = crit > 0
+            ? "최근 위험 사건을 클릭하거나 보관 사건 탭에서 스냅샷과 상세 내역을 확인하세요."
+            : "라이브 화면과 시스템 탭에서 4노드 오케스트레이션 상태를 실시간으로 확인할 수 있습니다.";
+        }
+      }
+    }
+  }
+
+  async function loadArchiveSummary({ checkAlerts = true } = {}) {
+    if (!activeToken) return null;
+    try {
+      const resp = await fetch("/api/v1/archive/summary", {
+        headers: { Authorization: `Bearer ${activeToken}` },
+        cache: "no-store",
+      });
+      if (!resp.ok) return null;
+      const body = await resp.json();
+      if (!body || body.success !== true) return null;
+      latestSummary = body;
+      if (checkAlerts && Array.isArray(body.recent_alerts)) {
+        if (!alertInitialized) {
+          for (const item of body.recent_alerts) {
+            if (item?.record_id) seenAlertIds.add(item.record_id);
+          }
+          alertInitialized = true;
+        } else {
+          const fresh = body.recent_alerts.filter((item) => item?.record_id && !seenAlertIds.has(item.record_id));
+          if (fresh.length) {
+            for (const item of fresh) seenAlertIds.add(item.record_id);
+            activeAlertRecord = fresh[0];
+            unreadAlertCount += fresh.length;
+            playAlertChime(fresh.some((item) => item.event_type === "fall_detected"));
+          }
+        }
+      }
+      renderAlertBanner();
+      syncArchiveCameras();
+      renderStandaloneOverview();
+      return body;
+    } catch {
+      return null;
+    }
+  }
+
+  async function loadStorageHealth() {
+    if (!activeToken) return null;
+    try {
+      const resp = await fetch("/api/v1/system/storage-health", {
+        headers: { Authorization: `Bearer ${activeToken}` },
+        cache: "no-store",
+      });
+      if (!resp.ok) return null;
+      const body = await resp.json();
+      if (!body || body.success !== true) return null;
+      latestStorageHealth = body;
+      renderStorageHealth(body);
+      renderStandaloneOverview();
+      return body;
+    } catch {
+      return null;
+    }
+  }
+
+  async function refreshStandaloneData() {
+    if (!activeToken) return;
+    await Promise.allSettled([
+      loadOverviewCameras(),
+      loadArchiveSummary({ checkAlerts: true }),
+      loadStorageHealth(),
+      hooks.__refreshLog?.(),
+    ]);
+  }
+
   async function loadSettingsCameras() {
     if (!activeToken || !settingsCamGrid) return;
     await Promise.allSettled([loadSettingsHardware(), loadOverviewCameras()]);
-    await Promise.allSettled(
-      overviewCameras.map(async (cam) => {
-        const camId = cam.camera_id || cam.id;
-        if (!camId) return;
-        const resp = await fetch(`/model-api/cameras/${encodeURIComponent(camId)}/models`, {
-          headers: { Authorization: `Bearer ${activeToken}` },
-          cache: "no-store",
-        });
-        if (!resp.ok) return;
-        const body = await resp.json();
-        if (body.model_settings) cameraModelMap.set(camId, body.model_settings);
-      })
-    );
+    if (edgeEnabled) {
+      await Promise.allSettled(
+        overviewCameras.map(async (cam) => {
+          const camId = cam.camera_id || cam.id;
+          if (!camId) return;
+          const resp = await fetch(`/model-api/cameras/${encodeURIComponent(camId)}/models`, {
+            headers: { Authorization: `Bearer ${activeToken}` },
+            cache: "no-store",
+          });
+          if (!resp.ok) return;
+          const body = await resp.json();
+          if (body.model_settings) cameraModelMap.set(camId, body.model_settings);
+        })
+      );
+    }
     renderSettingsCameras();
   }
 
@@ -806,6 +1185,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     overviewNavBtn.addEventListener("click", () => {
       if (activeToken) {
         loadOverviewCameras();
+        loadArchiveSummary({ checkAlerts: false });
         hooks.__refreshLog?.();
       }
     });
@@ -813,10 +1193,42 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   const systemNavBtn = doc.querySelector('#nav button[data-tab="system"]');
   if (systemNavBtn) {
     systemNavBtn.addEventListener("click", () => {
-      if (activeToken && !win.__cctvNodeController?.isConnected?.()) {
-        connectNodeModule(activeToken, "");
+      if (activeToken) {
+        loadStorageHealth();
+        if (!win.__cctvNodeController?.isConnected?.()) {
+          connectNodeModule(activeToken, "");
+        }
       }
     });
+  }
+  const topRefreshBtn = doc.getElementById("refresh");
+  if (topRefreshBtn && !edgeEnabled) {
+    topRefreshBtn.addEventListener("click", () => {
+      if (activeToken) refreshStandaloneData();
+    });
+  }
+  // 단독 모드 하단 요약 버튼(라이브 보기 · 보관 사건 · 시스템 상태) 연결
+  if (!edgeEnabled) {
+    doc.querySelectorAll("[data-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.jump;
+        if (target) hooks.switchTab?.(target);
+      });
+    });
+    const opsActions = doc.querySelector("#ops-summary .ops-actions");
+    if (opsActions && !opsActions.querySelector('[data-jump="archive"]')) {
+      const archBtn = doc.createElement("button");
+      archBtn.type = "button";
+      archBtn.dataset.jump = "archive";
+      archBtn.textContent = "보관 사건 확인";
+      archBtn.addEventListener("click", () => hooks.switchTab?.("archive"));
+      const sysBtn = doc.createElement("button");
+      sysBtn.type = "button";
+      sysBtn.dataset.jump = "system";
+      sysBtn.textContent = "시스템 상태";
+      sysBtn.addEventListener("click", () => hooks.switchTab?.("system"));
+      opsActions.append(archBtn, sysBtn);
+    }
   }
   const settingsNavBtn = doc.querySelector('#nav button[data-tab="settings"]');
   if (settingsNavBtn) {
@@ -868,6 +1280,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         authDetails.hidden = true;
       }
       archiveSynced = true;
+      syncArchiveCameras();
       return true;
     } catch {
       return false;
@@ -877,7 +1290,10 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   if (archiveFrame) {
     archiveFrame.addEventListener("load", () => {
       archiveSynced = false;
-      if (activeToken) syncArchiveFrame(activeToken);
+      if (activeToken) {
+        syncArchiveFrame(activeToken);
+        syncArchiveCameras();
+      }
     });
   }
 
@@ -946,10 +1362,16 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     activeToken = "";
     modelManaged = false;
     overviewCameras = [];
-    latestRawEvents = [];
     cameraModelMap.clear();
+    latestSummary = null;
+    latestStorageHealth = null;
+    alertInitialized = false;
+    seenAlertIds.clear();
+    activeAlertRecord = null;
+    unreadAlertCount = 0;
+    renderAlertBanner();
+    renderStorageHealth(null);
     renderOverviewCameras();
-    renderOverviewCameraEvents([]);
     renderSettingsCameras();
     renderModelSwitches();
     if (modelStatusBadge) {
@@ -959,6 +1381,10 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     if (refreshTimer) {
       clearInterval(refreshTimer);
       refreshTimer = null;
+    }
+    if (alertPollTimer) {
+      clearInterval(alertPollTimer);
+      alertPollTimer = null;
     }
     tokenInput.value = "";
     operatorInput.value = "";
@@ -990,7 +1416,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     }
 
     connectBtn.disabled = true;
-    setStatus("blue", "인증 확인 및 10개 전체 메뉴 자동 연결 중...");
+    setStatus("blue", edgeEnabled ? "인증 확인 및 전체 메뉴 자동 연결 중..." : "인증 확인 및 현장 단독 관제 연결 중...");
     try {
       const verifyResp = await fetch("/api/v1/archive/events?limit=1", {
         method: "GET",
@@ -1013,29 +1439,50 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       hooks.setToken(token);
       doc.body.classList.add("console-unified-connected");
       disconnectBtn.hidden = false;
-      setStatus("good", "통합 연결됨 · 4채널 라이브 · 보관함 · 시스템 · 운영 탭 자동 등록 완료");
+      setStatus(
+        "good",
+        edgeEnabled
+          ? "통합 연결됨 · 4채널 라이브 · 보관함 · 시스템 · 운영 탭 자동 등록 완료"
+          : "현장 단독 연결됨 · 개요 · 라이브 · 보관함 · 시스템 · 설정 자동 등록 완료"
+      );
 
-      connectLiveModule(token);
-      connectNodeModule(token, operatorToken);
+      if (doc.body.dataset.liveStreams === "enabled") connectLiveModule(token);
+      if (doc.body.dataset.nodeStatus === "enabled" || doc.body.dataset.automaticMode === "enabled") {
+        connectNodeModule(token, operatorToken);
+      }
       syncArchiveFrame(token);
-      await Promise.allSettled([
-        hooks.refreshOverview({ silent: true }),
-        loadLiveModelSettings(),
-        loadOverviewCameras(),
-      ]);
-      renderOverviewCameraEvents();
+      if (edgeEnabled) {
+        await Promise.allSettled([
+          hooks.refreshOverview({ silent: true }),
+          loadOverviewCameras().then(() => loadLiveModelSettings()),
+          loadArchiveSummary({ checkAlerts: true }),
+          loadStorageHealth(),
+        ]);
+      } else {
+        await refreshStandaloneData();
+      }
 
       const activeNav = doc.querySelector("#nav button.active");
-      if (activeNav && activeNav.dataset.tab && activeNav.dataset.tab !== "live" && activeNav.dataset.tab !== "archive") {
+      if (edgeEnabled && activeNav && activeNav.dataset.tab && activeNav.dataset.tab !== "live" && activeNav.dataset.tab !== "archive") {
         hooks.switchTab(activeNav.dataset.tab);
       }
 
       if (refreshTimer) clearInterval(refreshTimer);
       refreshTimer = setInterval(() => {
-        if (activeToken) {
-          Promise.resolve(hooks.refreshOverview({ silent: true })).finally(() => renderOverviewCameraEvents());
+        if (!activeToken) return;
+        if (edgeEnabled) {
+          hooks.refreshOverview({ silent: true });
+          loadStorageHealth();
+        } else {
+          loadStorageHealth();
         }
       }, 30000);
+
+      // 미니PC WAL 색인 기반 경량 요약 API를 5초 간격으로 확인해 신규 낙상·안전모 미착용을 즉시 경보한다.
+      if (alertPollTimer) clearInterval(alertPollTimer);
+      alertPollTimer = setInterval(() => {
+        if (activeToken) loadArchiveSummary({ checkAlerts: true });
+      }, 5000);
     } catch {
       setStatus("bad", "네트워크 오류 — 미니PC 서버 연결을 확인하세요");
     } finally {
@@ -1087,7 +1534,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       }
       for (const it of rows.slice(0, 60)) {
         const li = doc.createElement("li");
-        li.title = "클릭하여 이벤트 탭에서 상세 확인";
+        li.title = it.recordId ? "클릭하여 보관 사건 상세 확인" : "클릭하여 이벤트 탭에서 상세 확인";
         const badge = doc.createElement("span");
         badge.className = `badge ${it.tone}`.trim();
         badge.textContent = it.level;
@@ -1097,7 +1544,11 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         meta.textContent = it.time;
         li.append(badge, title, meta);
         li.addEventListener("click", () => {
-          hooks.switchTab?.("events");
+          if (it.recordId) {
+            jumpToArchiveRecord(it.recordId);
+          } else {
+            hooks.switchTab?.("events");
+          }
         });
         logList.append(li);
       }
@@ -1110,16 +1561,37 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       });
     });
     hooks.__refreshLog = async () => {
-      if (!activeToken) { logItems = []; renderLog(); renderOverviewCameraEvents([]); return; }
+      if (!activeToken) { logItems = []; renderLog(); return; }
       try {
-        const body = await hooks.request("/api/v1/events?limit=80");
-        const rawItems = Array.isArray(body.items) ? body.items : [];
-        logItems = rawItems.map((ev) => {
-          const lvl = hooks.eventWarningLevel(ev).label;
-          const [level, tone] = LOG_LEVELS[lvl] || ["미확인", ""];
-          return { level, tone, label: hooks.eventLabel(ev), camera: hooks.eventCameraId(ev) || "-", time: hooks.fmtTime(ev.received_at || ev.timestamp) };
-        });
-        renderOverviewCameraEvents(rawItems);
+        if (edgeEnabled) {
+          const body = await hooks.request("/api/v1/events?limit=80");
+          const rawItems = Array.isArray(body.items) ? body.items : [];
+          logItems = rawItems.map((ev) => {
+            const lvl = hooks.eventWarningLevel(ev).label;
+            const [level, tone] = LOG_LEVELS[lvl] || ["미확인", ""];
+            return { level, tone, label: hooks.eventLabel(ev), camera: hooks.eventCameraId(ev) || "-", time: hooks.fmtTime(ev.received_at || ev.timestamp) };
+          });
+        } else {
+          // 현장 단독 모드에서는 미니PC 자체 보관 사건 API로 라이브 좌측 경고 기록을 채운다.
+          const resp = await fetch("/api/v1/archive/events?limit=40&view=incidents", {
+            headers: { Authorization: `Bearer ${activeToken}` },
+            cache: "no-store",
+          });
+          if (!resp.ok) throw new Error(String(resp.status));
+          const body = await resp.json();
+          const rawItems = Array.isArray(body.items) ? body.items : [];
+          logItems = rawItems.map((ev) => {
+            const meta = ARCHIVE_EVENT_META[ev.event_type] || { label: ev.event_type || "미확인", level: "미확인", tone: "" };
+            return {
+              level: meta.level,
+              tone: meta.tone,
+              label: meta.label,
+              camera: ev.camera_id || "-",
+              time: hooks.fmtTime ? hooks.fmtTime(ev.stored_at) : (ev.stored_at || "-"),
+              recordId: ev.record_id || "",
+            };
+          });
+        }
       } catch {
         logItems = [];
       }
