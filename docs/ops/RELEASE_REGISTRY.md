@@ -26,6 +26,7 @@
 
 | 도구 패키지 | 버전 | 포함 파일 | 비고 |
 |---|---|---|---|
+| `minipc-four-pole-poc-20261130-usb.tar.gz` | `v1.1.1` (2026-11-30) | `setup_poc_minipc.py`, `kit/`(`four-pole-web-20261130-06`), `mediamtx-amd64/mediamtx`(`v1.18.2`), `README_POC_MINIPC.ko.md` | 현장 `sawwaveminpc1~4` 오프라인 USB 원클릭 설치본 (`667868002034bbbea8f46b212fa5272a3093e0100ca5600a933f916655ee56fb`, 28M) |
 | `hitron-four-pole-site.tar.gz` | `v1.0.0` (2026-11-25) | `configure_site.py`, `site.example.json`, `SITE_SETUP.ko.md` | A/B/C/D `~/poc-setup/hitron-20261126/` 사전 배치 완료 |
 
 ---

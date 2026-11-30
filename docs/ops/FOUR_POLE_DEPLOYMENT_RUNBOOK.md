@@ -42,22 +42,24 @@
 
 ## 4. 단계별 최초 설치 절차
 
-### STEP 1. 미니PC 4대 준비 (`pole-a` ~ `pole-d` 각각 1회)
+### STEP 1. 미니PC 4대 준비 (`sawwaveminpc1~4`, 폴당 1줄 원클릭 설치)
 
-각 미니PC의 **수신 전용 Ubuntu 계정**에서 실행한다(`a`와 `<미니PC-IP>`를 해당 폴 값으로 교체).
+오프라인 USB 묶음(`minipc-four-pole-poc-20261130-usb.tar.gz`, `mediamtx v1.18.2` 포함)을 각 미니PC 계정에 복사해 **명령 1줄**로 실행한다(`a`→`b/c/d` 및 현장 IP 교체).
 
 ```bash
-tar -xzf minipc-four-pole-20261130.tar.gz && cd kit
-sha256sum -c SHA256SUMS
-python3 -B prepare.py a <미니PC-A-IP> \
-  --identity-file /home/sawwave/.ssh/minipc_sender \
-  --known-hosts /home/sawwave/.ssh/minipc_known_hosts
+tar -xzf minipc-four-pole-poc-20261130-usb.tar.gz && cd minipc-four-pole-poc-20261130-usb
+sha256sum -c USB_SHA256SUMS
+python3 -B setup_poc_minipc.py \
+  --pole a \
+  --minipc-ip <미니PC-A-IP> \
+  --jetson-ip <Jetson-A-IP> \
+  --auto-session-cidr <현장-대역CIDR>
+sudo loginctl enable-linger "$USER"
 ```
 
 확인:
-- `~/CCTV-Storage/{receive.py,prune_archive.py,archive.env,reader.token,camera-destinations.json}` 및 `~/CCTV-Data`, `~/CCTV-Console-UI` 생성 확인.
-- 30일 정리 자동화: `~/CCTV-Storage/cctv-minipc-prune.{service,timer}.example`을 계정/경로 확인 후 systemd에 등록(`prune_archive.py --days 30 --owner-archive` dry-run 선행).
-- 로컬 `cctv-minipc-mediamtx.service` + `cctv-minipc-console.service` + `cctv-minipc-tls-proxy.service`(`--webrtc-upstream-host 127.0.0.1`) 활성화 후 `https://<미니PC-IP>:8443/api/v1/archive/events?history=1&limit=1` HTTP 200 확인.
+- `~/CCTV-Storage/{receive.py,prune_archive.py,reader.token,camera-destinations.json,bin/mediamtx}`, `~/CCTV-Data`, `~/CCTV-Console-UI`, `~/CCTV-Console-Secrets/{tls-cert.pem,console.env,live-config.json,mediamtx.yml.template}` 및 `systemd --user` 서비스 3종 + 30일 정리 타이머가 자동 설치된다.
+- 현장 카메라 4대 RTSP를 `~/CCTV-Console-Secrets/mediamtx.yml`에 입력한 뒤 `systemctl --user enable --now cctv-minipc-mediamtx.service`로 라이브 중계를 기동하고 `https://<미니PC-IP>:8443/console` 접속을 확인한다.
 
 ### STEP 2. Jetson 4대 ↔ 미니PC 4대 SSH 키 교차 연결 (4 × 4)
 
