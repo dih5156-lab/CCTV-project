@@ -148,6 +148,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   let archiveSynced = false;
   let latestSummary = null;
   let latestStorageHealth = null;
+  let hourlyMode = "all";
   let alertInitialized = false;
   const seenAlertIds = new Set();
   let activeAlertRecord = null;
@@ -923,6 +924,280 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     return (bytes / (1024 ** 3)).toFixed(1) + " GiB";
   }
 
+  function niceAxisMax(peak) {
+    if (!Number.isFinite(peak) || peak <= 4) return 4;
+    const exp = 10 ** Math.floor(Math.log10(peak));
+    const norm = peak / exp;
+    const step = norm <= 1.2 ? 1.2 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+    return Math.max(4, Math.ceil(step * exp));
+  }
+
+  function fmtCompactNum(n) {
+    const val = Number(n || 0);
+    if (val >= 10000) return `${(val / 1000).toFixed(1)}k`;
+    if (val >= 1000) return `${(val / 1000).toFixed(val % 1000 === 0 ? 0 : 1)}k`;
+    return String(val);
+  }
+
+  function svgEl(tag, attrs = {}) {
+    const el = typeof doc.createElementNS === "function"
+      ? doc.createElementNS("http://www.w3.org/2000/svg", tag)
+      : doc.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      el.setAttribute(k, String(v));
+    }
+    return el;
+  }
+
+  // 오늘(KST) 시간대별 위험(낙상)·경고(안전모 미착용)·일반 통계를 스택 막대 차트와 요약 칩으로 렌더링한다.
+  function renderHourlySeverityChart(summary) {
+    const flowEl = doc.getElementById("event-flow");
+    if (!flowEl || !summary || !Array.isArray(summary.hourly_today)) return false;
+
+    const head = flowEl.parentElement?.querySelector?.(".chart-head");
+    if (head) {
+      const h3 = head.querySelector("h3");
+      const sub = head.querySelector("small");
+      if (h3) h3.textContent = "시간별 위험단계 통계";
+      if (sub) sub.textContent = `${summary.today_kst || "오늘"} · 위험(낙상) · 경고(미착용) · 일반 (한국 시각)`;
+    }
+
+    const buckets = summary.hourly_today.map((b) => ({
+      hour: String(b.hour ?? "00").padStart(2, "0"),
+      critical: Math.max(0, Number(b.critical || 0)),
+      warning: Math.max(0, Number(b.warning || 0)),
+      normal: Math.max(0, Number(b.normal || 0)),
+      total: Math.max(0, Number(b.total || 0)),
+    }));
+    const todayTotal = Number(summary.today_total ?? buckets.reduce((a, b) => a + b.total, 0));
+    const todayFall = Number(summary.today_fall ?? buckets.reduce((a, b) => a + b.critical, 0));
+    const todayWarn = Number(summary.today_warning ?? buckets.reduce((a, b) => a + b.warning, 0));
+    const todayNormal = Number(summary.today_normal ?? Math.max(0, todayTotal - todayFall - todayWarn));
+
+    const wrap = doc.createElement("div");
+    wrap.className = "hourly-analytics";
+
+    // 상단: 오늘 누적 위험단계 요약 칩 + 보기 전환(전체 누적 / 위험·경고만)
+    const toolbar = doc.createElement("div");
+    toolbar.className = "hourly-toolbar";
+    const chips = doc.createElement("div");
+    chips.className = "hourly-chips";
+    const addChip = (label, count, color, extraClass = "", showPct = false) => {
+      const chip = doc.createElement("span");
+      chip.className = `hourly-chip ${extraClass}`.trim();
+      if (color) {
+        const dot = doc.createElement("i");
+        dot.style.background = color;
+        chip.append(dot);
+      }
+      const lbl = doc.createElement("span");
+      lbl.textContent = label;
+      const num = doc.createElement("strong");
+      const pctText = showPct && todayTotal > 0 ? ` (${((count / todayTotal) * 100).toFixed(count * 100 / todayTotal < 1 ? 1 : 0)}%)` : "";
+      num.textContent = `${count.toLocaleString("ko-KR")}건${pctText}`;
+      chip.append(lbl, num);
+      chips.append(chip);
+    };
+    addChip("오늘 전체", todayTotal, "", "");
+    addChip("위험·낙상", todayFall, "#c93b4b", todayFall > 0 ? "chip-bad" : "", todayFall > 0);
+    addChip("경고·미착용", todayWarn, "#d98a1c", todayWarn > 0 ? "chip-warn" : "", todayWarn > 0);
+    addChip("일반", todayNormal, "#3670c7", "");
+
+    const modeGroup = doc.createElement("div");
+    modeGroup.className = "hourly-mode-group";
+    modeGroup.setAttribute("role", "group");
+    modeGroup.setAttribute("aria-label", "시간별 차트 보기 기준");
+    for (const [modeKey, modeLabel] of [["all", "전체 누적"], ["alerts", "위험·경고만"]]) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.dataset.hourlyMode = modeKey;
+      btn.setAttribute("aria-pressed", String(hourlyMode === modeKey));
+      btn.textContent = modeLabel;
+      btn.addEventListener("click", () => {
+        if (hourlyMode === modeKey) return;
+        hourlyMode = modeKey;
+        renderHourlySeverityChart(latestSummary);
+      });
+      modeGroup.append(btn);
+    }
+    toolbar.append(chips, modeGroup);
+    wrap.append(toolbar);
+
+    // 본문: SVG 스택 막대 그래프
+    const alertsOnly = hourlyMode === "alerts";
+    const seriesVals = buckets.map((b) => (alertsOnly ? b.critical + b.warning : b.total));
+    const peakVal = Math.max(...seriesVals, 0);
+    const yMax = niceAxisMax(peakVal);
+    const leftPad = 40;
+    const rightEdge = 528;
+    const topY = 16;
+    const baseY = 132;
+    const plotH = baseY - topY;
+    const plotW = rightEdge - leftPad;
+
+    const svg = svgEl("svg", {
+      class: "hourly-svg",
+      viewBox: "0 0 540 162",
+      role: "img",
+      "aria-label": alertsOnly ? "오늘 시간대별 위험 및 경고 사건 추이" : "오늘 시간대별 전체 및 위험단계 사건 추이",
+    });
+
+    // Y축 눈금선(상/중/하)
+    for (const [ratio, labelVal] of [[0, 0], [0.5, Math.round(yMax / 2)], [1, yMax]]) {
+      const y = baseY - ratio * plotH;
+      svg.append(svgEl("line", {
+        x1: leftPad, y1: y.toFixed(1), x2: rightEdge, y2: y.toFixed(1),
+        stroke: ratio === 0 ? "#cbd6e2" : "#e6ecf4",
+        "stroke-width": ratio === 0 ? "1.2" : "1",
+      }));
+      const txt = svgEl("text", {
+        x: leftPad - 6, y: (y + 3.5).toFixed(1),
+        "text-anchor": "end", fill: "#607185", "font-size": "10",
+      });
+      txt.textContent = fmtCompactNum(labelVal);
+      svg.append(txt);
+    }
+
+    const n = Math.max(buckets.length, 1);
+    const slotW = plotW / n;
+    const barW = Math.max(8, Math.min(28, slotW * 0.62));
+    const tickStep = n <= 12 ? 1 : n <= 18 ? 2 : 3;
+
+    let peakAll = null;
+    let peakAlert = null;
+    for (const b of buckets) {
+      if (b.total > 0 && (!peakAll || b.total > peakAll.total)) peakAll = b;
+      const alertSum = b.critical + b.warning;
+      if (alertSum > 0 && (!peakAlert || alertSum > (peakAlert.critical + peakAlert.warning))) peakAlert = b;
+    }
+
+    buckets.forEach((b, idx) => {
+      const cx = leftPad + (idx + 0.5) * slotW;
+      const bx = cx - barW / 2;
+      const g = svgEl("g", { class: "hourly-bar" });
+      const title = svgEl("title");
+      title.textContent = `${b.hour}시 · 전체 ${b.total.toLocaleString("ko-KR")}건 (위험·낙상 ${b.critical.toLocaleString("ko-KR")}건 / 경고·미착용 ${b.warning.toLocaleString("ko-KR")}건 / 일반 ${b.normal.toLocaleString("ko-KR")}건)`;
+      g.append(title);
+
+      // hover 영역을 컬럼 전체로 넓혀 0건/소량 막대에서도 툴팁을 쉽게 읽게 한다.
+      g.append(svgEl("rect", {
+        x: (leftPad + idx * slotW).toFixed(1),
+        y: topY,
+        width: slotW.toFixed(1),
+        height: plotH,
+        fill: "transparent",
+      }));
+
+      const val = alertsOnly ? (b.critical + b.warning) : b.total;
+      if (val > 0) {
+        const rawTotalH = Math.min(plotH, (val / yMax) * plotH);
+        // 전체 보기에서 일반 건수가 많아도 위험·경고가 발생한 시간대는 최소 3px 이상 뚜렷하게 표시한다.
+        let hCrit = b.critical > 0 ? Math.max(3, (b.critical / yMax) * plotH) : 0;
+        let hWarn = b.warning > 0 ? Math.max(3, (b.warning / yMax) * plotH) : 0;
+        let hNorm = !alertsOnly && b.normal > 0 ? Math.max(2, rawTotalH - hCrit - hWarn) : 0;
+        const sumH = hCrit + hWarn + hNorm;
+        if (sumH > plotH) {
+          const scale = plotH / sumH;
+          hCrit *= scale;
+          hWarn *= scale;
+          hNorm *= scale;
+        }
+        let curY = baseY;
+        const segs = alertsOnly
+          ? [[hWarn, "#d98a1c"], [hCrit, "#c93b4b"]]
+          : [[hNorm, "#3670c7"], [hWarn, "#d98a1c"], [hCrit, "#c93b4b"]];
+        const activeSegs = segs.filter(([h]) => h > 0);
+        activeSegs.forEach(([h, fill], sIdx) => {
+          curY -= h;
+          const isTop = sIdx === activeSegs.length - 1;
+          g.append(svgEl("rect", {
+            x: bx.toFixed(1),
+            y: curY.toFixed(1),
+            width: barW.toFixed(1),
+            height: Math.max(1, h).toFixed(1),
+            fill,
+            rx: isTop ? "2" : "0",
+          }));
+        });
+
+        const isPeak = alertsOnly ? (peakAlert && b.hour === peakAlert.hour) : (peakAll && b.hour === peakAll.hour);
+        if ((alertsOnly && n <= 14) || isPeak) {
+          const lbl = svgEl("text", {
+            x: cx.toFixed(1),
+            y: Math.max(11, curY - 4).toFixed(1),
+            "text-anchor": "middle",
+            fill: isPeak && alertsOnly ? "#c93b4b" : "#3a4a5e",
+            "font-size": "9.5",
+            "font-weight": isPeak ? "700" : "500",
+          });
+          lbl.textContent = fmtCompactNum(val);
+          g.append(lbl);
+        }
+      }
+
+      if (idx % tickStep === 0 || idx === buckets.length - 1) {
+        const xTxt = svgEl("text", {
+          x: cx.toFixed(1),
+          y: "150",
+          "text-anchor": "middle",
+          fill: "#607185",
+          "font-size": "10",
+        });
+        xTxt.textContent = `${b.hour}시`;
+        g.append(xTxt);
+      }
+      svg.append(g);
+    });
+
+    if (peakVal === 0) {
+      const emptyTxt = svgEl("text", {
+        x: String(leftPad + plotW / 2),
+        y: String(topY + plotH / 2 + 4),
+        "text-anchor": "middle",
+        fill: "#607185",
+        "font-size": "12",
+      });
+      emptyTxt.textContent = alertsOnly
+        ? "오늘 시간대별 위험(낙상)·경고(미착용) 사건이 없습니다."
+        : "오늘 보관된 시간대별 사건이 없습니다.";
+      svg.append(emptyTxt);
+    }
+
+    wrap.append(svg);
+
+    // 하단: 범례 + 피크 시간대 요약
+    const footer = doc.createElement("div");
+    footer.className = "hourly-footer";
+    const legend = doc.createElement("div");
+    legend.className = "hourly-legend";
+    const legendItems = alertsOnly
+      ? [["#c93b4b", "위험(낙상)"], ["#d98a1c", "경고(안전모 미착용)"]]
+      : [["#c93b4b", "위험(낙상)"], ["#d98a1c", "경고(미착용)"], ["#3670c7", "일반(착용·사람)"]];
+    for (const [color, text] of legendItems) {
+      const item = doc.createElement("span");
+      const box = doc.createElement("i");
+      box.style.background = color;
+      item.append(box, text);
+      legend.append(item);
+    }
+    const peakNote = doc.createElement("span");
+    const peakParts = [];
+    if (peakAll) peakParts.push(`최다 유입 ${peakAll.hour}시 (${peakAll.total.toLocaleString("ko-KR")}건)`);
+    if (peakAlert) {
+      peakParts.push(`위험·경고 최다 ${peakAlert.hour}시 (${(peakAlert.critical + peakAlert.warning).toLocaleString("ko-KR")}건)`);
+    } else {
+      peakParts.push("오늘 위험·경고 없음");
+    }
+    peakNote.textContent = peakParts.join(" · ");
+    footer.append(legend, peakNote);
+    wrap.append(footer);
+
+    flowEl.replaceChildren(wrap);
+    return true;
+  }
+
+  win.__cctvRenderHourlyChart = () => renderHourlySeverityChart(latestSummary);
+
   function renderStorageHealth(health) {
     const badgeEl = doc.getElementById("storage-health-badge");
     const pctEl = doc.getElementById("storage-disk-pct");
@@ -1044,13 +1319,13 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         }
       }
 
-      // 카메라별 오늘 유입 막대
-      if (flowEl) {
+      // 시간대별 위험단계 통계 차트 (hourly_today가 없을 때만 기존 카메라별 막대로 폴백한다.)
+      if (flowEl && !renderHourlySeverityChart(summary)) {
         const byCam = summary.today_by_camera || {};
         const camEntries = Object.entries(byCam);
         flowEl.replaceChildren();
         if (!camEntries.length) {
-          flowEl.textContent = "오늘 카메라별 보관 유입이 없습니다.";
+          flowEl.textContent = "오늘 시간대별 보관 유입이 없습니다.";
         } else {
           const maxVal = Math.max(...camEntries.map(([, n]) => n), 1);
           const list = doc.createElement("div");
@@ -1174,6 +1449,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       }
       renderAlertBanner();
       syncArchiveCameras();
+      renderHourlySeverityChart(body);
       renderStandaloneOverview();
       return body;
     } catch {
@@ -1416,10 +1692,13 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     cameraModelMap.clear();
     latestSummary = null;
     latestStorageHealth = null;
+    hourlyMode = "all";
     alertInitialized = false;
     seenAlertIds.clear();
     activeAlertRecord = null;
     unreadAlertCount = 0;
+    const flowEl = doc.getElementById("event-flow");
+    if (flowEl) flowEl.textContent = "사건 조회 대기";
     renderAlertBanner();
     renderStorageHealth(null);
     renderOverviewCameras();

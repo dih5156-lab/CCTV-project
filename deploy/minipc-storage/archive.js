@@ -72,8 +72,8 @@
     return {id: ++generation, signal: controller.signal};
   }
   async function request(path, operation, image = false) {
-    // timeout은 본문 수신까지 포함한다. 모든 요청은 동일 출처·고정 경로만 사용한다.
-    const timer = setTimeout(() => { if (operation.id === generation) controller.abort(); }, 10000);
+    // timeout은 본문 수신까지 포함한다. 대용량 기간/유형 필터 조회까지 여유를 두되 무한 대기는 막는다.
+    const timer = setTimeout(() => { if (operation.id === generation) controller.abort(); }, 25000);
     try {
       const response = await fetch(path, {headers: {Authorization: "Bearer " + token}, signal: operation.signal,
         cache: "no-store", credentials: "omit", redirect: "error"});

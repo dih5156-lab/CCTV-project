@@ -345,7 +345,12 @@ def batch_items(receipt, manifest, contents, *, index_fields=False):
 
 _INDEX_SYNC_LOCKS_GUARD = threading.Lock()
 _INDEX_SYNC_LOCKS = {}
-_REQUIRED_INDEX_OBJECTS = frozenset({"batches", "events", "event_camera", "event_identity", "batch_day"})
+_BACKGROUND_WARMED_AT = {}
+_SUMMARY_CACHE = {}
+_SUMMARY_CACHE_GUARD = threading.Lock()
+_REQUIRED_INDEX_OBJECTS = frozenset({
+    "batches", "events", "event_camera", "event_identity", "batch_day", "batch_stamp", "event_kind_batch",
+})
 _INDEX_COMMIT_CHUNK = 16
 
 
@@ -380,6 +385,9 @@ def _ensure_search_schema(db):
         db.execute("CREATE INDEX IF NOT EXISTS event_identity ON events(incident)")
         # 날짜 범위 조건에서 후보 사건을 먼저 좁힐 수 있도록 저장일 인덱스를 둔다.
         db.execute("CREATE INDEX IF NOT EXISTS batch_day ON batches(day,batch)")
+        # 최신순 조회·위험 알림·시간별 집계가 25만 건 전체 정렬을 피하도록 저장시각·유형 인덱스를 둔다.
+        db.execute("CREATE INDEX IF NOT EXISTS batch_stamp ON batches(stamp DESC,batch)")
+        db.execute("CREATE INDEX IF NOT EXISTS event_kind_batch ON events(kind,batch)")
         db.execute("COMMIT")
     except Exception:
         if db.in_transaction:
@@ -461,6 +469,43 @@ def _sync_search_index(db, root, index_where, index_args):
             raise
 
 
+def _recent_incidents_fast(db, limit, offset):
+    """batch_stamp 내림차순 인덱스로 최신 후보만 좁혀 전체 window 정렬(14초+)을 피한다."""
+    need = offset + limit
+    total = int(db.execute("SELECT count(DISTINCT incident) FROM events").fetchone()[0] or 0)
+    if total == 0 or offset >= total:
+        return [], total
+    window = min(max(need * 8, 250), 20000)
+    # CROSS JOIN으로 batch_stamp 커버링 인덱스를 강제해 temp B-tree 전체 정렬 없이 최신 후보만 읽는다.
+    recent_rows = db.execute(
+        "SELECT events.incident, batches.stamp FROM batches CROSS JOIN events USING(batch) "
+        "ORDER BY batches.stamp DESC, batches.batch LIMIT ?",
+        (window,),
+    ).fetchall()
+    if not recent_rows:
+        return [], total
+    scanned_all = len(recent_rows) < window
+    t_cut = recent_rows[-1][1]
+    cand_incidents = list(dict.fromkeys(row[0] for row in recent_rows))
+    placeholders = ",".join("?" for _ in cand_incidents)
+    ranked_rows = db.execute(
+        f"WITH ranked AS ("
+        f" SELECT events.batch, events.line, events.incident, batches.stamp,"
+        f" row_number() OVER (PARTITION BY events.incident ORDER BY"
+        f" CASE events.role WHEN 'detection' THEN 0 ELSE 1 END, batches.stamp, events.batch, events.line) AS position"
+        f" FROM events JOIN batches USING(batch) WHERE events.incident IN ({placeholders})"
+        f") SELECT batch, line, incident, stamp FROM ranked WHERE position=1"
+        f" ORDER BY stamp DESC, batch, line",
+        cand_incidents,
+    ).fetchall()
+    # 미스캔 행은 모두 stamp <= t_cut이므로 대표 시각 > t_cut인 사건이 need건 이상이면 전체 정렬과 수학적으로 동일하다.
+    guaranteed = ranked_rows if scanned_all else [row for row in ranked_rows if row[3] > t_cut]
+    if len(guaranteed) < need and not scanned_all:
+        return None, total
+    page = ranked_rows[offset:offset + limit]
+    return [(batch, line, incident) for batch, line, incident, _ in page], total
+
+
 def history_page(reader, options):
     """원본 외부의 재구축 가능한 색인으로 후보를 찾고 반환할 행은 원본과 다시 대조한다."""
     directory = reader.root.with_name(reader.root.name + "-Search")
@@ -484,11 +529,13 @@ def history_page(reader, options):
                     dates.append(clause)
                     args.append(options[field])
             where = " AND ".join(dates) or "1"
-            # 완료된 묶음은 불변이다. 수신 잠금을 잡지 않고 요청한 기간(사건 묶음은 날짜 경계 포함)의 미색인 묶음을 검증한다.
+            # 백그라운드 색인기가 직전 10초 안에 증분 반영을 끝냈다면 1.5만 영수증 반복 scandir을 건너뛴다.
             index_where, index_args = ("1", []) if options.get("incidents") else (where, args)
-            with _index_sync_lock(path):
-                _ensure_search_schema(db)
-                _sync_search_index(db, reader.root, index_where, index_args)
+            warmed_at = _BACKGROUND_WARMED_AT.get(str(path.resolve()), 0.0)
+            if not path.exists() or (time.monotonic() - warmed_at) > 10.0:
+                with _index_sync_lock(path):
+                    _ensure_search_schema(db)
+                    _sync_search_index(db, reader.root, index_where, index_args)
 
             for field, clause in (("camera_id", "camera=?"), ("event_type", "kind=?")):
                 if options.get(field):
@@ -497,40 +544,46 @@ def history_page(reader, options):
 
             # 조회 단계는 쓰기 잠금 없는 WAL 읽기 스냅샷으로 실행한다.
             if options.get("incidents"):
-                # 대표 행(position=1)이 where를 만족하려면 해당 사건에 where를 만족하는 행이 최소 1개 존재한다.
-                # 후보 사건을 먼저 좁힌 뒤 그 사건의 전체 기간·역할 행으로 순위를 매겨 날짜 경계 묶음을 그대로 보존한다.
-                if where != "1":
-                    ranked = (
-                        "WITH candidates AS ("
-                        " SELECT DISTINCT events.incident FROM batches JOIN events USING(batch) WHERE " + where +
-                        "), ranked AS ("
-                        " SELECT events.*, batches.stamp, batches.day,"
-                        " row_number() OVER (PARTITION BY events.incident ORDER BY"
-                        " CASE events.role WHEN 'detection' THEN 0 ELSE 1 END, batches.stamp, events.batch, events.line) AS position"
-                        " FROM candidates JOIN events USING(incident) JOIN batches USING(batch))"
-                    )
-                    ranked_args = [*args, *args]
+                fast_hits = None
+                if where == "1":
+                    fast_hits, total = _recent_incidents_fast(db, options["limit"], options["offset"])
+                if fast_hits is not None:
+                    hits = fast_hits
                 else:
-                    ranked = """WITH ranked AS (
-                        SELECT events.*, stamp, day,
-                               row_number() OVER (PARTITION BY incident ORDER BY
-                                   CASE role WHEN 'detection' THEN 0 ELSE 1 END,stamp,batch,line) AS position
-                        FROM events JOIN batches USING(batch))
-                    """
-                    ranked_args = list(args)
-                primary = " FROM ranked WHERE position=1 AND " + where
-                rows = db.execute(
-                    ranked + "SELECT batch,line,incident,count(*) OVER () AS total_count" + primary +
-                    " ORDER BY stamp DESC,batch,line LIMIT ? OFFSET ?",
-                    [*ranked_args, options["limit"], options["offset"]],
-                ).fetchall()
-                if rows:
-                    total = rows[0][3]
-                elif options["offset"] == 0:
-                    total = 0
-                else:
-                    total = db.execute(ranked + "SELECT count(*)" + primary, ranked_args).fetchone()[0]
-                hits = [(batch, line, incident) for batch, line, incident, _ in rows]
+                    # 대표 행(position=1)이 where를 만족하려면 해당 사건에 where를 만족하는 행이 최소 1개 존재한다.
+                    # 후보 사건을 먼저 좁힌 뒤 그 사건의 전체 기간·역할 행으로 순위를 매겨 날짜 경계 묶음을 그대로 보존한다.
+                    if where != "1":
+                        ranked = (
+                            "WITH candidates AS ("
+                            " SELECT DISTINCT events.incident FROM batches JOIN events USING(batch) WHERE " + where +
+                            "), ranked AS ("
+                            " SELECT events.*, batches.stamp, batches.day,"
+                            " row_number() OVER (PARTITION BY events.incident ORDER BY"
+                            " CASE events.role WHEN 'detection' THEN 0 ELSE 1 END, batches.stamp, events.batch, events.line) AS position"
+                            " FROM candidates JOIN events USING(incident) JOIN batches USING(batch))"
+                        )
+                        ranked_args = [*args, *args]
+                    else:
+                        ranked = """WITH ranked AS (
+                            SELECT events.*, stamp, day,
+                                   row_number() OVER (PARTITION BY incident ORDER BY
+                                       CASE role WHEN 'detection' THEN 0 ELSE 1 END,stamp,batch,line) AS position
+                            FROM events JOIN batches USING(batch))
+                        """
+                        ranked_args = list(args)
+                    primary = " FROM ranked WHERE position=1 AND " + where
+                    rows = db.execute(
+                        ranked + "SELECT batch,line,incident,count(*) OVER () AS total_count" + primary +
+                        " ORDER BY stamp DESC,batch,line LIMIT ? OFFSET ?",
+                        [*ranked_args, options["limit"], options["offset"]],
+                    ).fetchall()
+                    if rows:
+                        total = rows[0][3]
+                    elif options["offset"] == 0:
+                        total = 0
+                    else:
+                        total = db.execute(ranked + "SELECT count(*)" + primary, ranked_args).fetchone()[0]
+                    hits = [(batch, line, incident) for batch, line, incident, _ in rows]
                 for batch, line, incident in hits:
                     records, variants, rules = db.execute(
                         """SELECT count(*), count(DISTINCT CASE WHEN role='detection' THEN digest END),
@@ -600,11 +653,14 @@ def start_background_indexer(root, *, interval=30.0):
     if interval <= 0:
         return stop, None
 
+    db_key = str((Path(root).with_name(Path(root).name + "-Search") / "events-v2.sqlite3").resolve())
+
     def _loop():
-        # 기동 직후 1회 예열한 뒤 지정 주기마다 증분 색인을 이어간다.
+        # 기동 직후 1회 예열한 뒤 지정 주기마다 증분 색인을 이어가고 완료 시각을 기록한다.
         while not stop.is_set():
             try:
-                warm_search_index(root)
+                if warm_search_index(root):
+                    _BACKGROUND_WARMED_AT[db_key] = time.monotonic()
             except (APIError, OSError, ValueError, sqlite3.Error) as error:
                 logging.getLogger(__name__).warning("background search index skipped: %s", type(error).__name__)
             stop.wait(interval)
@@ -663,7 +719,7 @@ def _read_release_id(asset_dir):
 
 
 def archive_summary(root):
-    """WAL 검색 색인에서 오늘(KST) 집계와 최근 위험 알림을 쓰기 잠금 없이 반환한다."""
+    """WAL 검색 색인에서 오늘(KST) 시간대별 위험단계 통계와 최근 위험 알림을 쓰기 잠금 없이 반환한다."""
     root = Path(root)
     now_kst = datetime.now(KST)
     today_kst = now_kst.date().isoformat()
@@ -676,8 +732,31 @@ def archive_summary(root):
         warm_search_index(root)
         path = _search_db_path(root)
 
+    cache_key = None
+    db_mtime_ns = None
+    if path is not None:
+        try:
+            db_mtime_ns = path.stat().st_mtime_ns
+            # WAL 모드 커밋은 -wal 파일의 mtime을 먼저 갱신하므로 함께 감시해 변경 즉시 캐시를 무효화한다.
+            wal_path = Path(str(path) + "-wal")
+            if wal_path.exists():
+                db_mtime_ns = max(db_mtime_ns, wal_path.stat().st_mtime_ns)
+        except OSError:
+            db_mtime_ns = None
+        cache_key = str(path.resolve())
+        with _SUMMARY_CACHE_GUARD:
+            cached = _SUMMARY_CACHE.get(cache_key)
+            if (
+                cached is not None
+                and cached["today_kst"] == today_kst
+                and cached["mtime_ns"] == db_mtime_ns
+                and (time.monotonic() - cached["cached_at"]) < 3.0
+            ):
+                return dict(cached["payload"], timestamp=timestamp())
+
     today_by_type = {}
     today_by_camera = {}
+    hourly_map = {h: {"critical": 0, "warning": 0, "normal": 0, "total": 0} for h in range(24)}
     cameras = []
     recent_alerts = []
     total_indexed_batches = 0
@@ -690,14 +769,30 @@ def archive_summary(root):
                 db.execute("PRAGMA busy_timeout=5000")
                 existing = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if {"batches", "events"}.issubset(existing):
-                    for kind, count in db.execute(
-                        "SELECT events.kind, count(*) FROM batches JOIN events USING(batch) "
-                        "WHERE batches.day >= ? AND batches.stamp >= ? GROUP BY events.kind",
+                    # CROSS JOIN으로 batch_stamp 범위 검색(stamp >= 자정)을 강제해 전체 25만 건 스캔을 피하고
+                    # 시간별·유형별 집계를 단일 쿼리로 함께 산출한다.
+                    for hr, kind, count in db.execute(
+                        "SELECT CAST((batches.stamp + 32400) / 3600 AS INTEGER) % 24 AS hr, events.kind, count(*) "
+                        "FROM batches CROSS JOIN events USING(batch) "
+                        "WHERE batches.day >= ? AND batches.stamp >= ? "
+                        "GROUP BY hr, events.kind",
                         (day_floor, today_start_ts),
                     ):
-                        today_by_type[str(kind)] = int(count)
+                        kind_key = str(kind)
+                        cnt = int(count)
+                        today_by_type[kind_key] = today_by_type.get(kind_key, 0) + cnt
+                        bucket = hourly_map.get(int(hr) % 24)
+                        if bucket is None:
+                            continue
+                        bucket["total"] += cnt
+                        if kind_key == "fall_detected":
+                            bucket["critical"] += cnt
+                        elif kind_key == "head":
+                            bucket["warning"] += cnt
+                        else:
+                            bucket["normal"] += cnt
                     for cam, count in db.execute(
-                        "SELECT events.camera, count(*) FROM batches JOIN events USING(batch) "
+                        "SELECT events.camera, count(*) FROM batches CROSS JOIN events USING(batch) "
                         "WHERE batches.day >= ? AND batches.stamp >= ? GROUP BY events.camera "
                         "ORDER BY count(*) DESC, events.camera",
                         (day_floor, today_start_ts),
@@ -709,8 +804,8 @@ def archive_summary(root):
                     placeholders = ",".join("?" for _ in ALERT_EVENT_TYPES)
                     for record_id, cam, kind, stamp, day in db.execute(
                         f"SELECT events.batch || ':' || events.line, events.camera, events.kind, batches.stamp, batches.day "
-                        f"FROM batches JOIN events USING(batch) WHERE events.kind IN ({placeholders}) "
-                        f"ORDER BY batches.stamp DESC, events.batch DESC, events.line DESC LIMIT 10",
+                        f"FROM batches CROSS JOIN events USING(batch) WHERE events.kind IN ({placeholders}) "
+                        f"ORDER BY batches.stamp DESC, batches.batch DESC, events.line DESC LIMIT 10",
                         ALERT_EVENT_TYPES,
                     ):
                         recent_alerts.append({
@@ -730,13 +825,25 @@ def archive_summary(root):
 
     today_total = sum(today_by_type.values())
     today_critical = sum(today_by_type.get(kind, 0) for kind in ALERT_EVENT_TYPES)
-    return {
+    today_fall = int(today_by_type.get("fall_detected", 0))
+    today_warning = int(today_by_type.get("head", 0))
+    today_normal = max(0, today_total - today_fall - today_warning)
+    max_hour = max(now_kst.hour, max((h for h, b in hourly_map.items() if b["total"] > 0), default=0))
+    hourly_today = [
+        {"hour": f"{h:02d}", **hourly_map[h]}
+        for h in range(max_hour + 1)
+    ]
+    payload = {
         "success": True,
         "today_kst": today_kst,
         "today_total": today_total,
         "today_critical": today_critical,
+        "today_fall": today_fall,
+        "today_warning": today_warning,
+        "today_normal": today_normal,
         "today_by_type": today_by_type,
         "today_by_camera": today_by_camera,
+        "hourly_today": hourly_today,
         "cameras": cameras,
         "recent_alerts": recent_alerts,
         "total_indexed_events": total_indexed_events,
@@ -744,6 +851,15 @@ def archive_summary(root):
         "latest_stored_at": latest_stored_at,
         "timestamp": timestamp(),
     }
+    if cache_key is not None and db_mtime_ns is not None:
+        with _SUMMARY_CACHE_GUARD:
+            _SUMMARY_CACHE[cache_key] = {
+                "today_kst": today_kst,
+                "mtime_ns": db_mtime_ns,
+                "cached_at": time.monotonic(),
+                "payload": payload,
+            }
+    return payload
 
 
 def storage_health(root, asset_dir=None):

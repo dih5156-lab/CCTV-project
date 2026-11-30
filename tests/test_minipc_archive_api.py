@@ -541,13 +541,30 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(summary["success"])
         self.assertEqual(summary["today_total"], 3)
         self.assertEqual(summary["today_critical"], 2)
+        self.assertEqual(summary["today_fall"], 1)
+        self.assertEqual(summary["today_warning"], 1)
+        self.assertEqual(summary["today_normal"], 1)
         self.assertEqual(summary["today_by_type"], {"fall_detected": 1, "head": 1, "person": 1})
         self.assertEqual(summary["today_by_camera"], {"a-1": 1, "a-2": 1, "camera_1": 1})
         self.assertEqual(summary["cameras"], ["a-1", "a-2", "camera_1"])
+        self.assertEqual(sum(b["total"] for b in summary["hourly_today"]), 3)
+        self.assertEqual(sum(b["critical"] for b in summary["hourly_today"]), 1)
+        self.assertEqual(sum(b["warning"] for b in summary["hourly_today"]), 1)
+        self.assertEqual(sum(b["normal"] for b in summary["hourly_today"]), 1)
         self.assertEqual(len(summary["recent_alerts"]), 2)
         self.assertEqual({row["record_id"] for row in summary["recent_alerts"]}, {f"{'b' * 32}:1", f"{'c' * 32}:1"})
         self.assertEqual(summary["total_indexed_events"], 3)
         self.assertEqual(summary["total_indexed_batches"], 3)
+
+        # 새 묶음이 색인되면 3초 요약 캐시가 WAL mtime 변경을 감지해 즉시 갱신되어야 한다.
+        self.batch, self.event = "d" * 32, {"camera_id": "a-1", "event_id": "e3", "type": "helmet"}
+        self.store()
+        api.warm_search_index(self.root)
+        status, _, summary2 = self.request(api.ARCHIVE_SUMMARY_PATH)
+        self.assertEqual(status, 200)
+        self.assertEqual(summary2["today_total"], 4)
+        self.assertEqual(summary2["today_normal"], 2)
+        self.assertEqual(sum(b["total"] for b in summary2["hourly_today"]), 4)
 
         # 저장소 상태 API는 디스크 수치, 묶음/색인 수, 30일 보관 정책을 반환한다.
         status, _, health = self.request(api.STORAGE_HEALTH_PATH)
@@ -555,9 +572,27 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(health["success"])
         self.assertGreater(health["disk_total_bytes"], 0)
         self.assertGreaterEqual(health["disk_used_pct"], 0.0)
-        self.assertEqual(health["stored_batches"], 3)
-        self.assertEqual(health["indexed_events"], 3)
+        self.assertEqual(health["stored_batches"], 4)
+        self.assertEqual(health["indexed_events"], 4)
         self.assertEqual(health["retention_days"], 30)
+
+    def test_recent_incidents_fast_pagination_and_ordering(self):
+        # 서로 다른 저장 시각을 가진 여러 묶음에 대해 빠른 경로가 정확한 최신순·페이지네이션을 반환해야 한다.
+        import time
+
+        for idx in range(1, 6):
+            time.sleep(0.01)
+            self.batch = f"{idx:032x}"
+            self.event = {"camera_id": "camera_100", "event_id": f"inc-{idx}", "type": "person"}
+            self.store()
+        status, _, page1 = self.request(api.PREFIX, query="limit=2&offset=0&view=incidents")
+        self.assertEqual(status, 200)
+        self.assertEqual(page1["total"], 6)
+        self.assertEqual([item["event_id"] for item in page1["items"]], ["inc-5", "inc-4"])
+        status, _, page2 = self.request(api.PREFIX, query="limit=2&offset=2&view=incidents")
+        self.assertEqual(status, 200)
+        self.assertEqual(page2["total"], 6)
+        self.assertEqual([item["event_id"] for item in page2["items"]], ["inc-3", "inc-2"])
 
 
 if __name__ == "__main__":
