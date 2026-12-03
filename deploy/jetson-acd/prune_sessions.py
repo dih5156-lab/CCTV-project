@@ -3,22 +3,26 @@
 
 기본은 계획(읽기 전용)만 출력한다. `--apply`일 때만 삭제 직전 요약 로그를 0600 파일에 남긴 뒤 삭제한다.
 삭제 조건(모두 만족):
-1. 현재 실행 중인 프로세스 명령줄에서 참조하지 않음
-2. `cleanup.json` 존재(정상 종료 기록)
-3. 폴더·하위 파일의 최근 수정 시각이 보관 기간(기본 72시간) 경과
-4. `minipc-sealed.json`으로 마감되었거나, 모든 `service-*`에 `minipc-legacy-drained.json`이 있고
-   실제 원장 대조에서도 미저장 승인 사건이 0건임
+1. 현재 실행 중인 프로세스 명령줄에서 참조하지 않고 `service.lock`·`minipc-state/lock`도 미점유
+2. `cleanup.json` 존재 및 `local_process_cleanup=true`(정상 종료 확인)
+3. 폴더 데이터 파일·최종 저장 영수증 시각이 보관 기간(기본 72시간, 최소 24시간) 경과
+4. `minipc-sealed.json`으로 마감(`--include-sealed` 명시 시)되었거나, 모든 `service-*`에
+   `minipc-legacy-drained.json`이 있고 `node_outbox` 미확정(`state != 'committed'`) 0건 및
+   모든 승인 사건이 `storage_acks`와 ID·SHA-256 일치함
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
+import sqlite3
 import stat
 import sys
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -26,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import seal_legacy_backlog as seal  # noqa: E402
 
 RETENTION_HOURS = 72
+MIN_RETENTION_HOURS = 24
 KST = timezone(timedelta(hours=9))
 
 
@@ -34,6 +39,101 @@ _MARKER_FILES = frozenset({
     "minipc-sealed-unsent.txt",
     "minipc-legacy-drained.json",
 })
+
+
+def _lock_is_busy(lock_path: Path) -> bool:
+    """실행 중인 서비스·송신기가 flock을 점유 중이면 True를 반환한다."""
+    if not lock_path.exists() or lock_path.is_symlink():
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _verify_service_outbox(service: Path) -> tuple[str | None, float]:
+    """단일 service-*의 미확정 outbox·승인 사건 SHA-256 영수증 대조와 최신 영수증 시각을 점검한다."""
+    db_path = service / "results-context.sqlite3"
+    latest_ack = 0.0
+    try:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+            db.execute("PRAGMA query_only=ON")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(node_outbox)")}
+            if not columns:
+                return "outbox_read_error", latest_ack
+            # 실제 EdgeResultContext 스키마에서는 미확정(pending 등) 행이 1건이라도 있으면 보존한다.
+            if "state" in columns:
+                pending = int(
+                    db.execute("SELECT count(*) FROM node_outbox WHERE state != 'committed'").fetchone()[0]
+                )
+                if pending > 0:
+                    return "pending_outbox", latest_ack
+            has_sha = "sha256" in columns
+            select_sql = (
+                "SELECT event_id, sha256, body, receipt FROM node_outbox"
+                if has_sha
+                else "SELECT event_id, NULL, body, receipt FROM node_outbox"
+            )
+            if "state" in columns:
+                select_sql += " WHERE state = 'committed'"
+            accepted: list[tuple[str, str | None]] = []
+            for event_id, sha, body_text, receipt_text in db.execute(select_sql):
+                body = json.loads(body_text) if body_text else {}
+                receipt = json.loads(receipt_text) if receipt_text else {}
+                if body.get("kind") == "event" and receipt.get("decision") == "accepted":
+                    accepted.append((str(event_id), str(sha) if sha is not None else None))
+    except (sqlite3.Error, ValueError, TypeError, OSError):
+        return "outbox_read_error", latest_ack
+
+    if not accepted:
+        return None, latest_ack
+
+    acked: dict[str, str | None] = {}
+    state_root = service / "minipc-state"
+    if state_root.is_dir() and not state_root.is_symlink():
+        try:
+            for archived in sorted(state_root.glob("*/archived.sqlite3")):
+                if archived.is_symlink() or not archived.is_file():
+                    continue
+                with closing(sqlite3.connect(archived.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+                    db.execute("PRAGMA query_only=ON")
+                    ack_cols = {row[1] for row in db.execute("PRAGMA table_info(storage_acks)")}
+                    if not ack_cols:
+                        continue
+                    has_ack_sha = "sha" in ack_cols
+                    has_ack_ts = "confirmed_at" in ack_cols
+                    query = (
+                        f"SELECT event_id, {'sha' if has_ack_sha else 'NULL'}, "
+                        f"{'confirmed_at' if has_ack_ts else '0'} FROM storage_acks"
+                    )
+                    for event_id, sha, confirmed_at in db.execute(query):
+                        eid = str(event_id)
+                        sha_val = str(sha) if sha is not None else None
+                        if eid in acked and acked[eid] != sha_val:
+                            return "archived_read_error", latest_ack
+                        acked[eid] = sha_val
+                        ts = float(confirmed_at or 0.0)
+                        if ts > latest_ack:
+                            latest_ack = ts
+        except (sqlite3.Error, ValueError, TypeError, OSError):
+            return "archived_read_error", latest_ack
+
+    for event_id, expected_sha in accepted:
+        if event_id not in acked:
+            return "unsent_events_remaining", latest_ack
+        # 원장과 storage_acks 모두 해시를 갖고 있으면 동일 SHA-256까지 일치해야 삭제를 허용한다.
+        if expected_sha is not None and acked[event_id] != expected_sha:
+            return "unsent_events_remaining", latest_ack
+    return None, latest_ack
 
 
 def _folder_stats(folder: Path) -> tuple[int, float]:
@@ -76,9 +176,22 @@ def _check_folder(folder: Path, live: set[str], cutoff: float, include_sealed: b
         return None, "not_directory"
     if any(str(folder) in arg for arg in live):
         return None, "running_process"
+    for service in sorted(folder.glob("service-*")):
+        if service.is_symlink() or not service.is_dir():
+            continue
+        if _lock_is_busy(service / "service.lock") or _lock_is_busy(service / "minipc-state" / "lock"):
+            return None, "active_lock"
     cleanup = folder / "cleanup.json"
     if cleanup.is_symlink() or not cleanup.is_file():
         return None, "not_closed"
+    try:
+        cleanup_data = json.loads(cleanup.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, "incomplete_cleanup"
+    # 정상 종료 기록(local_process_cleanup=true)이 확인된 세션만 정리 대상으로 허용한다.
+    if not isinstance(cleanup_data, dict) or cleanup_data.get("local_process_cleanup") is not True:
+        return None, "incomplete_cleanup"
+
     size_bytes, latest_mtime = _folder_stats(folder)
     if latest_mtime >= cutoff:
         return None, "within_retention"
@@ -93,6 +206,14 @@ def _check_folder(folder: Path, live: set[str], cutoff: float, include_sealed: b
         services = [s for s in sorted(folder.glob("service-*")) if (s / "results-context.sqlite3").is_file()]
         if any(not (s / "minipc-legacy-drained.json").is_file() for s in services):
             return None, "not_drained"
+        for service in services:
+            reason, latest_ack = _verify_service_outbox(service)
+            if latest_ack > latest_mtime:
+                latest_mtime = latest_ack
+            if reason is not None:
+                return None, reason
+        if latest_mtime >= cutoff:
+            return None, "within_retention"
         if unsent:
             return None, "unsent_events_remaining"
 
@@ -119,8 +240,8 @@ def prune_sessions(
     live_paths: set[str] | None = None,
 ) -> dict:
     """조건을 모두 만족하는 종료 세션 폴더만 계획하거나 삭제한다."""
-    if hours < 1:
-        raise ValueError("hours must be >= 1")
+    if hours < MIN_RETENTION_HOURS:
+        raise ValueError(f"hours must be >= {MIN_RETENTION_HOURS}")
     root_home = Path(home) if home is not None else Path.home()
     checked_now = time.time() if now is None else float(now)
     cutoff = checked_now - hours * 3600
@@ -175,15 +296,24 @@ def prune_sessions(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--node", required=True, help="jetson-a 등 이 장비의 노드명")
-    parser.add_argument("--hours", type=int, default=RETENTION_HOURS, help="종료 후 보존 시간(기본 72)")
+    parser.add_argument("--home", type=Path, default=Path.home(), help="세션 폴더가 위치한 홈 디렉터리(기본 $HOME)")
+    parser.add_argument(
+        "--hours",
+        type=int,
+        default=RETENTION_HOURS,
+        help=f"종료 후 보존 시간(기본 {RETENTION_HOURS}, 최소 {MIN_RETENTION_HOURS})",
+    )
     parser.add_argument("--include-sealed", action="store_true", help="시험 마감(minipc-sealed.json) 세션도 포함")
     parser.add_argument("--apply", action="store_true", help="계획 대신 실제 삭제")
     parser.add_argument("--log", type=Path, default=Path.home() / "jetson-session-prune.jsonl")
     args = parser.parse_args()
+    if args.hours < MIN_RETENTION_HOURS:
+        parser.error(f"--hours는 {MIN_RETENTION_HOURS} 이상이어야 합니다")
     os.umask(0o077)
     try:
         report = prune_sessions(
             args.node,
+            home=args.home,
             hours=args.hours,
             include_sealed=args.include_sealed,
             apply=args.apply,
