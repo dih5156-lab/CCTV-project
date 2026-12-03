@@ -152,6 +152,61 @@ def deliver_pending(
             context.record_error(event_id, type(error).__name__)
 
 
+def deliver_control_plane_progress(
+    context, node_id, controller, stop, *, proven_activations=None, limit=100
+):
+    """제어 평면 전용 모드: 관측과 활성화 직후 인계 증명 1건만 중앙 progress에 보고하고 사건 저장은 미니PC 직송에 맡긴다."""
+    proven = set() if proven_activations is None else proven_activations
+    now = context.clock()
+    items = context.pending(limit=limit, include_attempt=True)
+    stats = {"observations_confirmed": 0, "handoff_proofs_reported": 0, "events_deferred_to_minipc": 0}
+    for item in items:
+        if stop.is_set():
+            return stats
+        event_id = item["event_id"]
+        payload = item["payload"]
+        edge = payload.get("edge") if isinstance(payload, dict) else None
+        if not isinstance(edge, dict) or edge.get("node_id") != node_id:
+            context.record_error(event_id, "wrong_node_result_context")
+            continue
+        kind = payload.get("kind")
+        if kind == "observation":
+            if _beyond_retention_cutoff(item, now):
+                context.record_error(event_id, RETENTION_CUTOFF_ERROR)
+                continue
+            try:
+                code, receipt = controller.request("POST", f"/v1/nodes/{node_id}/results", payload)
+                if code == 200:
+                    _confirm_central_receipt(context, item, receipt)
+                    stats["observations_confirmed"] += 1
+                else:
+                    context.record_error(event_id, f"central_http_{code}")
+            except Exception as error:
+                context.record_error(event_id, type(error).__name__)
+        elif kind == "event":
+            # 검출 사건 원문 저장과 로컬 committed 확정은 미니PC 직송(sync_minipc_storage --direct-outbox)이 전담한다.
+            # 인계 직후 edge_handoff의 latest_accepted_result 검증을 위해 활성화 세대당 최초 1건만 제어 평면 progress에 보고한다.
+            activation_id = edge.get("activation_id")
+            session_id = edge.get("session_id")
+            activation_key = (session_id, activation_id) if (session_id and activation_id) else None
+            if activation_key is not None and activation_key not in proven and not _beyond_retention_cutoff(item, now):
+                try:
+                    code, receipt = controller.request("POST", f"/v1/nodes/{node_id}/results", payload)
+                    if (
+                        code == 200
+                        and isinstance(receipt, dict)
+                        and receipt.get("event_id") == event_id
+                        and receipt.get("sha256") == item["sha256"]
+                        and receipt.get("decision") == "accepted"
+                    ):
+                        proven.add(activation_key)
+                        stats["handoff_proofs_reported"] += 1
+                except Exception:
+                    pass
+            stats["events_deferred_to_minipc"] += 1
+    return stats
+
+
 def reconcile_pending_receipts(
     context,
     node_id,

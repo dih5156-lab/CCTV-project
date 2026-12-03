@@ -17,6 +17,7 @@ from src.services.edge_orchestrator import RegistryError, _fields, _identifier
 from src.services.edge_ownership import _encode, validate_result
 from src.services.edge_result_delivery import (
     acquire_delivery_lock,
+    deliver_control_plane_progress,
     deliver_pending,
     reconcile_pending_receipts,
 )
@@ -337,10 +338,32 @@ class EdgeDdsCollector:
             self._close_workers()
 
 
+def _default_direct_storage(data):
+    """릴레이 설정·환경변수·공용 control_plane_only.json 순으로 미니PC 직송 모드를 판정한다."""
+    if "direct_storage_events" in data:
+        return data["direct_storage_events"] is True
+    env_val = os.environ.get("CCTV_DIRECT_MINIPC_STORAGE")
+    if env_val is not None:
+        return env_val == "1"
+    from pathlib import Path
+
+    flag_path = Path(__file__).resolve().parents[2] / "config" / "control_plane_only.json"
+    if not flag_path.is_file():
+        return False
+    cfg = json.loads(flag_path.read_text(encoding="utf-8"))
+    return isinstance(cfg, dict) and cfg.get("enabled") is True and cfg.get("direct_outbox", True) is True
+
+
 def run_dds_relay(path, context, node_id, stop):
     """호스트 AI의 전용 결과 DB를 공유하는 별도 ROS 프로세스에서 실행한다."""
     data = _private_json(path)
-    _fields(data, {"domain_id", "controller_url", "controller_ca_file", "node_token"})
+    allowed_fields = {"domain_id", "controller_url", "controller_ca_file", "node_token"}
+    if "direct_storage_events" in data:
+        if type(data["direct_storage_events"]) is not bool:
+            raise ValueError("direct_storage_events must be a boolean")
+        allowed_fields.add("direct_storage_events")
+    _fields(data, allowed_fields)
+    direct_storage = _default_direct_storage(data)
     if not isinstance(data["node_token"], str) or not re.fullmatch(
         r"[A-Za-z0-9_-]{32,128}", data["node_token"]
     ):
@@ -352,6 +375,22 @@ def run_dds_relay(path, context, node_id, stop):
     fd = acquire_delivery_lock(context.path)
     endpoint = None
     try:
+        if direct_storage:
+            # 직접 미니PC 저장 모드에서는 사건 본문을 DDS/etcd로 보내지 않고 제어 평면 progress만 보고한다.
+            print(
+                json.dumps({"dds_node_id": node_id, "domain_id": data["domain_id"], "mode": "control_plane_progress"}),
+                flush=True,
+            )
+            proven = set()
+            while not stop.is_set():
+                try:
+                    deliver_control_plane_progress(
+                        context, node_id, controller, stop, proven_activations=proven
+                    )
+                except sqlite3.Error as error:
+                    logger.warning("제어 평면 진행 보고 대기: %s", type(error).__name__)
+                stop.wait(0.5)
+            return
         endpoint = _Endpoint(data["domain_id"], "/soma/" + node_component(node_id))
         publisher = endpoint.node.create_publisher(
             endpoint.message_type, result_topic(node_id), endpoint.qos

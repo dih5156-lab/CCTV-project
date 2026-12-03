@@ -63,7 +63,7 @@ def write_private(path, text):
     path.chmod(0o600)
 
 
-def install(node, source, dest, fleet_layout=None, node_ips=None):
+def install(node, source, dest, fleet_layout=None, node_ips=None, *, control_plane_only=False):
     verify_sums(HERE, "PACKAGE_SHA256SUMS")
     dest = Path(dest).expanduser().absolute()
     partial = dest.with_name(dest.name + ".partial")
@@ -100,6 +100,20 @@ def install(node, source, dest, fleet_layout=None, node_ips=None):
     applied_overlays = list(OVERLAYS) + [rel for rel in OPTIONAL_OVERLAYS if rel in product_names]
     for rel in applied_overlays:
         shutil.copy2(HERE / "overlay" / rel, product / rel)
+    # 제어 평면 전용 etcd + 미니PC 직송 저장 모드를 켤 때는 설정 파일을 생성하고 무결성 목록에도 함께 봉인한다.
+    if control_plane_only:
+        cfg_rel = "application/config/control_plane_only.json"
+        cfg_path = product / cfg_rel
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {"enabled": True, "progress_min_interval": 3.0, "direct_outbox": True},
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        if cfg_rel not in product_names:
+            product_names.append(cfg_rel)
     reseal(product, product_names)
     kit = partial / "kit"
     shutil.copytree(HERE / "kit", kit)
@@ -174,9 +188,17 @@ def main():
     parser.add_argument("--source-product", default="~/product-owner-current", help="복사할 기존 제품 사본")
     parser.add_argument("--fleet-layout", help="configure_site.py가 만든 fleet-layout.json(생략 시 a-1~d-4)")
     parser.add_argument("--node-ips", help="현장 대역 전환 시 4노드 IP 지정 (예: jetson-a=192.168.0.11,jetson-b=192.168.0.12,...)")
+    parser.add_argument("--control-plane-only", action="store_true", help="제어 평면 전용 etcd + 미니PC 직송 저장 설정(control_plane_only.json) 생성")
     args = parser.parse_args()
     os.umask(0o077)
-    result = install(args.node, args.source_product, args.dest, args.fleet_layout, parse_node_ips(args.node_ips))
+    result = install(
+        args.node,
+        args.source_product,
+        args.dest,
+        args.fleet_layout,
+        parse_node_ips(args.node_ips),
+        control_plane_only=args.control_plane_only,
+    )
     print(json.dumps(result, ensure_ascii=False), flush=True)
     raise SystemExit(0 if result["check_returncode"] == 0 and result["check"]["status"] == "POLICY_OK" else 1)
 

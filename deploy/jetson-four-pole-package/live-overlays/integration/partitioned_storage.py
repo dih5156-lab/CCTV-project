@@ -20,6 +20,10 @@ from src.services.edge_ownership import (
     _uuid,
     validate_result,
 )
+from src.services.edge_shared_owner.control_history_policy import (
+    trim_control_assignments,
+    validate_archived_assignment,
+)
 
 PREFIX = '/smartpole/owner-partitioned-v1/'
 _COMPACT_RECEIPT_KEY_RE = re.compile(r'^requests/[A-Za-z0-9_.-]+$')
@@ -98,8 +102,90 @@ def _default_compact_observations():
     return json.loads(flag_path.read_text(encoding='utf-8')).get('enabled') is True
 
 
+def _control_plane_config():
+    """제어 평면 전용 모드 설정 파일이 있으면 읽는다."""
+    flag_path = Path(__file__).resolve().parents[1] / 'application' / 'config' / 'control_plane_only.json'
+    if not flag_path.is_file():
+        return {}
+    data = json.loads(flag_path.read_text(encoding='utf-8'))
+    return data if isinstance(data, dict) else {}
+
+
+def _default_control_plane_only():
+    """etcd를 오케스트레이션 고정 키 전용으로 제한하고 결과/요청/순번 이력 키 생성을 끄는 설정을 읽는다."""
+    env_val = os.environ.get('CCTV_ETCD_CONTROL_PLANE_ONLY')
+    if env_val is not None:
+        return env_val == '1'
+    return _control_plane_config().get('enabled') is True
+
+
+def _default_progress_min_interval():
+    """평시 반복 관측의 progress 덮어쓰기 최소 간격(초)을 읽는다(기본 0초, 10초 신선도 창 이내 권장)."""
+    env_val = os.environ.get('CCTV_ETCD_PROGRESS_MIN_INTERVAL')
+    raw = env_val if env_val is not None else _control_plane_config().get('progress_min_interval', 0.0)
+    value = float(raw)
+    if not 0.0 <= value <= 9.0:
+        raise ValueError('progress_min_interval must be within [0, 9]')
+    return value
+
+
+def _inline_progress_marker(row, captured_at):
+    """results/<event_id> 키 없이도 progress 조회가 성립하도록 최소 증명 메타데이터만 고정 progress 키에 내장한다."""
+    return {
+        'event_id': row['event_id'],
+        'assignment_id': row['assignment_id'],
+        'session_id': row['session_id'],
+        'event_sequence': row['event_sequence'],
+        'activation_id': row['activation_id'],
+        'camera_id': row['camera_id'],
+        'node_id': row['node_id'],
+        'kind': row['kind'],
+        'sha256': row['sha256'],
+        'captured_at': captured_at,
+        'received_at': row['received_at'],
+        'expires_at': row['expires_at'],
+        'decision': row['decision'],
+        'reason': row['reason'],
+        'inline': True,
+    }
+
+
+def _row_from_inline_progress(marker):
+    """고정 progress 키의 인라인 요약을 plan_runtime(result_progress) 평가용 메모리 행으로 복원한다."""
+    return {
+        'event_id': _identifier(marker['event_id']),
+        'assignment_id': _uuid(marker['assignment_id']),
+        'session_id': _uuid(marker['session_id']),
+        'event_sequence': marker['event_sequence'],
+        'activation_id': marker.get('activation_id'),
+        'camera_id': _identifier(marker['camera_id']),
+        'node_id': _identifier(marker['node_id']),
+        'kind': marker['kind'],
+        'body': _encode({'edge': {'captured_at': marker['captured_at']}}),
+        'sha256': marker['sha256'],
+        'received_at': marker['received_at'],
+        'expires_at': marker['expires_at'],
+        'decision': marker['decision'],
+        'reason': marker['reason'],
+        'delivery_state': 'pending' if marker['decision'] == 'accepted' else 'none',
+        'delivery_reason': None,
+        'consumed_at': None,
+    }
+
+
 class PartitionedStore:
-    def __init__(self, peer, cluster_id, registry, *, clock, compact_observations=None):
+    def __init__(
+        self,
+        peer,
+        cluster_id,
+        registry,
+        *,
+        clock,
+        compact_observations=None,
+        control_plane_only=None,
+        progress_min_interval=None,
+    ):
+        self.failback_source_root = None
         self.peer, self.cluster_id, self.registry, self.clock = peer, cluster_id, registry, clock
         # 혼합 읽기는 항상 켜고, 축약 쓰기는 전체 노드 읽기 호환 준비 후 설정으로 켠다.
         self.compact_observations = (
@@ -107,6 +193,19 @@ class PartitionedStore:
             if compact_observations is None
             else bool(compact_observations)
         )
+        # 제어 평면 전용 모드는 etcd에 사건/관측 이력 키를 쌓지 않고 control·고정 progress 키만 유지한다.
+        self.control_plane_only = (
+            _default_control_plane_only()
+            if control_plane_only is None
+            else bool(control_plane_only)
+        )
+        self.progress_min_interval = (
+            _default_progress_min_interval()
+            if progress_min_interval is None
+            else float(progress_min_interval)
+        )
+        if not 0.0 <= self.progress_min_interval <= 9.0:
+            raise ValueError('progress_min_interval must be within [0, 9]')
 
     def _compact_receipt_ack(self, node_id, event_id, link):
         """축약 관측 링크의 소유 노드·순번 인덱스·요청 영수증을 교차 검증하고 원래 observed ACK만 반환한다."""
@@ -256,6 +355,63 @@ class PartitionedStore:
                     scope='shared automatic reservations', execution_state='not_checked',
                     existing_workloads='unchanged')
 
+    def _archived_assignment(self, assignment_id):
+        row, rev = self.read('assignments/' + _uuid(assignment_id))
+        if row is None:
+            return None, 0
+        return validate_archived_assignment(assignment_id, row), rev
+
+    def _stage_evicted_assignments(self, evicted, versions, writes):
+        """control에서 분리하는 종료 배정을 개별 키로 무손실 보존하고 같은 CAS에 묶는다."""
+        for aid, row in evicted.items():
+            key = 'assignments/' + aid
+            existing, existing_rev = self._archived_assignment(aid)
+            if existing is None:
+                versions[key] = 0
+                writes[key] = row
+            elif _encode(existing) != _encode(row):
+                raise ValueError('archived assignment conflict')
+            else:
+                versions[key] = existing_rev
+
+    def compact_control(self, controller_boot_id):
+        """공용 자동 OFF 상태에서 새 배정 없이 control의 오래된 종료 배정만 개별 키로 분리한다."""
+        _uuid(controller_boot_id)
+        mode = self.automatic_mode(controller_boot_id)
+        if mode['enabled']:
+            raise RegistryError(409, 'automatic_mode_must_be_off')
+        initial_bytes = None
+        moved = batches = 0
+        for _ in range(64):
+            control, control_rev = self.read('control')
+            if control is None:
+                raise ValueError('explicit bootstrap required')
+            if control.get('controller_boot_id') != controller_boot_id:
+                raise RegistryError(409, 'stale_controller_boot')
+            encoded_control = _encode(control).encode()
+            if initial_bytes is None:
+                initial_bytes = len(encoded_control)
+            trimmed_state, evicted = trim_control_assignments(control)
+            if not evicted:
+                return dict(
+                    status='COMPACTED',
+                    moved_assignments=moved,
+                    batches=batches,
+                    control_bytes_before=initial_bytes,
+                    control_bytes_after=len(encoded_control),
+                    deleted_keys=0,
+                )
+            versions = {'control': control_rev}
+            if int(mode['revision']):
+                versions['automatic-mode'] = int(mode['revision'])
+            writes = {'control': dict(control, state=trimmed_state)}
+            self._stage_evicted_assignments(evicted, versions, writes)
+            if self._commit(versions, writes) is None:
+                raise RegistryError(409, 'owner_changed')
+            moved += len(evicted)
+            batches += 1
+        raise ValueError('control compaction batch limit exceeded')
+
     def execute(self, operation, identity, payload, *, request_id, controller_boot_id):
         """기록 확정 후에만 응답한다. 오류 후 새 ID 생성/자동 재시도를 하지 않는다."""
         if operation not in ('prepare', 'abort', 'activate', 'receive', 'consume'):
@@ -276,9 +432,13 @@ class PartitionedStore:
         signature = dict(operation=operation, identity=identity, payload=payload,
                          controller_boot_id=controller_boot_id)
         request_key = 'requests/' + request_id
+        # 제어 평면 전용 모드의 receive는 사건/요청/순번 이력 키를 생성하지 않고 control·고정 progress만 갱신한다.
+        if self.control_plane_only and operation == 'receive':
+            return self._execute_control_plane_receive(
+                identity, payload, control, current_revision, state
+            )
         saved, saved_revision = self.read(request_key)
         if saved is not None:
-            # 구형 쓰기는 유지하되 보관 후 축소된 요청도 원래 ACK로 복원한다.
             matches = type(saved) is dict and (
                 ('command' in saved and _encode(saved['command']) == _encode(signature))
                 or (operation == 'receive' and set(saved) == {'command_sha256', 'response'}
@@ -309,10 +469,18 @@ class PartitionedStore:
                 versions[marker] = 0
                 writes[marker] = dict(controller_boot_id=controller_boot_id, request_id=request_id)
         elif operation == 'abort':
-            planned, response = plan_abort(state, identity, payload)
+            eval_state = state
+            if identity not in state['assignments']:
+                _uuid(identity)
+                archived, archived_rev = self._archived_assignment(identity)
+                if archived is not None:
+                    versions['assignments/' + identity] = archived_rev
+                    eval_state = dict(state, assignments={**state['assignments'], identity: archived})
+            planned, response = plan_abort(eval_state, identity, payload)
         else:
             subset = {}
             sequence = None
+            lookup_aid = None
             received_edge = None
             received_digest = None
             if operation == 'receive':
@@ -320,6 +488,7 @@ class PartitionedStore:
                     identity, payload, self.clock()
                 )
                 edge = received_edge
+                lookup_aid = edge['assignment_id']
                 sequence = sequence_key(edge)
                 index, index_revision = self.read(sequence)
                 versions[sequence] = index_revision
@@ -332,6 +501,7 @@ class PartitionedStore:
             elif operation == 'consume':
                 event_id, ids = identity, {identity}
             else:
+                lookup_aid = _uuid(identity)
                 ids = set()
             for event in ids:
                 key = 'results/' + event
@@ -375,10 +545,27 @@ class PartitionedStore:
                     subset[event] = row
                 elif operation == 'receive' and index is not None and event == index['event_id']:
                     raise ValueError('sequence without result')
-            projected = dict(state, results=subset)
+            if operation == 'consume' and event_id in subset:
+                lookup_aid = _uuid(subset[event_id]['assignment_id'])
+            extra_assignments = {}
+            if lookup_aid is not None and lookup_aid not in state['assignments']:
+                # 분리된 옛 배정의 늦은 수신·소비·재활성화 시도도 unknown 대신 원래 사유로 판정한다.
+                archived, archived_rev = self._archived_assignment(lookup_aid)
+                if archived is not None:
+                    versions['assignments/' + lookup_aid] = archived_rev
+                    extra_assignments[lookup_aid] = archived
+            projected = dict(
+                state,
+                assignments={**state['assignments'], **extra_assignments},
+                results=subset,
+            )
             planned, response = plan_runtime(projected, operation, identity, payload,
                                              self.registry, clock=self.clock,
                                              started_at=control['started_at'])
+            for aid, arch_row in extra_assignments.items():
+                if _encode(planned['assignments'].get(aid)) != _encode(arch_row):
+                    raise ValueError('archived assignment mutated')
+                planned['assignments'].pop(aid, None)
             results = planned.pop('results')
             for event, row in results.items():
                 if row != subset.get(event):
@@ -400,6 +587,7 @@ class PartitionedStore:
             ):
                 compact_observation_row = row
             else:
+                # 같은 CAS 키에 승인 위치도 보존해 더 늦은 준비 관측이 인계 증거를 가리지 않게 한다.
                 marker = dict(event_id=event_id, event_sequence=row['event_sequence'], expires_at=row['expires_at'])
                 progress = dict(previous or marker)
                 if (previous is None or previous['event_sequence'] < row['event_sequence']
@@ -413,10 +601,12 @@ class PartitionedStore:
                     progress['accepted'] = marker
                 if progress != previous:
                     writes[progress_key] = progress
-        # 결과/순번 인덱스와 제어 revision 비교(versions['control'])는 항상 유지하고,
-        # 상태가 같을 때는 불필요한 control 덮어쓰기를 줄여 축약 관측 및 다채널 동시 수신 경합을 완화한다.
+        # 제어 revision 비교는 항상 유지한다. 상태가 같으면 덮어쓰지 않아 다른 채널 결과와 경합하지 않는다.
+        # 상태가 바뀔 때는 오래된 종료 배정을 개별 키로 분리해 control 48KiB 초과를 막는다.
         if _encode(planned) != _encode(state):
-            writes['control'] = dict(control, state=planned)
+            trimmed_state, evicted = trim_control_assignments(dict(control, state=planned))
+            self._stage_evicted_assignments(evicted, versions, writes)
+            writes['control'] = dict(control, state=trimmed_state)
         elif compact_observation_row is not None:
             row = compact_observation_row
             writes['results/' + event_id] = dict(
@@ -437,7 +627,7 @@ class PartitionedStore:
                 captured_at=payload['edge']['captured_at'],
                 frames_inferred=payload['event']['frames_inferred'],
             )
-        # 결과 원문은 results에 보존하고 receive 요청은 SHA256만 기록해 중복 용량을 줄인다.
+        # 결과 원문은 results에 보존한다. 재시도 기록은 원문 대신 동일성 해시로 중복 저장을 줄인다.
         writes[request_key] = (dict(command_sha256=hashlib.sha256(_encode(signature).encode()).hexdigest(),
                                    response=response) if operation == 'receive'
                                else dict(command=signature, response=response))
@@ -447,12 +637,128 @@ class PartitionedStore:
         return dict(status='RECORDED', response=response, revision=committed,
                     current_execution='UNKNOWN')
 
+    def _execute_control_plane_receive(self, identity, payload, control, current_revision, state):
+        """제어 평면 전용 receive: results/requests/sequences 이력 키 없이 담당 검증과 고정 progress 갱신만 수행한다."""
+        received_edge, event_id, _, _, _, _ = validate_result(identity, payload, self.clock())
+        lookup_aid = received_edge['assignment_id']
+        versions = {'control': current_revision}
+        writes = {}
+        extra_assignments = {}
+        if lookup_aid not in state['assignments']:
+            archived, archived_rev = self._archived_assignment(lookup_aid)
+            if archived is not None:
+                versions['assignments/' + lookup_aid] = archived_rev
+                extra_assignments[lookup_aid] = archived
+        projected = dict(
+            state,
+            assignments={**state['assignments'], **extra_assignments},
+            results={},
+        )
+        planned, response = plan_runtime(
+            projected,
+            'receive',
+            identity,
+            payload,
+            self.registry,
+            clock=self.clock,
+            started_at=control['started_at'],
+        )
+        for aid, arch_row in extra_assignments.items():
+            if _encode(planned['assignments'].get(aid)) != _encode(arch_row):
+                raise ValueError('archived assignment mutated')
+            planned['assignments'].pop(aid, None)
+        results = planned.pop('results')
+        control_changed = _encode(planned) != _encode(state)
+        if control_changed:
+            trimmed_state, evicted = trim_control_assignments(dict(control, state=planned))
+            self._stage_evicted_assignments(evicted, versions, writes)
+            writes['control'] = dict(control, state=trimmed_state)
+        if response['decision'] in ('accepted', 'observed'):
+            row = results[event_id]
+            progress_key = 'progress/' + row['assignment_id']
+            previous, previous_revision = self.read(progress_key)
+            assignment_row = state['assignments'].get(row['assignment_id']) or {}
+            floor = assignment_row.get('sequence_floor') or 0
+            now = self.clock()
+            marker = _inline_progress_marker(row, payload['edge']['captured_at'])
+            progress = dict(previous) if isinstance(previous, dict) else {}
+            prev_seq = progress.get('event_sequence', -1)
+            prev_exp = progress.get('expires_at', 0)
+            prev_recv = progress.get('received_at', 0)
+            prev_inline = progress.get('inline') is True
+            should_update_latest = (
+                not progress
+                or not prev_inline
+                or prev_exp <= now
+                or (
+                    row['event_sequence'] > prev_seq
+                    and (
+                        control_changed
+                        or prev_seq <= floor
+                        or response['decision'] == 'accepted'
+                        or (now - prev_recv) >= self.progress_min_interval
+                    )
+                )
+            )
+            if should_update_latest:
+                accepted_prev = progress.get('accepted')
+                progress = dict(marker)
+                if accepted_prev is not None:
+                    progress['accepted'] = accepted_prev
+            accepted = progress.get('accepted')
+            if response['decision'] == 'accepted' and (
+                accepted is None
+                or accepted.get('inline') is not True
+                or accepted['event_sequence'] < row['event_sequence']
+                or accepted['expires_at'] <= now
+            ):
+                progress['accepted'] = marker
+            if progress and progress != previous:
+                versions[progress_key] = previous_revision
+                writes[progress_key] = progress
+        # 평시 반복 관측이 간격 이내이거나 거절된 구세대 요청이면 etcd 쓰기 없이 즉시 판정만 돌려준다.
+        if not writes:
+            return dict(
+                status='RECORDED',
+                response=response,
+                revision=current_revision,
+                current_execution='UNKNOWN',
+            )
+        committed = self._commit(versions, writes)
+        if committed is None:
+            return dict(status='CONFLICT', current_execution='UNKNOWN')
+        return dict(
+            status='RECORDED',
+            response=response,
+            revision=committed,
+            current_execution='UNKNOWN',
+        )
+
     def receipt(self, node_id, event_id):
         """현재 담당권과 무관하게 같은 노드가 이미 저장한 원문 또는 축약 관측의 ACK만 돌려준다."""
         _identifier(node_id)
         _identifier(event_id)
         row, _ = self.read('results/' + event_id)
         if row is None:
+            if self.control_plane_only:
+                # 제어 평면 전용 모드에서는 최신 고정 progress 인라인 표본에 한해 영수증 조회 호환을 제공한다.
+                control, _ = self.read('control')
+                state = control.get('state', {}) if isinstance(control, dict) else {}
+                for camera in (state.get('cameras') or {}).values():
+                    active_id = camera.get('active_id') if isinstance(camera, dict) else None
+                    if not active_id:
+                        continue
+                    pointer, _ = self.read('progress/' + active_id)
+                    if not isinstance(pointer, dict):
+                        continue
+                    for marker in (pointer, pointer.get('accepted')):
+                        if (
+                            isinstance(marker, dict)
+                            and marker.get('inline') is True
+                            and marker.get('event_id') == event_id
+                            and marker.get('node_id') == node_id
+                        ):
+                            return EdgeOwnershipStore._ack(self, _row_from_inline_progress(marker))
             raise RegistryError(404, 'receipt_not_found')
         if _is_compact_observation_row(row):
             return self._compact_receipt_ack(node_id, event_id, row)
@@ -485,14 +791,25 @@ class PartitionedStore:
         camera = state['cameras'].get(camera_id, {})
         active_id = camera.get('active_id')
         rows = {}
+        eval_state = state
         if active_id:
+            active_row = state['assignments'].get(active_id)
+            expected_id = active_row.get('expected_id') if isinstance(active_row, dict) else None
+            if expected_id is not None and expected_id not in state['assignments']:
+                archived_prev, _ = self._archived_assignment(expected_id)
+                if archived_prev is not None:
+                    eval_state = dict(state, assignments={**state['assignments'], expected_id: archived_prev})
             pointer, _ = self.read('progress/' + active_id)
             if pointer:
                 for marker in (pointer, pointer.get('accepted')):
                     if marker is None or marker['expires_at'] <= self.clock() or marker['event_id'] in rows:
                         continue
                     event_id = _identifier(marker['event_id'])
-                    row, _ = self.read('results/' + event_id)
+                    if marker.get('inline') is True:
+                        # 제어 평면 전용 모드의 인라인 progress는 results/<id> 조회 없이 바로 복원한다.
+                        row = _row_from_inline_progress(marker)
+                    else:
+                        row, _ = self.read('results/' + event_id)
                     if row is None or row['assignment_id'] != active_id or row['event_id'] != event_id:
                         raise ValueError('invalid progress result')
                     rows[event_id] = row
@@ -501,8 +818,7 @@ class PartitionedStore:
         if identity != _progress_control_identity(after):
             raise RegistryError(409, 'owner_changed')
         # 마지막 원격 읽기 대기도 신선도 판정에 포함한다.
-        _, response = plan_runtime(dict(state, results=rows), 'result_progress', camera_id,
+        _, response = plan_runtime(dict(eval_state, results=rows), 'result_progress', camera_id,
                                    None, self.registry, clock=self.clock,
                                    started_at=control['started_at'])
-        # shortcut: 최대 순번 결과 하나만 조회한다. 만료 시 과거 결과로 대체하지 않고 보수적으로 대기한다.
         return response

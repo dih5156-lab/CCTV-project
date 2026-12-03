@@ -185,7 +185,41 @@ def read_appearances(path, cursor=None, *, latest=False, max_rows=100):
     return result
 
 
-def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None):
+def _default_direct_outbox(config):
+    """설정에 direct_outbox가 명시되지 않았을 때 환경변수 또는 공용 control_plane_only.json 설정을 따른다."""
+    if "direct_outbox" in config:
+        return bool(config["direct_outbox"])
+    env_val = os.environ.get("CCTV_DIRECT_MINIPC_STORAGE")
+    if env_val is not None:
+        return env_val == "1"
+    flag_path = Path(__file__).resolve().parents[2] / "config" / "control_plane_only.json"
+    if not flag_path.is_file():
+        return False
+    data = json.loads(flag_path.read_text(encoding="utf-8"))
+    return isinstance(data, dict) and data.get("enabled") is True and data.get("direct_outbox", True) is True
+
+
+def _direct_receipt(edge, event_id, body_hash):
+    """etcd를 거치지 않고 활성 세션의 검출 사건을 미니PC로 직접 전송할 때 생성하는 결정적 영수증."""
+    return {
+        "stored": True,
+        "event_id": event_id,
+        "sha256": body_hash,
+        "decision": "accepted",
+        "reason": "direct_owner_storage",
+        "delivery_mode": "direct_minipc",
+        "camera_id": edge["camera_id"],
+        "node_id": edge["node_id"],
+        "assignment_id": edge["assignment_id"],
+        "epoch": edge["epoch"],
+        "session_id": edge["session_id"],
+        "activation_id": edge["activation_id"],
+        "event_sequence": edge["event_sequence"],
+        "received_at": edge["captured_at"],
+    }
+
+
+def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None, direct_outbox=False):
     """유한 제품 세션의 수락된 사건만 원문·저장 영수증과 함께 읽는다."""
     if set(scope) != {"database", "node_id", "session_id", "camera_id"}:
         raise ValueError("product outbox scope requires database/node/session/camera")
@@ -209,6 +243,16 @@ def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None):
         connection.execute("BEGIN")
         if connection.execute("PRAGMA application_id").fetchone()[0] != 1162102613:
             raise ValueError("not an edge result context database")
+        session_activation_id = None
+        session_sequence_floor = None
+        if direct_outbox:
+            # 직접 저장 모드에서는 활성화 완료된 세션 경계(activation_id·sequence_floor)를 넘긴 사건만 허용한다.
+            srow = connection.execute(
+                "SELECT activation_id, sequence_floor FROM sessions WHERE session_id=?",
+                (scope["session_id"],),
+            ).fetchone()
+            if srow is not None:
+                session_activation_id, session_sequence_floor = srow[0], srow[1]
         # 한 번에 한 페이지만 순회하고 고정 상한에 닿으면 처음으로 돌아가 늦게 확정된 행도 수집한다.
         position = (cursor or {}).get("after_rowid", 0)
         ceiling = (cursor or {}).get("sweep_end", 0) or connection.execute(
@@ -225,48 +269,66 @@ def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None):
             audited = [(key, sha) for _, key, sha in page]
             next_audit = page[-1][0] if len(page) == 64 else 0
             seen = {}
+        allowed_audit_states = ("pending", "committed") if direct_outbox else ("committed",)
         for key, sha in audited:
             old = connection.execute("SELECT sha256,state FROM node_outbox WHERE event_id=?", (key,)).fetchone()
             if old is None:
                 raise ValueError("previously archived product event missing")
-            if old != (sha, "committed"):
+            if old[0] != sha or old[1] not in allowed_audit_states:
                 raise ValueError("previously archived product event changed")
+        state_clause = "state IN ('pending','committed')" if direct_outbox else "state='committed'"
         rows = connection.execute(
             "SELECT rowid,event_id,sha256,state,"
-            "CASE WHEN state='committed' AND length(CAST(body AS BLOB))<=? THEN body END,"
+            f"CASE WHEN {state_clause} AND length(CAST(body AS BLOB))<=? THEN body END,"
             "CASE WHEN state='committed' AND length(CAST(receipt AS BLOB))<=? THEN receipt END "
             "FROM node_outbox WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT 512",
             (MAX_LOG, MAX_LOG, position, ceiling))
         data, output_bytes, read_bytes = [], 0, 0
         for rowid, event_id, body_hash, state, body, receipt_text in rows:
             previous_hash = seen.get(event_id)
-            if ledger is not None and state == "committed":
+            if ledger is not None and state in allowed_audit_states:
                 old = ledger.execute("SELECT sha FROM archived WHERE event_id=?", (event_id,)).fetchone()
                 previous_hash = old[0] if old else None
-            if state != "committed":
+            if state not in allowed_audit_states:
                 if previous_hash is not None:
                     raise ValueError("previously archived product event changed")
                 position = rowid
                 continue
-            if body is None or receipt_text is None:
+            if body is None or (state == "committed" and receipt_text is None):
                 raise ValueError("missing or oversized product record")
-            read_bytes += len(body.encode()) + len(receipt_text.encode())
+            read_bytes += len(body.encode()) + (len(receipt_text.encode()) if receipt_text else 0)
             if read_bytes > 8 * 1024 * 1024:
                 break
-            payload, receipt = json.loads(body), json.loads(receipt_text or "null")
-            if (not isinstance(payload, dict) or not isinstance(receipt, dict)
-                    or digest(body.encode()) != body_hash
-                    or receipt.get("stored") is not True
-                    or receipt.get("event_id") != event_id or receipt.get("sha256") != body_hash
-                    or receipt.get("decision") not in {"accepted", "observed", "rejected"}):
+            payload = json.loads(body)
+            if not isinstance(payload, dict) or digest(body.encode()) != body_hash:
                 raise ValueError("product receipt/body mismatch")
             edge, event = payload.get("edge"), payload.get("event")
             if (set(payload) != {"kind", "event", "edge"} or not isinstance(edge, dict)
                     or not isinstance(event, dict) or event.get("event_id") != event_id
                     or event.get("camera_id") != edge.get("camera_id")):
                 raise ValueError("product envelope identity mismatch")
-            eligible = (all(edge.get(key) == scope[key] for key in ("node_id", "session_id", "camera_id"))
-                        and payload["kind"] == "event" and receipt["decision"] == "accepted")
+            if state == "committed":
+                receipt = json.loads(receipt_text or "null")
+                if (not isinstance(receipt, dict)
+                        or receipt.get("stored") is not True
+                        or receipt.get("event_id") != event_id or receipt.get("sha256") != body_hash
+                        or receipt.get("decision") not in {"accepted", "observed", "rejected"}):
+                    raise ValueError("product receipt/body mismatch")
+                eligible = (all(edge.get(key) == scope[key] for key in ("node_id", "session_id", "camera_id"))
+                            and payload["kind"] == "event" and receipt["decision"] == "accepted")
+            else:
+                # 준비 단계(activation_id 없음 또는 sequence_floor 이하) 사건과 일반 관측은 미니PC 직송에서 제외한다.
+                activated_event = (
+                    payload["kind"] == "event"
+                    and session_activation_id is not None
+                    and session_sequence_floor is not None
+                    and edge.get("activation_id") == session_activation_id
+                    and type(edge.get("event_sequence")) is int
+                    and edge["event_sequence"] > session_sequence_floor
+                )
+                eligible = (all(edge.get(key) == scope[key] for key in ("node_id", "session_id", "camera_id"))
+                            and activated_event)
+                receipt = _direct_receipt(edge, event_id, body_hash) if eligible else None
             if previous_hash is not None and not eligible:
                 raise ValueError("previously archived product receipt/scope changed")
             if previous_hash is not None and previous_hash != body_hash:
@@ -298,7 +360,7 @@ def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None):
                              "sweep_end": ceiling, "audit_offset": next_audit}
 
 
-def read_product_page(path, cursor, max_rows=100, *, scope, state_dir):
+def read_product_page(path, cursor, max_rows=100, *, scope, state_dir, direct_outbox=False):
     # 원격 영수증을 확인한 커서만 로컬 원장으로 흡수한다. 미확인 묶음의 다음 커서는 재시도까지 pending에 남는다.
     ledger_file = state_dir / "archived.sqlite3"
     expected = cursor.get("ledger_id")
@@ -319,7 +381,9 @@ def read_product_page(path, cursor, max_rows=100, *, scope, state_dir):
                 raise ValueError("archive ledger hash mismatch")
             if not old:
                 ledger.execute("INSERT INTO archived VALUES(?,?)", (event_id, sha))
-        data, following = read_product_outbox(path, cursor, max_rows, scope=scope, ledger=ledger)
+        data, following = read_product_outbox(
+            path, cursor, max_rows, scope=scope, ledger=ledger, direct_outbox=direct_outbox
+        )
         return data, {**following, "ledger_id": ledger_id}
 
 
@@ -399,14 +463,16 @@ def route_product(config):
     return selected, binding
 
 
-def read_selected_product(path, cursor, *, scope, state_dir, event_id):
+def read_selected_product(path, cursor, *, scope, state_dir, event_id, direct_outbox=False):
     # 한 행만 기존 승인·원문 검사를 거친다. 일반 순회 위치와 구버전 송신기의 누적 중복 방지 기록은 보존한다.
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         row = db.execute("SELECT rowid FROM node_outbox WHERE event_id=?", (event_id,)).fetchone()
     if row is None:
         raise ValueError("selected product event missing")
     window = dict(cursor, after_rowid=row[0] - 1, sweep_end=row[0])
-    data, following = read_product_page(path, window, 1, scope=scope, state_dir=state_dir)
+    data, following = read_product_page(
+        path, window, 1, scope=scope, state_dir=state_dir, direct_outbox=direct_outbox
+    )
     if not data:
         return b"", cursor
     if json.loads(data)["product_receipt"]["event_id"] != event_id:
@@ -445,12 +511,23 @@ def collect(config, state_dir, *, event_id=None):
     for name, source in sources[first:] + sources[:first]:
         reader = read_appearances if name == "appearances" else read_increment
         if name == "detections" and config.get("product_outbox"):
-            reader = partial(read_product_page, scope=config["product_outbox"], state_dir=state_dir)
+            reader = partial(
+                read_product_page,
+                scope=config["product_outbox"],
+                state_dir=state_dir,
+                direct_outbox=_default_direct_outbox(config),
+            )
         if event_id is None:
             data, following = reader(Path(source), state[name])
         else:
-            data, following = read_selected_product(Path(source), state[name], scope=config["product_outbox"],
-                                                    state_dir=state_dir, event_id=event_id)
+            data, following = read_selected_product(
+                Path(source),
+                state[name],
+                scope=config["product_outbox"],
+                state_dir=state_dir,
+                event_id=event_id,
+                direct_outbox=_default_direct_outbox(config),
+            )
         accepted = []
         for line in data.splitlines(keepends=True):
             extra_files = {}
@@ -625,6 +702,37 @@ def record_storage_acks(state_dir, pending, receipt, destination):
                 raise ValueError("stored event acknowledgement conflicts with prior receipt")
 
 
+def confirm_direct_outbox_receipts(database_path, pending, storage_receipt):
+    """직접 저장 모드에서 미니PC 저장 영수증을 받은 pending 사건만 로컬 node_outbox에 committed로 확정한다."""
+    detections = pending / "detections.jsonl"
+    if not detections.is_file():
+        return 0
+    updates = []
+    for line in detections.read_bytes().splitlines():
+        accepted = dict(json.loads(line)["product_receipt"])
+        accepted["storage_batch_id"] = storage_receipt["batch_id"]
+        accepted["storage_manifest_sha256"] = storage_receipt["manifest_sha256"]
+        accepted["storage_stored_at"] = storage_receipt["stored_at"]
+        accepted["storage_relative_path"] = storage_receipt["relative_path"]
+        encoded = json.dumps(accepted, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        updates.append((encoded, accepted["event_id"], accepted["sha256"]))
+    if not updates:
+        return 0
+    with closing(sqlite3.connect(Path(database_path).resolve().as_uri() + "?mode=rw", uri=True, timeout=2)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA application_id").fetchone()[0] != 1162102613:
+            raise ValueError("not an edge result context database")
+        confirmed = 0
+        for encoded, event_id, sha in updates:
+            cur = db.execute(
+                "UPDATE node_outbox SET state='committed', receipt=?, last_error=NULL "
+                "WHERE event_id=? AND sha256=? AND state='pending'",
+                (encoded, event_id, sha),
+            )
+            confirmed += cur.rowcount
+        return confirmed
+
+
 def deliver(config, state_dir, remote=None, *, event_id=None):
     config, destination = route_product(config)
     pending = collect(config, state_dir, event_id=event_id)
@@ -694,6 +802,9 @@ def deliver(config, state_dir, remote=None, *, event_id=None):
     if destination is not None:
         # 여기서 중단돼도 pending과 미니PC 영수증으로 같은 배치를 이어가며 확인 시각을 보존한다.
         record_storage_acks(state_dir, pending, receipt, destination)
+    if _default_direct_outbox(config) and config.get("product_outbox"):
+        # 미니PC 저장 영수증이 확인된 뒤에만 로컬 pending 사건을 committed로 확정한다.
+        confirm_direct_outbox_receipts(config["product_outbox"]["database"], pending, receipt)
     # 커서 확정 후 pending을 원자적으로 떼어내므로 삭제 중 중단돼도 재전송하지 않는다.
     delivered = state_dir / (".delivered-" + manifest["batch_id"])
     os.replace(pending, delivered)
@@ -704,9 +815,9 @@ def deliver(config, state_dir, remote=None, *, event_id=None):
             "stored_at": receipt["stored_at"], "relative_path": receipt["relative_path"]}
 
 
-def closed_service_work(db, state_dir):
+def closed_service_work(db, state_dir, *, direct_outbox=False):
     """종료 서비스에서 저장 영수증이 없는 승인 사건과 전송 중 묶음을 찾는다."""
-    waiting = db.execute("SELECT 1 FROM node_outbox WHERE state='pending' LIMIT 1").fetchone()
+    waiting = None if direct_outbox else db.execute("SELECT 1 FROM node_outbox WHERE state='pending' LIMIT 1").fetchone()
     remaining = {}
     for sid, eid, sha in db.execute(
         "SELECT json_extract(body,'$.edge.session_id'),event_id,sha256 FROM node_outbox "
@@ -714,6 +825,17 @@ def closed_service_work(db, state_dir):
         "AND json_extract(receipt,'$.decision')='accepted'"
     ):
         remaining.setdefault(sid, set()).add((eid, sha))
+    if direct_outbox:
+        # 직접 저장 모드에서는 활성화 경계를 넘긴 pending 검출 사건도 미니PC 마감 대상에 포함한다.
+        for sid, eid, sha in db.execute(
+            "SELECT s.session_id, o.event_id, o.sha256 "
+            "FROM node_outbox o JOIN sessions s ON s.session_id = json_extract(o.body,'$.edge.session_id') "
+            "WHERE o.state='pending' AND json_extract(o.body,'$.kind')='event' "
+            "AND s.activation_id IS NOT NULL AND s.sequence_floor IS NOT NULL "
+            "AND json_extract(o.body,'$.edge.activation_id') = s.activation_id "
+            "AND json_extract(o.body,'$.edge.event_sequence') > s.sequence_floor"
+        ):
+            remaining.setdefault(sid, set()).add((eid, sha))
     for ledger in state_dir.glob("*/archived.sqlite3"):
         sid = ledger.parent.name
         if sid not in remaining:
@@ -754,10 +876,11 @@ def sync_sessions(config, state_dir, database, node_id, *, closed_service=False)
         # 송신·확정이 끝난 종료 세션은 표식으로 건너뛰어 장기 운용에서도 활성·미완료 세션 상한(64개)만 유지한다.
         needed = None
         verified = False
+        direct_outbox = _default_direct_outbox(config)
         if closed_service:
             # 종료 원장 전수 대조는 다음 기동의 별도 작업에서만 수행한다.
             db.set_progress_handler(None, 0)
-            needed, verified = closed_service_work(db, state_dir)
+            needed, verified = closed_service_work(db, state_dir, direct_outbox=direct_outbox)
         rows = []
         skipped_drained = 0
         for session_id, body in all_rows:
@@ -775,14 +898,28 @@ def sync_sessions(config, state_dir, database, node_id, *, closed_service=False)
         has_closed = any(sid != active_session for sid, _ in rows)
         pending_sessions = set()
         if has_closed:
-            pending_sessions = {
-                row[0]
-                for row in db.execute(
-                    "SELECT DISTINCT json_extract(body,'$.edge.session_id') "
-                    "FROM node_outbox WHERE state='pending'"
-                )
-                if row[0]
-            }
+            if direct_outbox:
+                pending_sessions = {
+                    row[0]
+                    for row in db.execute(
+                        "SELECT DISTINCT s.session_id "
+                        "FROM node_outbox o JOIN sessions s ON s.session_id = json_extract(o.body,'$.edge.session_id') "
+                        "WHERE o.state='pending' AND json_extract(o.body,'$.kind')='event' "
+                        "AND s.activation_id IS NOT NULL AND s.sequence_floor IS NOT NULL "
+                        "AND json_extract(o.body,'$.edge.activation_id') = s.activation_id "
+                        "AND json_extract(o.body,'$.edge.event_sequence') > s.sequence_floor"
+                    )
+                    if row[0]
+                }
+            else:
+                pending_sessions = {
+                    row[0]
+                    for row in db.execute(
+                        "SELECT DISTINCT json_extract(body,'$.edge.session_id') "
+                        "FROM node_outbox WHERE state='pending'"
+                    )
+                    if row[0]
+                }
     scopes = []
     for session_id, body in rows:
         if str(uuid.UUID(session_id)) != session_id or len(body) > 4096:
@@ -844,12 +981,15 @@ def main():
     parser.add_argument("--service-context", type=Path)
     parser.add_argument("--node-id")
     parser.add_argument("--closed-service", action="store_true", help="종료 원장 영수증을 대조해 남은 세션만 송신")
+    parser.add_argument("--direct-outbox", action="store_true", help="etcd 경유 없이 활성 세션 사건을 미니PC로 직접 송신·확정")
     parser.add_argument("--watch", action="store_true")
     parser.add_argument("--event-id", help="카메라별 제품 설정으로 지정한 승인 사건 한 건만 송신")
     args = parser.parse_args()
     if args.closed_service and (not args.service_context or args.watch):
         parser.error("--closed-service requires a single service-context pass")
     config = read_json(args.config)
+    if args.direct_outbox:
+        config["direct_outbox"] = True
     if args.event_id is not None and (args.initialize or args.service_context or args.watch):
         raise ValueError("single event requires one product session")
     if args.service_context:

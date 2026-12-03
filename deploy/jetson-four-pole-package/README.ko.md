@@ -33,3 +33,4 @@ python3 -B install.py --node jetson-a --dest "$HOME/hitron-four-pole-jetson-01" 
 - 기존 `~/product-owner-current` 무결성 확인 후 새 폴더로 복사·교체·재봉인한다(기존 사본·서비스 무변경).
 - 설치 후 `kit/auto_pole.py --node <노드> --daemon --check-policy --policy-file ...`로 기동 경로·제품 무결성·16채널 6 FPS 정책을 자동 점검해 `POLICY_OK`를 확인한다.
 - 축약 관측 쓰기(`compact_observations.json` 또는 `CCTV_COMPACT_OBSERVATIONS=1`)는 모든 컨트롤러 노드에 본 패키지(혼합 읽기 포함)가 적용된 뒤 활성화한다.
+- 제어 평면 전용 `etcd` + 미니PC 직송 저장을 켤 때는 `install.py --control-plane-only`로 `application/config/control_plane_only.json`을 생성·봉인한다(`results/`·`sequences/`·`receive` 요청 키를 `etcd`에 쌓지 않고 활성 사건을 미니PC로 직송 확정).
