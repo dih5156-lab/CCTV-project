@@ -7,7 +7,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
-import test_minipc_linux_receiver as fixtures
+# tests 패키지 수집 시 형제 모듈을 찾도록 패키지 경로로 가져온다.
+from tests import test_minipc_linux_receiver as fixtures
 
 sender = fixtures.sender
 

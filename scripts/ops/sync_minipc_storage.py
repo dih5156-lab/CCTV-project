@@ -219,7 +219,8 @@ def _direct_receipt(edge, event_id, body_hash):
     }
 
 
-def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None, direct_outbox=False):
+def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None,
+                        direct_outbox=False, prioritize_recent=False):
     """유한 제품 세션의 수락된 사건만 원문·저장 영수증과 함께 읽는다."""
     if set(scope) != {"database", "node_id", "session_id", "camera_id"}:
         raise ValueError("product outbox scope requires database/node/session/camera")
@@ -255,8 +256,40 @@ def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None, 
                 session_activation_id, session_sequence_floor = srow[0], srow[1]
         # 한 번에 한 페이지만 순회하고 고정 상한에 닿으면 처음으로 돌아가 늦게 확정된 행도 수집한다.
         position = (cursor or {}).get("after_rowid", 0)
-        ceiling = (cursor or {}).get("sweep_end", 0) or connection.execute(
-            "SELECT coalesce(max(rowid),0) FROM node_outbox").fetchone()[0]
+        latest = connection.execute("SELECT coalesce(max(rowid),0) FROM node_outbox").fetchone()[0]
+        ceiling = (cursor or {}).get("sweep_end", 0) or latest
+        history_window = None
+        # 최근 512행의 미보관 승인·직송 대상 사건을 먼저 찾되 다음 회차는 기존 순회로 복귀해 과거·지연 승인도 회수한다.
+        if prioritize_recent and not (cursor or {}).get("history_due") and latest > min(position + 512, ceiling):
+            if direct_outbox and session_activation_id is not None and session_sequence_floor is not None:
+                candidates = connection.execute(
+                    "SELECT rowid,event_id FROM node_outbox WHERE rowid>? AND rowid<=? "
+                    "AND length(CAST(body AS BLOB))<=? AND json_extract(body,'$.kind')='event' "
+                    "AND json_extract(body,'$.edge.session_id')=? AND json_extract(body,'$.edge.node_id')=? "
+                    "AND json_extract(body,'$.edge.camera_id')=? "
+                    "AND ((state='committed' AND length(CAST(receipt AS BLOB))<=? "
+                    "AND json_extract(receipt,'$.decision')='accepted') "
+                    "OR (state='pending' AND json_extract(body,'$.edge.activation_id')=? "
+                    "AND typeof(json_extract(body,'$.edge.event_sequence'))='integer' "
+                    "AND json_extract(body,'$.edge.event_sequence')>?)) ORDER BY rowid",
+                    (latest - 512, latest, MAX_LOG, scope["session_id"], scope["node_id"], scope["camera_id"],
+                     MAX_LOG, session_activation_id, session_sequence_floor))
+            else:
+                candidates = connection.execute(
+                    "SELECT rowid,event_id FROM node_outbox WHERE rowid>? AND rowid<=? AND state='committed' "
+                    "AND length(CAST(receipt AS BLOB))<=? AND length(CAST(body AS BLOB))<=? "
+                    "AND json_extract(receipt,'$.decision')='accepted' AND json_extract(body,'$.kind')='event' "
+                    "AND json_extract(body,'$.edge.session_id')=? AND json_extract(body,'$.edge.node_id')=? "
+                    "AND json_extract(body,'$.edge.camera_id')=? ORDER BY rowid",
+                    (latest - 512, latest, MAX_LOG, MAX_LOG,
+                     scope["session_id"], scope["node_id"], scope["camera_id"]))
+            for recent_row, event_id in candidates:
+                archived = (ledger.execute("SELECT 1 FROM archived WHERE event_id=?", (event_id,)).fetchone()
+                            if ledger is not None else event_id in seen)
+                if not archived:
+                    history_window = position, ceiling
+                    position, ceiling = recent_row - 1, latest
+                    break
         # 보관한 원본의 소실도 PK로 순환 검사한다. 미전송 원장은 읽기 전용이다.
         audit = (cursor or {}).get("audit_offset", 0)
         if ledger is None:
@@ -356,11 +389,17 @@ def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None, 
     after = path.lstat()
     if (after.st_dev, after.st_ino) != (info.st_dev, info.st_ino):
         raise ValueError("product database changed during read")
-    return b"".join(data), {**identity, "seen": seen, "after_rowid": position,
-                             "sweep_end": ceiling, "audit_offset": next_audit}
+    following = {**identity, "seen": seen, "after_rowid": position,
+                 "sweep_end": ceiling, "audit_offset": next_audit}
+    # 최근 우선 전송을 수행한 회차에서는 이전 순회 위치를 보존하고 다음 회차에 과거 순회를 강제한다.
+    if history_window is not None:
+        following["after_rowid"], following["sweep_end"] = history_window
+        following["history_due"] = True
+    return b"".join(data), following
 
 
-def read_product_page(path, cursor, max_rows=100, *, scope, state_dir, direct_outbox=False):
+def read_product_page(path, cursor, max_rows=100, *, scope, state_dir,
+                      direct_outbox=False, prioritize_recent=False):
     # 원격 영수증을 확인한 커서만 로컬 원장으로 흡수한다. 미확인 묶음의 다음 커서는 재시도까지 pending에 남는다.
     ledger_file = state_dir / "archived.sqlite3"
     expected = cursor.get("ledger_id")
@@ -382,7 +421,8 @@ def read_product_page(path, cursor, max_rows=100, *, scope, state_dir, direct_ou
             if not old:
                 ledger.execute("INSERT INTO archived VALUES(?,?)", (event_id, sha))
         data, following = read_product_outbox(
-            path, cursor, max_rows, scope=scope, ledger=ledger, direct_outbox=direct_outbox
+            path, cursor, max_rows, scope=scope, ledger=ledger,
+            direct_outbox=direct_outbox, prioritize_recent=prioritize_recent
         )
         return data, {**following, "ledger_id": ledger_id}
 
@@ -516,6 +556,7 @@ def collect(config, state_dir, *, event_id=None):
                 scope=config["product_outbox"],
                 state_dir=state_dir,
                 direct_outbox=_default_direct_outbox(config),
+                prioritize_recent=True,
             )
         if event_id is None:
             data, following = reader(Path(source), state[name])
@@ -953,11 +994,18 @@ def sync_sessions(config, state_dir, database, node_id, *, closed_service=False)
                 # 종료 세션에 중앙 미확정 대기(pending)와 미전송 묶음이 모두 없을 때만 완료 표식을 남긴다.
                 if (result["status"] == "idle" and session_id != active_session
                         and session_id not in pending_sessions and not (folder / "pending").exists()):
-                    write_json(folder / "session-drained.json", {
-                        "session_id": session_id,
-                        "drained_at": time.time(),
-                        "database": str(database),
-                    })
+                    # 순회 위치 뒤에서 승인·직송 대상이 된 사건이 있으면 원장 대조가 끝날 때까지 마감을 미룬다.
+                    if needed is None:
+                        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+                            needed, _ = closed_service_work(db, state_dir, direct_outbox=direct_outbox)
+                    if session_id in needed:
+                        result = {"status": "waiting_for_storage_receipt"}
+                    else:
+                        write_json(folder / "session-drained.json", {
+                            "session_id": session_id,
+                            "drained_at": time.time(),
+                            "database": str(database),
+                        })
             outcomes.append({"session_id": session_id, **result})
         except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
             # 한 미니PC의 장애가 다른 세션을 막지 않으며 원문·pending은 다음 실행까지 남긴다.

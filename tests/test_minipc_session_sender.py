@@ -8,9 +8,9 @@ import sys
 import unittest
 from unittest.mock import patch
 
-import test_minipc_camera_routing as routing
-
+# tests 패키지 수집 시 형제 모듈을 찾도록 패키지 경로로 가져온다.
 from src.services.edge_result_context import EdgeResultContext
+from tests import test_minipc_camera_routing as routing
 
 sender = routing.sender
 
@@ -169,6 +169,108 @@ class SessionSenderTests(unittest.TestCase):
         final = self.step()
         self.assertEqual(final["skipped_drained"], 66)
         self.assertEqual(final["sessions"], [])
+
+    def test_new_receipt_precedes_history_and_restarts_without_loss(self):
+        # 최근 512행 우선 탐색 후 다음 회차에 과거 순회로 복귀해 지연·과거 승인까지 유실 없이 회수하는지 검증한다.
+        self.put("late", state="pending")
+        self.put("history")
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO node_outbox(event_id,body,sha256) VALUES (?,?,?)",
+                [(f"waiting-{i}", "{}", "x") for i in range(4096)],
+            )
+        self.put("recent")
+        folder = self.worker_state / self.scope["session_id"]
+        self.lose_ack = True
+        self.assertEqual(self.step()["status"], "retry_required")
+        pending = folder / "pending"
+        self.assertEqual(json.loads((pending / "detections.jsonl").read_bytes())["product_receipt"]["event_id"], "recent")
+        batch = sender.read_json(pending / "manifest.json")["batch_id"]
+        self.context.end()
+        self.lose_ack = False
+
+        def closeout():
+            return sender.sync_sessions(self.config, self.worker_state, self.database, "jetson-b", closed_service=True)
+
+        self.assertEqual(closeout()["sessions"][0]["batch_id"], batch)
+        self.put("newer")
+        self.assertEqual(closeout()["sessions"][0]["status"], "stored")
+        with sqlite3.connect(folder / "archived.sqlite3") as ledger:
+            self.assertEqual({r[0] for r in ledger.execute("SELECT event_id FROM storage_acks")}, {"recent", "history"})
+        with self.db:
+            self.db.execute("UPDATE node_outbox SET state='committed' WHERE event_id='late'")
+        for _ in range(15):
+            closeout()
+        with sqlite3.connect(folder / "archived.sqlite3") as ledger:
+            self.assertEqual(
+                {r[0] for r in ledger.execute("SELECT event_id FROM storage_acks")},
+                {"recent", "history", "late", "newer"},
+            )
+        self.assertEqual(self.uploads, 4)
+        self.assertFalse(closeout()["ledger_verified"])
+
+    def test_end_of_history_does_not_mark_late_acceptance_drained(self):
+        # 순회 위치 뒤의 늦은 승인 사건이 남아 있으면 session-drained.json으로 조기 마감하지 않는다.
+        self.put("late", state="pending")
+        self.put("observed", decision="observed", kind="observation")
+        self.step()
+        folder = self.worker_state / self.scope["session_id"]
+        cursor = sender.read_json(folder / "cursor.json")
+        cursor["detections"].update(after_rowid=1, sweep_end=2)
+        sender.write_json(folder / "cursor.json", cursor)
+        self.context.end()
+        with self.db:
+            self.db.execute("UPDATE node_outbox SET state='committed' WHERE event_id='late'")
+        self.assertEqual(self.step()["sessions"][0]["status"], "waiting_for_storage_receipt")
+        self.assertFalse((folder / "session-drained.json").exists())
+        self.assertEqual(self.step()["sessions"][0]["status"], "stored")
+        self.assertEqual(self.step()["sessions"][0]["status"], "idle")
+        self.assertTrue((folder / "session-drained.json").is_file())
+
+    def test_direct_outbox_prioritizes_recent_pending_and_returns_to_history(self):
+        # direct_outbox 모드에서 대량 과거 적체 뒤에 들어온 활성 pending 사건을 1회차에 먼저 저장하고 2회차에 과거를 회수한다.
+        act_id = "00000000-0000-4000-8000-0000000000aa"
+        self.context.activate(
+            self.scope["session_id"],
+            {"command_id": "act-direct-1", "expected_activation_id": None, "activation_id": act_id},
+        )
+        old_cap = self.context.capture(self.scope["session_id"])
+        self.context.enqueue({
+            "kind": "event",
+            "event": {"event_id": old_cap["event_id"], "camera_id": self.scope["camera_id"], "label": "person"},
+            "edge": old_cap["edge"],
+        })
+        with self.db:
+            self.db.executemany(
+                "INSERT INTO node_outbox(event_id,body,sha256,state) VALUES (?,?,?,?)",
+                [(f"obs-filler-{i}", json.dumps({"kind": "observation"}), "x", "rejected") for i in range(4096)],
+            )
+        recent_cap = self.context.capture(self.scope["session_id"])
+        self.context.enqueue({
+            "kind": "event",
+            "event": {"event_id": recent_cap["event_id"], "camera_id": self.scope["camera_id"], "label": "helmet"},
+            "edge": recent_cap["edge"],
+        })
+        direct_cfg = {**self.config, "direct_outbox": True}
+        folder = self.worker_state / self.scope["session_id"]
+
+        first = self.step(direct_cfg)
+        self.assertEqual(first["sessions"][0]["status"], "stored")
+        with sqlite3.connect(folder / "archived.sqlite3") as ledger:
+            self.assertEqual({r[0] for r in ledger.execute("SELECT event_id FROM storage_acks")}, {recent_cap["event_id"]})
+        self.assertTrue(sender.read_json(folder / "cursor.json")["detections"].get("history_due"))
+
+        # 2회차는 history_due로 과거 순회로 복귀해 old_cap을 회수·확정한다.
+        second = self.step(direct_cfg)
+        self.assertEqual(second["sessions"][0]["status"], "stored")
+        with sqlite3.connect(folder / "archived.sqlite3") as ledger:
+            self.assertEqual(
+                {r[0] for r in ledger.execute("SELECT event_id FROM storage_acks")},
+                {recent_cap["event_id"], old_cap["event_id"]},
+            )
+        states = dict(self.db.execute("SELECT event_id, state FROM node_outbox WHERE event_id IN (?,?)",
+                                      (old_cap["event_id"], recent_cap["event_id"])))
+        self.assertEqual(states, {old_cap["event_id"]: "committed", recent_cap["event_id"]: "committed"})
 
 
 if __name__ == "__main__":

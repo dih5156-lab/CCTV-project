@@ -26,12 +26,19 @@ SENDER_SPEC = importlib.util.spec_from_file_location(
 )
 sender = importlib.util.module_from_spec(SENDER_SPEC)
 SENDER_SPEC.loader.exec_module(sender)
+# archive_api가 같은 디렉터리의 node_status를 가져오므로 단독 수집 시에도 경로를 임시로 연다.
+DEPLOY_DIR = str(Path(__file__).parents[1] / "deploy/minipc-storage")
 API_SPEC = importlib.util.spec_from_file_location(
     "archive_receiver_test", Path(__file__).parents[1] / "deploy/minipc-storage/archive_api.py"
 )
 archive_api = importlib.util.module_from_spec(API_SPEC)
-with patch.dict(sys.modules, {"receive": receiver}):
-    API_SPEC.loader.exec_module(archive_api)
+sys.path.insert(0, DEPLOY_DIR)
+try:
+    with patch.dict(sys.modules, {"receive": receiver}):
+        API_SPEC.loader.exec_module(archive_api)
+finally:
+    if DEPLOY_DIR in sys.path:
+        sys.path.remove(DEPLOY_DIR)
 
 
 class LinuxReceiverTests(unittest.TestCase):
