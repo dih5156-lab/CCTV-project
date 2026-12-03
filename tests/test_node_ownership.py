@@ -7,9 +7,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+# tests 패키지 수집 시 형제 모듈을 찾도록 패키지 경로로 가져온다.
+from tests import test_node_status as node_tests
+
 sys.path.insert(0, str(Path(__file__).parents[1] / "deploy/minipc-storage"))
 import archive_api as api
-import test_node_status as node_tests
 from node_status import project_nodes, project_ownership
 
 

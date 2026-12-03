@@ -32,12 +32,19 @@ def test_bundle_contains_only_manifested_sources_and_no_database_or_credentials(
             part in {"private", "state", "client", ".env"} for part in Path(name).parts
         )
         assert not name.endswith((".key", ".db"))
+    # -E로 PYTHONPATH를 차단하면서 user site-packages(uvicorn 등)는 허용해 저장소 외부 번들 단독 import를 검증한다.
     subprocess.run(
         [
             sys.executable,
-            "-I",
+            "-E",
             "-c",
-            "import sys; sys.path.insert(0, '.'); import receiver; import init_poc; import src.protocols.monitoring_local",
+            (
+                "import sys; "
+                f"repo = {str(ROOT)!r}; "
+                "sys.path = [p for p in sys.path if p and not p.startswith(repo)]; "
+                "sys.path.insert(0, '.'); "
+                "import receiver; import init_poc; import src.protocols.monitoring_local"
+            ),
         ],
         cwd=root,
         check=True,

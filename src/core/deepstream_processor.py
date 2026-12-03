@@ -923,7 +923,7 @@ class DeepStreamProcessor(BaseProcessor):
         reset_context = worker.reset_camera(camera_id) if worker is not None else nullcontext()
         with reset_context:
             # 재연결 전의 계산을 새 프레임에 재사용하지 않는다. 다른 채널은 필요하면 다시 계산한다.
-            with self._primary_detection_lock:
+            with self._get_primary_detection_lock():
                 self._primary_detection_cache.clear()
             self.track_manager.remove_camera(camera_id)
             self.violation_filter.purge(camera_id)
@@ -988,7 +988,7 @@ class DeepStreamProcessor(BaseProcessor):
         if self.running:
             return
 
-        with self._primary_detection_lock:
+        with self._get_primary_detection_lock():
             self._primary_detection_cache.clear()
         self.running = True
         self.stop_event.clear()
@@ -1053,7 +1053,7 @@ class DeepStreamProcessor(BaseProcessor):
         if falldata_aux is not None:
             falldata_aux.close()
         self._pipeline = None
-        with self._primary_detection_lock:
+        with self._get_primary_detection_lock():
             self._primary_detection_cache.clear()
         self.event_publisher.disconnect()
         logger.info("DeepStreamProcessor 중지됨")
@@ -2232,9 +2232,19 @@ class DeepStreamProcessor(BaseProcessor):
                 int(frame_meta.buf_pts), tensor_gie_id(tensor_meta, self._pose_gie_id))
 
 
+    def _get_primary_detection_lock(self) -> Any:
+        """__new__ 기반 경량 테스트에서도 캐시 락과 딕셔너리를 지연 초기화해 안전하게 반환한다."""
+        lock = getattr(self, "_primary_detection_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._primary_detection_lock = lock
+        if not hasattr(self, "_primary_detection_cache"):
+            self._primary_detection_cache = {}
+        return lock
+
     def _consume_primary_detections(self, tensor_meta: Any, frame_meta: Any) -> List[Dict[str, Any]]:
         key = self._primary_detection_key(tensor_meta, frame_meta)
-        with self._primary_detection_lock:
+        with self._get_primary_detection_lock():
             cached = self._primary_detection_cache.pop(key, None)
         if cached is not None:
             self._increment_stat("primary_postprocess_reused")
@@ -2261,7 +2271,7 @@ class DeepStreamProcessor(BaseProcessor):
                     # tracker/SGIE 뒤에서도 같은 텐서를 다시 해석하므로 계산한 Python 결과만 잠시 보관한다.
                     key = self._primary_detection_key(tensor_meta, frame_meta)
                     if key is not None:
-                        with self._primary_detection_lock:
+                        with self._get_primary_detection_lock():
                             self._primary_detection_cache[key] = detections
                             while len(self._primary_detection_cache) > 64:
                                 self._primary_detection_cache.pop(next(iter(self._primary_detection_cache)))

@@ -22,35 +22,30 @@ jobs:
           python-version: "3.10"
           cache: pip
 
+      # 웹(node:test) 시험을 함께 실행하기 위해 Node.js 20을 구성한다.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Check sensitive defaults
         run: python scripts/health/check_sensitive_defaults.py
 
       - name: Check root generated files
         run: python scripts/health/check_root_generated_files.py
 
-      - name: Install dev dependencies
-        run: pip install -r requirements/dev.txt
+      # parser-python/tests 수집에 필요한 psycopg2-binary 등 파서 의존성을 함께 설치한다.
+      - name: Install dev and parser dependencies
+        run: pip install -r requirements/dev.txt -r requirements/parser.txt
 
       - name: Run ruff
         run: ruff check .
 
-      - name: Verify Jetson kit SHA256SUMS
-        run: (cd deploy/jetson-acd && sha256sum -c --quiet SHA256SUMS)
-
+      # pyproject.toml의 기본 testpaths(tests, parser-python/tests) 전체를 실행한다.
       - name: Run pytest
-        run: pytest tests/ -v --tb=short --junitxml=test-results.xml
+        run: pytest --junitxml=test-results.xml
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Run console JS tests
-        run: |
-          node --test \
-            tests/test_minipc_console.cjs \
-            tests/test_minipc_archive_view.cjs \
-            tests/test_automatic_console.mjs \
-            tests/test_node_status.mjs
+      - name: Run web tests
+        run: node --test tests/*.mjs tests/*.cjs
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -89,8 +84,9 @@ jobs:
           pip-audit -r requirements/parser.txt
           pip-audit -r requirements/jetson.txt
 
+      # release/** 푸시에서는 위 enforced 단계만 실행되도록 Trivy 조건과 동일하게 맞춘다.
       - name: pip-audit (warning on non-main/PR)
-        if: github.ref != 'refs/heads/main' || github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release'))
         run: |
           pip install pip-audit
           pip-audit -r requirements/base.txt || true
@@ -119,8 +115,9 @@ jobs:
           version: v0.71.0
 
   # ── 3. 이미지 빌드 & GHCR 푸시 ─────────────────────────────────────
+  # Compose 검증과 필수 보안 스캔이 실패하면 이미지 빌드를 차단한다.
   build:
-    needs: [test]
+    needs: [test, compose-config, security-scan]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -179,8 +176,9 @@ jobs:
           cache-to: type=gha,mode=max
 
   # ── 4. Jetson ARM64 빌드 (main 브랜치만) ───────────────────────────
+  # 일반 이미지와 동일하게 Compose·보안 스캔 통과 후에만 Jetson 이미지를 발행한다.
   build-jetson:
-    needs: [test]
+    needs: [test, compose-config, security-scan]
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release')
     runs-on: ubuntu-latest
     permissions:

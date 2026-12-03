@@ -3,6 +3,7 @@ from src.edgex.dabit_device_service import DabitCommandResult
 
 
 def test_dabit_service_contract_result_shape():
+    # DabitCommandResult에 추가된 완료·유휴 상태 필드를 포함해 계약 필드를 검증한다.
     result = DabitCommandResult("cmd-1", "signboard-01", "acknowledged")
     assert result.__dict__ == {
         "command_id": "cmd-1",
@@ -11,6 +12,9 @@ def test_dabit_service_contract_result_shape():
         "error_code": None,
         "event_id": "",
         "request_id": "cmd-1",
+        "execution_completed": False,
+        "resource_idle": False,
+        "completion_evidence": None,
     }
 
 
