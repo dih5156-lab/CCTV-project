@@ -4,10 +4,12 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
-import onnx
-import onnxruntime as ort
 import pytest
 import torch
+
+# ONNX 내보내기/추론 검증은 선택 의존성이므로 미설치 환경에서는 수집 중단 대신 건너뛴다.
+onnx = pytest.importorskip("onnx")
+ort = pytest.importorskip("onnxruntime")
 
 
 class PoseWithAuxiliaryOutputs(torch.nn.Module):

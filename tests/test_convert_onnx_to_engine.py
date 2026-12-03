@@ -5,11 +5,13 @@ import json
 import subprocess
 from pathlib import Path
 
-import onnx
 import pytest
-from onnx import TensorProto, helper
 
-from scripts.convert import convert_onnx_to_engine as converter
+# ONNX 변환 도구는 선택 의존성이므로 미설치 환경에서는 수집 중단 대신 건너뛴다.
+onnx = pytest.importorskip("onnx")
+from onnx import TensorProto, helper  # noqa: E402
+
+from scripts.convert import convert_onnx_to_engine as converter  # noqa: E402
 
 
 @pytest.fixture

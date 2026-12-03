@@ -82,6 +82,13 @@ def test_build_dataset_preserves_explicit_manifest_split():
 
 def test_rethinking_loader_accepts_generated_namespace_dataset(tmp_path):
     project_root = Path(__file__).resolve().parents[1]
+    repo_dir = project_root / "Rethinking_of_PAR"
+    venv_python = project_root / ".venv/bin/python"
+    # 외부 학습 저장소와 전용 .venv가 없는 클린 체크아웃·CI 환경에서는 통합 로더 호출을 건너뛴다.
+    if not repo_dir.is_dir() or not venv_python.is_file():
+        import pytest
+
+        pytest.skip("Rethinking_of_PAR checkout or .venv unavailable")
     data_root = tmp_path / "data"
     image_root = tmp_path / "images"
     image_root.mkdir()

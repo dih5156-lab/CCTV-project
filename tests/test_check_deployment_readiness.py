@@ -103,5 +103,12 @@ def test_ci_checks_skip_environment_specific_runtime_checks():
     names = {check.name for check in check_deployment_readiness.CI_CHECKS}
     assert "docker compose jetson config" in names
     assert "model manifest artifacts" not in names
+    assert "camera output mapping" not in names
     assert "compose runtime assumptions" not in names
     assert "runner action bridge entrypoint" not in names
+    gie_checks = [check for check in check_deployment_readiness.CI_CHECKS if check.name == "crop-Pose GIE registry"]
+    assert len(gie_checks) == 1
+    assert "--skip-models" in gie_checks[0].command
+    layout_checks = [check for check in check_deployment_readiness.CI_CHECKS if check.name == "model directory layout"]
+    assert len(layout_checks) == 1
+    assert "--skip-artifacts" in layout_checks[0].command

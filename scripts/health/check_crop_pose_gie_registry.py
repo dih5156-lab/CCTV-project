@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 from pathlib import Path
+from typing import Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
 EXPECTED = {
@@ -20,7 +22,19 @@ def _property(text: str, name: str) -> str | None:
     return match.group(1) if match else None
 
 
-def main() -> int:
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    # CI처럼 .gitignore 대상 TensorRT 엔진 파일이 없는 환경에서는 설정 파일 일관성만 검증한다.
+    parser.add_argument(
+        "--skip-models",
+        action="store_true",
+        help="로컬 .engine 바이너리 존재 확인을 생략하고 GIE 설정 일관성만 검증한다.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
     errors: list[str] = []
     checks: list[dict[str, object]] = []
     for gie_id, (config_relative, model_relative, parent_id) in EXPECTED.items():
@@ -42,7 +56,7 @@ def main() -> int:
         checks.append(row)
         if not config_path.is_file():
             errors.append(f"missing config: {config_relative}")
-        if not model_path.is_file():
+        if not args.skip_models and not model_path.is_file():
             errors.append(f"missing model: {model_relative}")
         if actual_id != str(gie_id):
             errors.append(f"{config_relative}: gie-unique-id={actual_id!r}, expected {gie_id}")
