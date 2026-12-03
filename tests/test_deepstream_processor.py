@@ -2864,7 +2864,9 @@ def test_native_stream_reset_only_resets_identified_camera(monkeypatch, source_i
         event_type == 103454 and (not valid or source_id == 99))
 
 
-def test_reset_camera_tracking_state_preserves_other_camera_and_registration(mock_config):
+def test_reset_camera_tracking_state_preserves_other_camera_and_registration(mock_config, monkeypatch):
+    # 추적 상태 초기화는 순수 파이썬 상태만 검증하므로 pyds 없는 CI에서도 실행되도록 플래그를 모킹한다.
+    monkeypatch.setattr(deepstream_processor, "DEEPSTREAM_AVAILABLE", True)
     proc = DeepStreamProcessor(mock_config)
     proc.add_camera("cam1", "rtsp://test/one")
     proc.add_camera("cam2", "rtsp://test/two")
@@ -2899,7 +2901,9 @@ def test_missing_camera_frame_never_uses_another_cameras_preview():
     assert proc.get_camera_frame("cam1") == [[1]]
 
 
-def test_reset_invalidates_only_target_camera_preview(mock_config):
+def test_reset_invalidates_only_target_camera_preview(mock_config, monkeypatch):
+    # 미리보기 캐시 무효화는 GStreamer/pyds 없이도 검증 가능하다.
+    monkeypatch.setattr(deepstream_processor, "DEEPSTREAM_AVAILABLE", True)
     proc = DeepStreamProcessor(mock_config)
     proc._preview_store.put_frame("cam1", [[1]], now_monotonic=1.)
     proc._preview_store.put_frame("cam2", [[2]], now_monotonic=2.)

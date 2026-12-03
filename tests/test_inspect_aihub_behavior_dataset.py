@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import zipfile
 
@@ -126,6 +127,9 @@ def test_rejects_archive_path_escape(tmp_path, name):
 
 @pytest.mark.parametrize("case", ["resolution", "nominal_frames", "out_of_bounds", "location"])
 def test_reads_real_video_and_separates_timing_uncertainty(tmp_path, case):
+    # ffmpeg/ffprobe 시스템 바이너리가 없는 CI·최소 실행 환경에서는 실제 영상 생성 검사를 건너뛴다.
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg/ffprobe binary unavailable")
     video = tmp_path / "video.mp4"
     rate = "30" if case == "out_of_bounds" else "30000/1001"
     subprocess.run(
@@ -198,6 +202,9 @@ def test_corrupt_zip_payload_is_quarantined(tmp_path):
 
 
 def test_invalid_media_is_quarantined_even_when_zip_crc_passes(tmp_path):
+    # ffprobe 바이너리가 없는 환경에서는 CalledProcessError 대신 FileNotFoundError가 발생하므로 건너뛴다.
+    if not shutil.which("ffprobe"):
+        pytest.skip("ffprobe binary unavailable")
     archive = tmp_path / "source.zip"
     with zipfile.ZipFile(archive, "w") as source:
         source.writestr("10-4_cam01_fight03.xml", label())
