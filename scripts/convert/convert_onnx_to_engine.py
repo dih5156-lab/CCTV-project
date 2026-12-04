@@ -28,6 +28,13 @@ def parse_shape(value: str) -> tuple[int, ...]:
     return dimensions
 
 
+def positive_count(value: str) -> int:
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("측정 반복 횟수는 1 이상이어야 합니다.")
+    return count
+
+
 def has_external_data(message) -> bool:
     # 단일 ONNX 해시로 별도 가중치 파일까지 보증할 수 없으므로 중첩 그래프도 거부한다.
     if message.DESCRIPTOR.full_name == "onnx.TensorProto":
@@ -84,10 +91,13 @@ def build_trtexec_command(args, engine_path: Path, help_text: str | None = None)
             f"--optShapes={args.input_name}:{args.opt_shape}",
             f"--maxShapes={args.input_name}:{args.max_shape}",
         ])
-    command.extend(["--memPoolSize=workspace:1024", "--avgTiming=1"])
+    command.extend(["--memPoolSize=workspace:1024", f"--avgTiming={args.avg_timing}"])
     # JetPack 5의 TRT 8.5는 buildOnly를 사용하며 builderOptimizationLevel이 없다.
     if help_text is None or "--builderOptimizationLevel" in help_text:
-        command.append("--builderOptimizationLevel=0")
+        command.append(f"--builderOptimizationLevel={args.builder_optimization_level}")
+    elif args.builder_optimization_level:
+        # 다른 조건으로 생성된 엔진을 검증된 후보로 오인하지 않게 한다.
+        raise ValueError("설치된 trtexec가 요청한 builderOptimizationLevel을 지원하지 않습니다.")
     if help_text is None or "--skipInference" in help_text:
         command.append("--skipInference")
     elif "--buildOnly" in help_text:
@@ -128,6 +138,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-shape", required=True)
     parser.add_argument("--opt-shape", required=True)
     parser.add_argument("--max-shape", required=True)
+    parser.add_argument("--builder-optimization-level", type=int, choices=range(6), default=0,
+                        help="TensorRT 전술 탐색 수준. 기존 빌드는 0, 검증한 4채널 헬멧 후보는 3")
+    parser.add_argument("--avg-timing", type=positive_count, default=1,
+                        help="전술 선택에 사용할 측정 반복 횟수. 기존 빌드는 1, 헬멧 후보는 3")
     parser.add_argument("--trtexec", default=os.environ.get("TRTEXEC"))
     parser.add_argument("--build", action="store_true", help="대상 Jetson에서 실제 생성; 기본은 검증/명령 출력만")
     args = parser.parse_args(argv)

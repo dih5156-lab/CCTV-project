@@ -44,6 +44,26 @@ def test_dry_run_validates_without_sdk_or_output(conversion, monkeypatch, capsys
     assert not target.parent.exists()
 
 
+def test_alternate_build_tactics_are_recorded_and_require_sdk_support(conversion, monkeypatch, capsys):
+    _, target, arguments = conversion
+    arguments.extend(["--builder-optimization-level", "3", "--avg-timing", "3"])
+    assert converter.main(arguments) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert "--avgTiming=3" in result["command"] and "--builderOptimizationLevel=3" in result["command"]
+    arguments[arguments.index("--trtexec") + 1] = "/bin/true"
+    monkeypatch.setattr(converter.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, stdout="--buildOnly --avgTiming"))
+    assert converter.main(arguments + ["--build"]) == 1
+    assert not target.parent.exists()
+
+
+@pytest.mark.parametrize("flag,value", [("--avg-timing", "0"), ("--builder-optimization-level", "6")])
+def test_invalid_tactic_options_create_no_engine(conversion, flag, value):
+    _, target, args = conversion
+    with pytest.raises(SystemExit):
+        converter.main(args + [flag, value])
+    assert not target.parent.exists()
+
+
 @pytest.mark.parametrize("flag,value", [
     ("--sha256", "0" * 64), ("--input-name", "images"),
     ("--min-shape", "0x3x960x960"), ("--min-shape", "1x3x960"),
