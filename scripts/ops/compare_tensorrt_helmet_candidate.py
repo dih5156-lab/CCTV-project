@@ -86,9 +86,9 @@ def compare(args):
             merge_counts(candidate_counts, match_detections(candidate, truth, 0.5))
             merge_counts(paired_counts, match_detections(candidate, reference, 0.5))
         details = [model["details"] for model in models]
-    # 클래스별 총계가 우연히 같아도 다른 이미지에서 빠지거나 추가한 객체를 통과시키지 않는다.
+    # 두 엔진이 같은 오검출만 낸 경우와 이미지별 누락·추가가 서로 상쇄된 경우를 모두 거른다.
     passed = (reference_counts == candidate_counts and all(
-        paired_counts.get(label, {}).get("tp", 0) > 0 and
+        candidate_counts.get(label, {}).get("tp", 0) > 0 and paired_counts.get(label, {}).get("tp", 0) > 0 and
         paired_counts[label]["fp"] == paired_counts[label]["fn"] == 0
         for label in LABELS
     ))

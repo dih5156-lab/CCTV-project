@@ -13,10 +13,12 @@ from scripts.ops import compare_tensorrt_helmet_candidate as check
 from scripts.ops.evaluate_detection import Box
 
 
-@pytest.mark.parametrize("missing,expected", [(False, True), (True, False)])
-def test_paired_comparison_checks_both_classes_without_returning_detections(monkeypatch, missing, expected):
+@pytest.mark.parametrize("missing,correct_truth,expected", [(False, True, True), (True, True, False), (False, False, False)])
+def test_paired_comparison_checks_both_classes_without_returning_detections(monkeypatch, missing, correct_truth, expected):
     frame = np.zeros((320, 320, 3), np.uint8)
     truth = [Box("helmet", (80, 80, 120, 120)), Box("head", (180, 180, 220, 220))]
+    if not correct_truth:
+        truth = [Box(label, (0, 0, 20, 20)) for label in check.LABELS]
     monkeypatch.setattr(check, "sealed_inputs", lambda *_: [(frame, truth)] * 100)
     baseline = np.zeros((1, 6, 2100), dtype=np.float32)
     baseline[0, :, 0] = [100, 100, 40, 40, .95, .01]
