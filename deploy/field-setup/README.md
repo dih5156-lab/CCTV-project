@@ -19,7 +19,15 @@ cd ~/field-setup
 pole=a
 python3 -B field_setup.py show --env site.env
 python3 -B field_setup.py install-jetson --env site.env --pole "$pole" --check-ports
-python3 -B ~/four-pole-current/kit/prepare_runtime.py --node "jetson-$pole" --site-dir "$HOME/poc-site-$pole-01"
+```
+
+같은 장비에서 압축을 푼 Jetson 패키지의 `README.ko.md` 중 ‘장비별 헬멧 엔진 생성과 적용’ 절을 따른다. 검증한 새 엔진의 절대경로를 `NEW_HELMET_ENGINE`, 검증 결과에 기록한 SHA-256을 `NEW_HELMET_SHA256`에 넣는다. 기존 운영 설정을 보존하도록 준비 도구는 새 설정을 한 번만 생성한다. 아래 명령은 앞서 `pole`을 지정한 같은 셸에서 실행한다.
+
+```bash
+python3 -B ~/four-pole-current/kit/prepare_runtime.py --node "jetson-$pole" \
+  --site-dir "$HOME/poc-site-$pole-01" \
+  --helmet-engine "${NEW_HELMET_ENGINE:?검증한 이 장비의 엔진 절대경로가 필요합니다}" \
+  --helmet-engine-sha256 "${NEW_HELMET_SHA256:?검증 결과의 엔진 SHA-256이 필요합니다}"
 python3 -B ~/four-pole-current/kit/vendor/node.py probe --node "jetson-$pole" > "$HOME/jetson-$pole.json"
 ```
 
