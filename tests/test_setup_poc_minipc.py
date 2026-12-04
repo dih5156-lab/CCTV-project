@@ -89,6 +89,39 @@ def test_broken_live_config_and_missing_media_fail_before_writes(tmp_path, monke
     assert not (tmp_path / "CCTV-Storage").exists()
 
 
+@pytest.mark.parametrize("camera_inputs", [False, True])
+def test_service_activation_is_single_pass_and_does_not_start_unspecified_media(monkeypatch, camera_inputs):
+    mod = _load_setup_module()
+    commands = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda args, check: commands.append(args[2:]))
+    included = mod._apply_user_units(camera_inputs)
+    services = ["cctv-minipc-console.service", "cctv-minipc-tls-proxy.service"]
+    if camera_inputs:
+        services.append("cctv-minipc-mediamtx.service")
+    assert commands == [["daemon-reload"], ["enable", *services, "cctv-minipc-prune.timer"],
+                        ["restart", *services], ["start", "cctv-minipc-prune.timer"]]
+    assert included == [*services, "cctv-minipc-prune.timer"]
+
+
+def test_console_env_keeps_custom_roots_token_role_and_optional_settings():
+    mod = _load_setup_module()
+    previous = "# test\nARCHIVE_ROOT=/field/mount\nexport ARCHIVE_TOKEN='example'\nARCHIVE_AUTO_SESSION_CIDRS=127.0.0.1/32\n"
+    defaults = {"ARCHIVE_ROOT": "/home/test", "ARCHIVE_TOKEN_FILE": "/home/test/unused", "ARCHIVE_PORT": "8090"}
+    text, keys = mod._merge_console_env(previous, defaults, {"ARCHIVE_AUTO_SESSION_CIDRS": ""})
+    assert "ARCHIVE_ROOT=/field/mount" in text and "ARCHIVE_TOKEN='example'" in text
+    assert keys == {"ARCHIVE_ROOT", "ARCHIVE_TOKEN", "ARCHIVE_PORT"}
+    with pytest.raises(ValueError):
+        mod._merge_console_env("ARCHIVE_PORT=1\nARCHIVE_PORT=2", defaults, {})
+
+
+def test_tls_reissues_for_a_prefix_of_previous_ip(tmp_path):
+    mod = _load_setup_module()
+    cert, key = tmp_path / "cert", tmp_path / "key"
+    assert mod._ensure_tls_cert(cert, key, "192.168.0.110")
+    assert mod._ensure_tls_cert(cert, key, "192.168.0.11")
+    assert not mod._ensure_tls_cert(cert, key, "192.168.0.11")
+
+
 def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     """실제 four-pole-minipc-release-20261130 번들이 있을 때 격리 HOME에서 전체 원클릭 설치와 단독 콘솔 HTTP 200을 검증한다."""
     rel = Path(
@@ -169,11 +202,28 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     subprocess.run(retry, env=env, capture_output=True, check=True)
     assert json.loads((secrets / "live-config.json").read_text())["cameras"] == live
     assert "test-only@" in active.read_text() and dropin.exists()
+    old_rotation = dropin.read_bytes()
+    # 기존 계정을 다시 요청하지 않아도 인증·우회·사용자 정책 경로는 남아야 한다.
+    envfile = secrets / "console.env"
+    envfile.write_text(envfile.read_text() + "ARCHIVE_NODES_CONFIG=/etc/test-nodes.json\n"
+                       "ARCHIVE_AUTOMATIC_CONFIG=/etc/test-automatic.json\n")
+    without_policy = [arg for arg in retry if arg not in {"--auto-session-cidr", "192.168.0.0/24"}]
+    result = json.loads(subprocess.check_output(without_policy, env=env, text=True))
+    assert result["nodes_configured"]
+    assert "ARCHIVE_AUTO_SESSION_CIDRS=192.168.0.0/24" in envfile.read_text()
+    assert "ARCHIVE_NODES_CONFIG=/etc/test-nodes.json" in envfile.read_text()
+    assert "ARCHIVE_AUTOMATIC_CONFIG=/etc/test-automatic.json" in envfile.read_text()
+
     # 예전 UI를 사용한 이 격리 설치에서는 전용 4분할 경로를 해제한 기존 형식도 확인한다.
     private_inputs.write_text(json.dumps({"sources": detail}))
     subprocess.run(cmd, env=env, capture_output=True, check=True)
     assert all("grid_webrtc_path" not in cam for cam in json.loads((secrets / "live-config.json").read_text())["cameras"])
     assert "b-4-grid:" not in active.read_text()
+    assert dropin.read_bytes() == old_rotation
+    assert json.loads((secrets / "live-config.json").read_text())["cameras"][-1]["raw_webrtc_path"] == "/webrtc/b-4_raw/"
+    private_inputs.write_text(json.dumps({"sources": detail, "rotate_180": []}))
+    subprocess.run(cmd, env=env, capture_output=True, check=True)
+    assert legacy.read_text().endswith('b-2"\n')
     assert dropin.read_text() == '[Service]\nEnvironment="CCTV_VIEW_ROTATE_180_CAMERAS="\n'
 
     # TLS 인증서에 현장 IP(192.168.0.22)가 SAN으로 들어갔는지 확인한다.
@@ -202,8 +252,30 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     proxy_text = (unit_dir / "cctv-minipc-tls-proxy.service").read_text(encoding="utf-8")
     assert "--webrtc-upstream-host 127.0.0.1 --webrtc-upstream-port 18889" in proxy_text
 
+    # 이 11월 구버전 웹은 원본 영상 옵션 도입 전이다. 운영 옵션 보존은 위에서 검증하고
+    # 과거 웹 자체의 HTTP 검사에서만 그 버전이 읽을 수 있는 카메라 목록을 사용한다.
+    historical = json.loads((secrets / "live-config.json").read_text())
+    for camera in historical["cameras"]:
+        camera.pop("raw_webrtc_path", None)
+    (secrets / "live-config.json").write_text(json.dumps(historical))
+
     # 다른 시험의 모듈 캐시가 설치본을 가리지 않도록 별도 인터프리터에서 콘솔을 확인한다.
     subprocess.run([sys.executable, "-I", "-B", __file__, str(fake_home)], env=env, check=True)
+
+    # 주 제어기 토큰만 교체하는 날에도 현장에서 이미 등록한 대체 제어기 경로는 보존한다.
+    auto_token = tmp_path / "automatic.token"
+    auto_token.write_text("a" * 40)
+    fallback = [{"backend_origin": "https://backup.invalid", "backend_token_file": "/field/backup.token"}]
+    for filename in ("nodes-config.json", "automatic-config.json"):
+        path = secrets / filename
+        path.write_text(json.dumps({"fallback_backends": fallback}))
+        path.chmod(0o600)
+    credentials = ["--jetson-ca", str(ca_src), "--jetson-reader-token", str(tok_src), "--jetson-auto-token", str(auto_token)]
+    subprocess.run([*retry, *credentials], env=env, capture_output=True, check=True)
+    for filename in ("nodes-config.json", "automatic-config.json"):
+        persisted = json.loads((secrets / filename).read_text())
+        assert persisted["fallback_backends"] == fallback
+        assert persisted["backend_origin"] == "https://192.168.0.12:18443"
 
 
 def check_installed_console(fake_home):

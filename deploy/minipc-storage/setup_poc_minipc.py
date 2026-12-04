@@ -72,7 +72,7 @@ def _ensure_tls_cert(cert_file: Path, key_file: Path, minipc_ip: str) -> bool:
             capture_output=True,
             text=True,
         )
-        if probe.returncode == 0 and f"IP Address:{minipc_ip}" in probe.stdout:
+        if probe.returncode == 0 and re.search(rf"IP Address:{re.escape(minipc_ip)}(?![0-9.])", probe.stdout):
             return False
 
     subprocess.run(
@@ -167,7 +167,7 @@ def _parse_rtsp_args(raw_list: list[str] | None, pole: str) -> dict[str, str]:
     return parsed
 
 
-def _read_private_json(path: Path):
+def _read_private_text(path: Path) -> str:
     """권한과 형식을 검사하되, 오류에는 비공개 설정값을 포함하지 않는다."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, encoding="utf-8") as stream:
@@ -175,12 +175,19 @@ def _read_private_json(path: Path):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("카메라 입력은 설치 계정 소유의 비공개 일반 파일이어야 합니다 (0600)")
         try:
-            return json.load(stream)
-        except (UnicodeError, json.JSONDecodeError):
-            raise ValueError("비공개 설정은 올바른 UTF-8 JSON이어야 합니다") from None
+            return stream.read()
+        except UnicodeError:
+            raise ValueError("비공개 설정은 올바른 UTF-8이어야 합니다") from None
 
 
-def _read_camera_inputs(path: Path, pole: str) -> tuple[dict[str, str], list[str]]:
+def _read_private_json(path: Path):
+    try:
+        return json.loads(_read_private_text(path))
+    except json.JSONDecodeError:
+        raise ValueError("비공개 설정은 올바른 JSON이어야 합니다") from None
+
+
+def _read_camera_inputs(path: Path, pole: str) -> tuple[dict[str, str], list[str] | None]:
     """장비 계정 전용 파일에서만 카메라 4대의 주소와 설치 방향을 읽는다."""
     config = _read_private_json(path)
     if not isinstance(config, dict) or set(config) - {"sources", "grid_sources", "rotate_180"}:
@@ -199,7 +206,53 @@ def _read_camera_inputs(path: Path, pole: str) -> tuple[dict[str, str], list[str
     grid_urls = _parse_rtsp_args([f"{key}={value}" for key, value in grids.items()], pole)
     urls.update({f"{key}-grid": value for key, value in grid_urls.items()})
     # 같은 센서의 상세·4분할 영상은 설치 방향이 같으므로 두 실제 플레이어에 함께 적용한다.
+    if "rotate_180" not in config:
+        return urls, None
     return urls, sorted(set(rotate) | {f"{key}-grid" for key in rotate if key in grids})
+
+
+def _merge_console_env(previous: str, defaults: dict[str, str], changes: dict[str, str]) -> tuple[str, set[str]]:
+    """제자리 갱신 시 운영 장비의 저장·인증·제어 경로는 보존하고 명시된 항목만 바꾼다."""
+    lines = []
+    existing = set()
+    for line in previous.splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            lines.append(line)
+            continue
+        key, sep, _ = entry.removeprefix("export ").partition("=")
+        key = key.strip()
+        if not sep or not re.fullmatch(r"ARCHIVE_[A-Z0-9_]+", key) or key in existing:
+            raise ValueError("기존 console.env 형식을 확인하세요. 기존 설정을 보존합니다")
+        existing.add(key)
+        if key not in changes:
+            lines.append(line)
+    for key, value in defaults.items():
+        if key not in existing and key not in changes and not (key == "ARCHIVE_TOKEN_FILE" and "ARCHIVE_TOKEN" in existing):
+            lines.append(f"{key}={value}")
+            existing.add(key)
+    for key, value in changes.items():
+        if value:
+            lines.append(f"{key}={value}")
+            existing.add(key)
+        else:
+            existing.discard(key)
+    return "\n".join(lines) + "\n", existing
+
+
+def _apply_user_units(configure_media: bool) -> list[str]:
+    """콘솔과 TLS는 현재 릴리스를 다시 읽고, 영상 입력을 생략하면 중계기의 가동 상태는 유지한다."""
+    services = ["cctv-minipc-console.service", "cctv-minipc-tls-proxy.service"]
+    if configure_media:
+        services.append("cctv-minipc-mediamtx.service")
+    timer = "cctv-minipc-prune.timer"
+    systemctl = ["systemctl", "--user"]
+    subprocess.run([*systemctl, "daemon-reload"], check=True)
+    subprocess.run([*systemctl, "enable", *services, timer], check=True)
+    # restart는 미기동 서비스도 한 번 시작하므로 enable --now 후 재기동하는 중복을 피한다.
+    subprocess.run([*systemctl, "restart", *services], check=True)
+    subprocess.run([*systemctl, "start", timer], check=True)
+    return [*services, timer]
 
 
 def setup_minipc(
@@ -242,18 +295,39 @@ def setup_minipc(
         rtsp_map, rotated = _read_camera_inputs(camera_inputs, pole)
 
     mediamtx_src = bundle_root / "mediamtx-amd64" / "mediamtx"
-    if camera_inputs is not None and not mediamtx_src.is_file():
+    if rtsp_map and not mediamtx_src.is_file():
         raise ValueError("카메라 설치에 필요한 오프라인 MediaMTX 실행 파일이 없습니다")
     home = Path.home()
+    env_file = home / "CCTV-Console-Secrets/console.env"
+    previous_env = _read_private_text(env_file) if env_file.exists() or env_file.is_symlink() else ""
+    _merge_console_env(previous_env, {}, {})  # 기존 운영 설정의 구문 오류를 쓰기 전에 확인한다.
     live_cfg_path = home / "CCTV-Console-Secrets/live-config.json"
     old_live = None
-    if not rtsp_map and (live_cfg_path.exists() or live_cfg_path.is_symlink()):
+    if live_cfg_path.exists() or live_cfg_path.is_symlink():
         # 입력을 생략한 재설치는 운영자가 설정한 채널명·원본/4분할 경로·제어기 옵션을 유지한다.
         old_live = _read_private_json(live_cfg_path)
         if not isinstance(old_live, dict) or not isinstance(old_live.get("cameras"), list) or not all(
             isinstance(row, dict) and isinstance(row.get("camera_id"), str) for row in old_live["cameras"]
         ):
             raise ValueError("기존 live-config.json 채널 목록을 확인하세요. 기존 설정을 보존합니다")
+
+    if rtsp_map and old_live is not None:
+        existing_ids = [row["camera_id"] for row in old_live["cameras"]]
+        if sorted(existing_ids) != [f"{pole}-{i}" for i in range(1, 5)]:
+            raise ValueError("입력과 기존 채널 ID 구성이 다릅니다. 기존 운영 채널을 보존합니다")
+    if bool(jetson_ca) != bool(jetson_reader_token) or (jetson_auto_token and not jetson_ca):
+        raise ValueError("제어기 인증서와 조회 토큰을 함께 지정하세요")
+    old_nodes = {}
+    old_auto = {}
+    config_dir = live_cfg_path.parent
+    for name, target, supplied in (("nodes-config.json", old_nodes, jetson_ca),
+                                   ("automatic-config.json", old_auto, jetson_auto_token)):
+        path = config_dir / name
+        if supplied and (path.exists() or path.is_symlink()):
+            previous = _read_private_json(path)
+            if not isinstance(previous, dict):
+                raise ValueError("기존 제어기 설정을 확인하세요. 기존 설정을 보존합니다")
+            target.update(previous)
 
     kit_dir = bundle_root / "kit"
     if not (kit_dir / "prepare.py").is_file():
@@ -325,10 +399,15 @@ def setup_minipc(
         for idx in range(1, 5)
     ]
     live_cfg: dict[str, object] = old_live if old_live is not None else {"cameras": cameras}
-    for camera in cameras:
-        grid_id = f"{camera['camera_id']}-grid"
-        if grid_id in rtsp_map:
-            camera["grid_webrtc_path"] = f"/webrtc/{grid_id}/"
+    if rtsp_map:
+        # 입력이 바뀐 채널의 직접 경로만 갱신하고 현장 별칭·원본 보기·제어기 옵션은 보존한다.
+        for camera in live_cfg["cameras"]:
+            camera_id = camera["camera_id"]
+            camera["webrtc_path"] = f"/webrtc/{camera_id}/"
+            camera.pop("grid_webrtc_path", None)
+            grid_id = f"{camera_id}-grid"
+            if grid_id in rtsp_map:
+                camera["grid_webrtc_path"] = f"/webrtc/{grid_id}/"
 
     nodes_cfg_path: Path | None = None
     auto_cfg_path: Path | None = None
@@ -348,11 +427,12 @@ def setup_minipc(
             nodes_cfg_path,
             json.dumps(
                 {
+                    **old_nodes,
                     "backend_origin": backend_origin,
                     "ca_file": str(ca_dst),
                     "backend_token_file": str(tok_dst),
-                    "expected_nodes": ["jetson-a", "jetson-b", "jetson-c", "jetson-d"],
-                    "camera_origins": {f"{pole}-{idx}": origin_node for idx in range(1, 5)},
+                    "expected_nodes": old_nodes.get("expected_nodes", ["jetson-a", "jetson-b", "jetson-c", "jetson-d"]),
+                    "camera_origins": old_nodes.get("camera_origins", {f"{pole}-{idx}": origin_node for idx in range(1, 5)}),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -372,6 +452,7 @@ def setup_minipc(
                 auto_cfg_path,
                 json.dumps(
                     {
+                        **old_auto,
                         "backend_origin": backend_origin,
                         "ca_file": str(ca_dst),
                         "backend_token_file": str(auto_tok_dst),
@@ -403,23 +484,23 @@ def setup_minipc(
     _write_private(live_cfg_path, json.dumps(live_cfg, ensure_ascii=False, indent=2) + "\n")
 
     # 5. 현장 단독 관제 console.env 생성 (개발용 .176 ARCHIVE_EDGE_GATEWAY_CONFIG 미포함).
-    env_lines = [
-        f"ARCHIVE_ROOT={data_root}",
-        f"ARCHIVE_TOKEN_FILE={storage / 'reader.token'}",
-        f"ARCHIVE_PORT={archive_port}",
-        f"ARCHIVE_CONSOLE_FILE={console_dir / 'public-demo.html'}",
-        f"ARCHIVE_LIVE_CONFIG={live_cfg_path}",
-    ]
+    env_defaults = {
+        "ARCHIVE_ROOT": str(data_root), "ARCHIVE_TOKEN_FILE": str(storage / "reader.token"),
+        "ARCHIVE_CONSOLE_FILE": str(console_dir / "public-demo.html"), "ARCHIVE_LIVE_CONFIG": str(live_cfg_path),
+    }
+    env_changes = {"ARCHIVE_PORT": str(archive_port)}
+    if rtsp_map:
+        env_changes["ARCHIVE_LIVE_CONFIG"] = str(live_cfg_path)
     if nodes_cfg_path:
-        env_lines.append(f"ARCHIVE_NODES_CONFIG={nodes_cfg_path}")
+        env_changes["ARCHIVE_NODES_CONFIG"] = str(nodes_cfg_path)
     if auto_cfg_path:
-        env_lines.append(f"ARCHIVE_AUTOMATIC_CONFIG={auto_cfg_path}")
-    if auto_cidrs:
-        env_lines.append(f"ARCHIVE_AUTO_SESSION_CIDRS={auto_cidrs}")
-    if op_cidrs:
-        env_lines.append(f"ARCHIVE_OPERATOR_AUTO_CIDRS={op_cidrs}")
-    env_file = secrets_dir / "console.env"
-    _write_private(env_file, "\n".join(env_lines) + "\n")
+        env_changes["ARCHIVE_AUTOMATIC_CONFIG"] = str(auto_cfg_path)
+    if auto_session_cidr is not None:
+        env_changes["ARCHIVE_AUTO_SESSION_CIDRS"] = auto_cidrs
+    if operator_auto_cidr is not None:
+        env_changes["ARCHIVE_OPERATOR_AUTO_CIDRS"] = op_cidrs
+    env_text, env_keys = _merge_console_env(previous_env, env_defaults, env_changes)
+    _write_private(env_file, env_text)
 
     # 6. systemd --user 서비스 3종 + 30일 정리 타이머 설치.
     unit_dir = home / ".config" / "systemd" / "user"
@@ -450,10 +531,7 @@ def setup_minipc(
     _write_private(unit_dir / "cctv-minipc-tls-proxy.service", proxy_unit)
     # 과거 systemctl --user edit가 작성하는 override.conf보다 뒤에서 명시적 현장 입력을 적용한다.
     rotation_conf = unit_dir / "cctv-minipc-tls-proxy.service.d/zz-field-cameras.conf"
-    if rotated is None and rtsp_map and rotation_conf.is_file():
-        # 이전 방식으로 상세 주소만 갱신한 경우 사라진 분할 경로만 정리한다.
-        previous = rotation_conf.read_text(encoding="utf-8")
-        rotated = sorted(set(re.findall(rf'\b{pole}-[1-4](?=[,"])', previous)))
+    # 회전 입력 생략은 운영자가 관리하는 기존 drop-in 전체를 보존하고, 명시한 빈 목록은 회전을 해제한다.
     if rotated is not None:
         # 개별 카메라의 실제 접속 정보는 MediaMTX에만 전달하고 회전 ID만 서비스에 둔다.
         _write_private(rotation_conf, '[Service]\nEnvironment="CCTV_VIEW_ROTATE_180_CAMERAS=' + ",".join(rotated) + '"\n')
@@ -483,15 +561,7 @@ def setup_minipc(
     linger_enabled = None
     systemd_active: list[str] = []
     if apply_systemd:
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        to_enable = ["cctv-minipc-console.service", "cctv-minipc-tls-proxy.service", "cctv-minipc-prune.timer"]
-        if mediamtx_active_cfg.is_file() and mediamtx_installed:
-            to_enable.append("cctv-minipc-mediamtx.service")
-        subprocess.run(["systemctl", "--user", "enable", "--now", *to_enable], check=True)
-        if rtsp_map:
-            # 재설치에서도 콘솔의 채널 목록, 중계 입력 및 회전 환경을 같은 구성으로 다시 읽는다.
-            subprocess.run(["systemctl", "--user", "restart", *(s for s in to_enable if s.endswith(".service"))], check=True)
-        systemd_active = to_enable
+        systemd_active = _apply_user_units(bool(rtsp_map) and mediamtx_installed and mediamtx_active_cfg.is_file())
         linger_probe = subprocess.run(
             ["loginctl", "show-user", user, "-p", "Linger"],
             capture_output=True,
@@ -511,7 +581,7 @@ def setup_minipc(
         "cert_created": cert_created,
         "mediamtx_installed": mediamtx_installed,
         "mediamtx_configured": mediamtx_active_cfg.is_file(),
-        "nodes_configured": nodes_cfg_path is not None,
+        "nodes_configured": "ARCHIVE_NODES_CONFIG" in env_keys,
         "console_env": str(env_file),
         "systemd_enabled": systemd_active,
         "linger_enabled": linger_enabled,
@@ -520,7 +590,7 @@ def setup_minipc(
             for step in (
                 None if linger_enabled else f"sudo loginctl enable-linger {user}",
                 None if mediamtx_active_cfg.is_file() else f"cp {mediamtx_template} {mediamtx_active_cfg} 후 현장 4채널 RTSP 입력 및 cctv-minipc-mediamtx.service 기동",
-                None if nodes_cfg_path else f"Jetson controller-ca.crt·reader.token 배치 후 {secrets_dir}/nodes-config.json 연결",
+                None if "ARCHIVE_NODES_CONFIG" in env_keys else f"Jetson controller-ca.crt·reader.token 배치 후 {secrets_dir}/nodes-config.json 연결",
             )
             if step
         ],
