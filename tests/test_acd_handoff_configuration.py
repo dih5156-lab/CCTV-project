@@ -1032,8 +1032,12 @@ def test_minipc_template_validation_and_per_camera_isolation(modules, tmp_path):
     session.start_ros = lambda role, args: calls.append((role, list(args)))
     session.start_host = lambda role, args: calls.append((role, list(args)))
     session.wait_ready = lambda role: None
-    session.start()
-    session.refresh_thread.join()
+    try:
+        session.start()
+    finally:
+        # 시험 경로 회수 전에 백그라운드 미니PC 송신 루프의 대기를 끝낸다.
+        session.stop.set()
+        session.refresh_thread.join()
 
     state_dirs = set()
     for camera in topology.CAMERAS:
