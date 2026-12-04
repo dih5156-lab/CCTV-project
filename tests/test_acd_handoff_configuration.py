@@ -2003,6 +2003,31 @@ def test_fleet_ip_portability_fastdds_and_install_overlays(modules):
     }
 
 
+def test_helmet_engine_switch_validates_bytes_and_matching_manifest(modules, tmp_path):
+    import hashlib
+
+    runtime = importlib.import_module("prepare_runtime")
+    path = tmp_path / "candidate.engine"
+    path.write_bytes(b"verified engine")
+    path.chmod(0o600)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert runtime.checked_helmet_engine(None, None) is None
+    for candidate, expected in ((None, digest), (path, None), (path, "0" * 64)):
+        with pytest.raises(ValueError):
+            runtime.checked_helmet_engine(candidate, expected)
+    old = [{"model_id": "pose", "path": "/pose", "sha256": "a"*64},
+           {"model_id": "helmet", "path": "/helmet", "sha256": "b"*64}]
+    data = {"argv": ["python", "--pose-model", "/pose", "--helmet-model", "/helmet"], "models": old}
+    runtime.select_helmet_engine(data, runtime.checked_helmet_engine(path, digest))
+    assert data["argv"] == ["python", "--pose-model", "/pose", "--helmet-model", str(path)]
+    assert data["models"] == [old[0], {**old[1], "path": str(path), "sha256": digest}]
+    assert old[1]["path"] == "/helmet"
+    for argv, models in ((["python", "--helmet-model"], old), (["python", "--helmet-model", "/pose"], old),
+                         (["python", "--helmet-model", "/helmet"], old + [old[1]])):
+        with pytest.raises(ValueError):
+            runtime.select_helmet_engine({"argv": argv, "models": models}, (str(path), digest))
+
+
 def test_field_camera_file_preserves_site_settings_and_rejects_wrong_slot(modules, tmp_path):
     runtime = importlib.import_module("prepare_runtime")
     from src.services.edge_service import _private_json

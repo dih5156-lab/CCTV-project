@@ -40,3 +40,33 @@ python3 -B install.py --node jetson-a --dest "$HOME/hitron-four-pole-jetson-01" 
 - 설치 후 `kit/auto_pole.py --node <노드> --daemon --check-policy --policy-file ...`로 기동 경로·제품 무결성·16채널 6 FPS 정책을 자동 점검해 `POLICY_OK`를 확인한다.
 - 축약 관측 쓰기(`compact_observations.json` 또는 `CCTV_COMPACT_OBSERVATIONS=1`)는 모든 컨트롤러 노드에 본 패키지(혼합 읽기 포함)가 적용된 뒤 활성화한다.
 - 제어 평면 전용 `etcd` + 미니PC 직송 저장을 켤 때는 `install.py --control-plane-only`로 `application/config/control_plane_only.json`을 생성·봉인한다(`results/`·`sequences/`·`receive` 요청 키를 `etcd`에 쌓지 않고 활성 사건을 미니PC로 직송 확정).
+
+## 장비별 헬멧 엔진 생성과 적용
+
+노드의 검증된 원본 ONNX와 배포 기준 SHA-256, 실제 입력 이름·고정 NCHW를 사용한다. 기존 엔진을 보존할 수 있도록 해당 노드의 새 전용 디렉터리에 출력한다. `ops-tools/convert_onnx_to_engine.py`는 기존 파일을 덮어쓰지 않으며 `--build`를 주면 대상 Jetson의 TensorRT로 생성한다.
+
+```bash
+umask 077
+python3 -B ops-tools/convert_onnx_to_engine.py \
+  --onnx "$HELMET_ONNX" --sha256 "$HELMET_ONNX_SHA256" --engine "$NEW_HELMET_ENGINE" \
+  --input-name input --min-shape 1x3x320x320 --opt-shape 1x3x320x320 \
+  --max-shape 1x3x320x320 --builder-optimization-level 3 --avg-timing 3 --build
+```
+
+기존 승인 평가세트의 `images/`와 `labels/`가 있는 디렉터리를 `HELMET_EVAL`로 지정한다. 검증기는 패키지의 SHA 목록으로 100쌍의 파일을 확인하고 해당 장비의 기존 엔진과 후보를 같은 입력으로 비교한다. Jetson의 TensorRT·OpenCV를 읽을 수 있는 제품 Python을 사용한다.
+
+```bash
+PYTHONPATH="$PWD/product/application" "$PRODUCT_PYTHON" ops-tools/compare_tensorrt_helmet_candidate.py \
+  --reference "$OLD_HELMET_ENGINE" --reference-sha256 "$OLD_HELMET_SHA256" \
+  --candidate "$NEW_HELMET_ENGINE" --candidate-sha256 "$NEW_HELMET_SHA256" \
+  --dataset "$HELMET_EVAL" --dataset-manifest ops-tools/helmet-eval.sha256.json
+```
+
+장비별 4채널 부하 시험과 기존 엔진 대비 검출 결과가 통과하면 출력 JSON의 절대 엔진 경로와 `engine_sha256`을 실파일과 대조한다. 새 현장 설정을 준비할 때 해당 장비에서 아래처럼 경로와 SHA를 함께 지정한다. 준비 도구가 기존 템플릿 모델의 해시를 먼저 확인하고 `--helmet-model` 인자와 같은 헬멧 선언만 교체한다. 운영 중인 런타임이나 기존 엔진을 보존하며 새 경로에만 설정을 생성한다.
+
+```bash
+python3 -B kit/prepare_runtime.py --node "$JETSON_NODE" --site-dir "$SITE_CAMERAS" \
+  --helmet-engine "$NEW_HELMET_ENGINE" --helmet-engine-sha256 "$NEW_HELMET_SHA256"
+```
+
+이미 가동 중인 구성은 담당 채널을 먼저 인계하고 감독자를 멈춘 정비 창에서 전환한다. 이전 manifest와 엔진을 보관해 원복할 때 경로와 SHA를 한 쌍으로 복원한다.

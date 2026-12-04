@@ -43,12 +43,32 @@ cp "$W/scripts/ops/sync_minipc_storage.py" \
 cp "$W/deploy/jetson-four-pole-package/live-overlays/integration/partitioned_storage.py" \
    "$P/overlay/integration/"
 # DB 보존·정리·감시 운영 도구(72h etcd 정리, 대용량 청크 실행기, 이력 보관/축소, 읽기 전용 상태 점검)를 함께 묶는다.
-cp "$W/scripts/ops/archive_owner_history.py" \
+cp "$W/scripts/convert/convert_onnx_to_engine.py" \
+   "$W/scripts/ops/compare_tensorrt_helmet_candidate.py" \
+   "$W/scripts/ops/compare_tensorrt_pose_candidate.py" \
+   "$W/scripts/ops/evaluate_detection.py" \
+   "$W/scripts/ops/archive_owner_history.py" \
    "$W/scripts/ops/compact_owner_history.py" \
    "$W/scripts/ops/prune_owner_history.py" \
    "$W/scripts/ops/run_etcd_72h_prune.py" \
    "$W/scripts/ops/check_db_health.py" \
    "$P/ops-tools/"
+# 오프라인 검증에 필요한 고정 표본의 지문만 포함한다. 평가 원본은 승인된 기존 경로에서 읽는다.
+python3 - "$W/docs/planning/evidence/helmet_validation_20261007.json" "$P/ops-tools/helmet-eval.sha256.json" <<'PYHASH'
+import json
+import sys
+from pathlib import Path
+
+source, output = map(Path, sys.argv[1:])
+checks = json.loads(source.read_text())["plan"]["sha256"]
+images = "data/eval/helmet/images/"
+labels = "data/eval/helmet/labels/"
+selected = {name: digest for name, digest in checks.items() if name.startswith((images, labels))}
+expected_labels = {labels + Path(name).stem + ".txt" for name in selected if name.startswith(images)}
+if len(expected_labels) != 100 or expected_labels != {name for name in selected if name.startswith(labels)}:
+    raise ValueError("평가 이미지·라벨 100쌍의 지문이 필요합니다")
+output.write_text(json.dumps({"plan": {"sha256": selected}}, sort_keys=True, indent=2) + "\n")
+PYHASH
 cp "$W/deploy/jetson-four-pole-package/install.py" \
    "$W/deploy/jetson-four-pole-package/README.ko.md" \
    "$P/"

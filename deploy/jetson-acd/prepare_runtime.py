@@ -1,9 +1,12 @@
 """기존 네 채널 모델·추론 코드는 재사용하고 시험 입력·출력 설정만 분리한다."""
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
+import re
+import stat
 import sys
 import time
 from pathlib import Path
@@ -96,7 +99,44 @@ def field_camera_file(site_dir, camera, read_private):
     return cameras
 
 
-def prepare(node, reader=None, *, site_dir=None, primary_interval=None, direct_decoder_interval=None):
+def checked_helmet_engine(path, expected):
+    """현장 장비에서 검증된 엔진 한 건의 경로와 지문을 준비 단계에서 묶는다."""
+    if path is None and expected is None:
+        return None
+    if path is None or not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
+        raise ValueError('헬멧 엔진 절대 경로와 SHA256을 함께 지정하세요')
+    path = Path(path)
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError('헬멧 엔진은 링크가 없는 절대 경로여야 합니다')
+    with path.open('rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or not info.st_size:
+            raise ValueError('보호된 일반 헬멧 엔진 파일이 필요합니다')
+        digest = hashlib.sha256()
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(block)
+    if digest.hexdigest() != expected:
+        raise ValueError('헬멧 엔진 실제 파일 SHA256 불일치')
+    return str(path), expected
+
+
+def select_helmet_engine(data, engine):
+    """검증된 템플릿의 같은 헬멧 모델을 가리키는 두 경로만 한꺼번에 바꾼다."""
+    argv = data['argv']
+    if argv.count('--helmet-model') != 1 or argv[-1] == '--helmet-model':
+        raise ValueError('헬멧 모델 인자 한 건이 필요합니다')
+    index = argv.index('--helmet-model') + 1
+    models = [dict(model) for model in data['models']]
+    selected = [model for model in models if model['path'] == argv[index]]
+    if len(selected) != 1 or selected[0]['model_id'] != 'helmet':
+        raise ValueError('헬멧 모델 선언과 기동 인자 불일치')
+    argv[index] = engine[0]
+    selected[0].update(path=engine[0], sha256=engine[1])
+    data['models'] = models
+
+
+def prepare(node, reader=None, *, site_dir=None, primary_interval=None, direct_decoder_interval=None,
+            helmet_engine=None, helmet_engine_sha256=None):
     home = Path.home()
     if (home != Path('/home/sawwave') or os.geteuid() == 0
             or Path('/etc/machine-id').read_text().strip() != NODES[node]['machine_id']):
@@ -112,6 +152,9 @@ def prepare(node, reader=None, *, site_dir=None, primary_interval=None, direct_d
 
     if (reader is None) == (site_dir is None) or (site_dir is not None and LAYOUT != 'four-pole'):
         raise ValueError('시험 reader 또는 4폴 현장 설정이 필요합니다')
+    replacement = checked_helmet_engine(helmet_engine, helmet_engine_sha256)
+    if replacement is not None and site_dir is None:
+        raise ValueError('장비별 헬멧 엔진은 현장 설정에서만 변경합니다')
     reader_data = _private_json(reader) if reader is not None else None
     sources = reader_sources(reader_data, time.time()) if reader is not None else {}
     output = RUNTIME
@@ -141,6 +184,8 @@ def prepare(node, reader=None, *, site_dir=None, primary_interval=None, direct_d
             channel_id=camera if LAYOUT == 'four-pole' else None, metrics_port=18770 + index,
             product_main=CURRENT / 'application/main.py' if LAYOUT == 'four-pole' else None,
         )
+        if replacement is not None:
+            select_helmet_engine(data, replacement)
         if site_cameras is not None:
             cameras = site_cameras
         prepared.append((dest, data, environment, cameras))
@@ -170,7 +215,10 @@ if __name__ == '__main__':
                         help='디코더 출력 중 주 모델이 건너뛸 수. 기본 직결 0, 중계 2')
     parser.add_argument('--decoder-drop-frame-interval', type=int, metavar='0..30',
                         help='직결 디코더가 원본 N개당 1개 전달. 기본 3, 0은 생략 없음')
+    parser.add_argument('--helmet-engine', type=Path, help='이 장비에서 검증한 새 헬멧 엔진 절대 경로')
+    parser.add_argument('--helmet-engine-sha256', help='검증한 엔진과 한 쌍으로 적용할 SHA256')
     args = parser.parse_args()
     os.umask(0o077)
     prepare(args.node, args.reader, site_dir=args.site_dir, primary_interval=args.primary_interval,
-            direct_decoder_interval=args.decoder_drop_frame_interval)
+            direct_decoder_interval=args.decoder_drop_frame_interval, helmet_engine=args.helmet_engine,
+            helmet_engine_sha256=args.helmet_engine_sha256)
