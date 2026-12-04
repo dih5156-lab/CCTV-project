@@ -137,13 +137,14 @@ class OwnershipProxyTests(unittest.TestCase):
         self.enable({"camera_1": "jetson-b", "camera_2": None})
         before = datetime.now(timezone.utc)
         payload, progress = evidence(before)
-        def read_path(path):
+        # 전송 응답만 대체해 제어기 선택과 시간 만료 판정은 실제 경로로 검증한다.
+        def read_path_on(backend, path):
             if path == "/v1/nodes":
                 return payload
             if path.endswith("camera_1/progress"):
                 return progress
             raise TimeoutError()
-        with patch.object(self.app.nodes, "_read_path", side_effect=read_path), \
+        with patch.object(self.app.nodes, "_read_path_on", side_effect=read_path_on), \
              patch.object(api.time, "monotonic", side_effect=[100, 105]), \
              patch.object(api, "datetime") as clock:
             clock.now.return_value = before + timedelta(seconds=5)
