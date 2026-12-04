@@ -178,6 +178,35 @@ class NodeProxyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             api.NodeStatusProxy(self.config, "r" * 32)
 
+    def test_node_proxy_fails_over_to_fallback_backend_when_primary_down(self):
+        # 자폴 제어기가 다운돼도 fallback_backends의 정상 제어기에서 /v1/nodes를 조회한다.
+        fb_token = self.root / "reader-b.token"
+        fb_token.write_text("c" * 32)
+        fb_token.chmod(0o600)
+        config = json.loads(self.config.read_text())
+        config["fallback_backends"] = [
+            {"backend_origin": "https://controller-b.invalid:18443", "backend_token_file": str(fb_token)},
+        ]
+        self.config.write_text(json.dumps(config))
+        self.config.chmod(0o600)
+        self.app = api.ArchiveAPI(self.root, "r" * 32, DEPLOY / "public-demo.html", nodes_config=self.config)
+        ok_body = json.dumps(report(datetime.now(timezone.utc))).encode()
+
+        def connect(host, port, timeout, context):
+            conn = unittest.mock.MagicMock()
+            if host == "controller.invalid":
+                conn.request.side_effect = OSError("primary down")
+            else:
+                conn.getresponse.return_value.status = 200
+                conn.getresponse.return_value.read.return_value = ok_body
+            return conn
+
+        self.https.side_effect = connect
+        code, body, _ = self.request()
+        self.assertEqual(code, 200)
+        self.assertIn(b"jetson-a", body)
+        self.assertEqual([c.args[0] for c in self.https.call_args_list], ["controller.invalid", "controller-b.invalid"])
+
 
 if __name__ == "__main__":
     unittest.main()

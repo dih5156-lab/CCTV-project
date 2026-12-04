@@ -202,6 +202,8 @@ class EdgeAutoHandoff:
                 raise ValueError("local node must be in configured peers")
         self.completed_handoff = None
         self.completed_handoffs = {}
+        # 장애 노드 대피 완료 증거(previous_stop=node_down)를 카메라별로 보관해 재기동된 원소속 복귀를 허용한다.
+        self.completed_evacuations = {}
         if completed_handoff is not None:
             if self.pole_mode:
                 # 폴 재시작 복구 시 개별 복구 폴더 목록이나 상위 오케스트레이터 폴더(handoff-*)를 카메라별로 연결한다.
@@ -541,7 +543,19 @@ class EdgeAutoHandoff:
                 and all(previous.get(key) == value for key, value in recovery["previous"].items())
                 and all(owner.get(key) == value for key, value in recovery["active"].items())
             )
-            if not stopped and not replaced_here and not recovered_here:
+            evac = self.completed_evacuations.get(self.policy["camera_id"])
+            # 장애 대피 완료 증거가 있고, 재기동된 이전 노드가 새 boot에서 stopped·비배정 상태를 신선하게 보고할 때만 복귀를 허용한다.
+            evacuated_here = (
+                evac is not None
+                and evac["controller_boot_id"] == current["controller_boot_id"]
+                and source == self.local_node_id == evac["active"]["node_id"]
+                and all(previous.get(key) == value for key, value in evac["previous"].items())
+                and all(owner.get(key) == value for key, value in evac["active"].items())
+                and service.get("status") == "stopped"
+                and service.get("assignment_id") is None
+                and service.get("supervisor_boot_id") != previous["supervisor_boot_id"]
+            )
+            if not stopped and not replaced_here and not recovered_here and not evacuated_here:
                 return self._wait("previous_execution_not_stopped")
         rejected = {name: usable(name) for name in sorted(names) if name != source}
         candidates = [name for name, reason in rejected.items() if reason is None]
@@ -775,7 +789,19 @@ class EdgeAutoHandoff:
                     and all(previous.get(key) == value for key, value in recovery["previous"].items())
                     and all(owner.get(key) == value for key, value in recovery["active"].items())
                 )
-                if not stopped and not replaced_here and not recovered_here:
+                evac = self.completed_evacuations.get(cam)
+                # 장애 대피 완료 증거가 있고 재기동된 원소속 노드가 새 boot에서 stopped·비배정 상태면 자동 복귀를 허용한다.
+                evacuated_here = (
+                    evac is not None
+                    and evac["controller_boot_id"] == current["controller_boot_id"]
+                    and source == self.local_node_id == evac["active"]["node_id"]
+                    and all(previous.get(key) == value for key, value in evac["previous"].items())
+                    and all(owner.get(key) == value for key, value in evac["active"].items())
+                    and prev_service.get("status") == "stopped"
+                    and prev_service.get("assignment_id") is None
+                    and prev_service.get("supervisor_boot_id") != previous["supervisor_boot_id"]
+                )
+                if not stopped and not replaced_here and not recovered_here and not evacuated_here:
                     # 이전 실행 정지가 불명확한 채널은 고정하고 증거가 있는 다른 채널만 평가한다.
                     continue
             confirmed.append(cam)
@@ -1166,6 +1192,21 @@ class EdgeAutoHandoff:
                 print(json.dumps(outcome, ensure_ascii=False), flush=True)
                 previous = identity
             stop.wait(self.policy["poll_seconds"])
+
+    def register_completed_evacuation(self, handoff_dir):
+        """현재 노드가 완료한 장애 대피 journal을 검증해 원소속 자동 복귀 증거로 등록한다."""
+        proof = EdgeHandoff.read_completed_evacuation(handoff_dir)
+        active = proof["active"]
+        allowed = set(self.policy["camera_ids"]) if self.pole_mode else {self.policy["camera_id"]}
+        if (
+            self.local_node_id is None
+            or active["node_id"] != self.local_node_id
+            or active["camera_id"] not in allowed
+            or active["manifest_id"] != self.policy["manifests"][self.local_node_id]
+        ):
+            raise ValueError("completed evacuation must match local node and camera policy")
+        self.completed_evacuations[active["camera_id"]] = proof
+        return proof
 
     def close(self):
         if self.db is not None:

@@ -1,12 +1,16 @@
 """종료 세션 이어 송신과 시험 미전송분 마감 표식이 서로 맞물리는지 확인한다."""
 
+import fcntl
 import importlib
 import json
+import os
 import sqlite3
 import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 KIT = Path(__file__).resolve().parents[1] / "deploy/jetson-acd"
 
@@ -18,24 +22,44 @@ def _serve(monkeypatch):
     return importlib.import_module("serve")
 
 
-def _session_folder(home, name, *, closed=True, sealed=False, drained=False, unsent=1):
+def _session_folder(
+    home,
+    name,
+    *,
+    closed=True,
+    cleanup_ok=True,
+    sealed=False,
+    drained=False,
+    unsent=1,
+    pending_rows=0,
+    tamper_ack_sha=False,
+):
     folder = home / name
     service = folder / "service-camera_100"
     (service / "minipc-state" / "s1").mkdir(parents=True)
     (service / "minipc-storage.json").write_text("{}")
     db = sqlite3.connect(service / "results-context.sqlite3")
-    db.execute("CREATE TABLE node_outbox (event_id TEXT, body TEXT, receipt TEXT)")
+    db.execute("CREATE TABLE node_outbox (event_id TEXT, sha256 TEXT, state TEXT, body TEXT, receipt TEXT)")
     ack = sqlite3.connect(service / "minipc-state" / "s1" / "archived.sqlite3")
-    ack.execute("CREATE TABLE storage_acks (event_id TEXT)")
+    ack.execute("CREATE TABLE storage_acks (event_id TEXT, sha TEXT, confirmed_at REAL)")
     for i in range(3):
         eid = f"e{i}"
-        db.execute("INSERT INTO node_outbox VALUES (?,?,?)",
-                   (eid, json.dumps({"kind": "event"}), json.dumps({"decision": "accepted"})))
+        sha = f"{i:064x}"
+        db.execute(
+            "INSERT INTO node_outbox VALUES (?,?,?,?,?)",
+            (eid, sha, "committed", json.dumps({"kind": "event"}), json.dumps({"decision": "accepted"})),
+        )
         if i >= unsent:
-            ack.execute("INSERT INTO storage_acks VALUES (?)", (eid,))
+            ack_sha = ("f" * 64) if (tamper_ack_sha and i == 2) else sha
+            ack.execute("INSERT INTO storage_acks VALUES (?,?,?)", (eid, ack_sha, 1_700_000_000.0))
+    for p in range(pending_rows):
+        db.execute(
+            "INSERT INTO node_outbox VALUES (?,?,?,?,?)",
+            (f"p{p}", "0" * 64, "pending", json.dumps({"kind": "event"}), None),
+        )
     db.commit(), ack.commit(), db.close(), ack.close()
     if closed:
-        (folder / "cleanup.json").write_text("{}")
+        (folder / "cleanup.json").write_text(json.dumps({"local_process_cleanup": cleanup_ok}))
     if sealed:
         (folder / "minipc-sealed.json").write_text("{}")
     if drained:
@@ -147,8 +171,6 @@ def test_prune_sessions_enforces_72h_drained_running_and_sealed_guards(monkeypat
         for path in [folder, *folder.rglob("*")]:
             os.utime(path, (ts, ts))
 
-    import os
-
     ready = _session_folder(tmp_path, "product-acd-jetson-a-ready", closed=True, drained=True, unsent=0)
     _age(ready, old_ts)
     recent = _session_folder(tmp_path, "product-acd-jetson-a-recent", closed=True, drained=True, unsent=0)
@@ -191,3 +213,42 @@ def test_prune_sessions_enforces_72h_drained_running_and_sealed_guards(monkeypat
     )
     assert [item["session"] for item in with_sealed["items"]] == ["product-acd-jetson-a-sealed"]
     assert not sealed.exists()
+
+
+def test_prune_sessions_enforces_lock_cleanup_pending_sha_and_min_hours(monkeypatch, tmp_path):
+    # 현장 kit/prune_sessions.py가 보존 정책의 5중 안전 조건(잠금·정상종료·미확정·SHA-256·최소 24h)을 모두 강제하는지 검증한다.
+    _serve(monkeypatch)
+    monkeypatch.delitem(sys.modules, "prune_sessions", raising=False)
+    pruner = importlib.import_module("prune_sessions")
+
+    old_ts = 1_700_000_000.0
+    now = old_ts + 73 * 3600
+
+    def _age(folder):
+        for path in [folder, *folder.rglob("*")]:
+            os.utime(path, (old_ts, old_ts))
+
+    incomplete = _session_folder(tmp_path, "product-acd-jetson-a-badcleanup", cleanup_ok=False, drained=True, unsent=0)
+    _age(incomplete)
+    pending = _session_folder(tmp_path, "product-acd-jetson-a-pending", drained=True, unsent=0, pending_rows=1)
+    _age(pending)
+    bad_sha = _session_folder(tmp_path, "product-acd-jetson-a-badsha", drained=True, unsent=0, tamper_ack_sha=True)
+    _age(bad_sha)
+    locked = _session_folder(tmp_path, "product-acd-jetson-a-locked", drained=True, unsent=0)
+    lock_file = locked / "service-camera_100" / "service.lock"
+    lock_file.write_text("")
+    _age(locked)
+
+    with lock_file.open("r+") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        plan = pruner.prune_sessions("jetson-a", home=tmp_path, now=now, live_paths=set())
+        assert plan["items"] == []
+        assert plan["skipped"] == {
+            "incomplete_cleanup": 1,
+            "pending_outbox": 1,
+            "unsent_events_remaining": 1,
+            "active_lock": 1,
+        }
+
+    with pytest.raises(ValueError, match="24"):
+        pruner.prune_sessions("jetson-a", home=tmp_path, hours=12, now=now, live_paths=set())

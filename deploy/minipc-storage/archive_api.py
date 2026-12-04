@@ -1014,6 +1014,37 @@ def load_env_file(path):
     return values
 
 
+def _parse_fixed_https_origin(value):
+    origin = urlsplit(value)
+    if origin.scheme != "https" or not origin.hostname or origin.username or origin.password or origin.path or origin.query or origin.fragment:
+        raise ValueError("fixed HTTPS origin required")
+    return origin.hostname, origin.port or 443
+
+
+def _parse_backends(config, *, forbidden_tokens):
+    """기본 제어기와 선택적 페일오버 제어기(fallback_backends) 목록을 검증해 반환한다."""
+    # 각 폴의 미니PC가 자폴 Jetson을 1순위로 두되, 해당 Jetson 장애 시 타 폴 제어기로 자동 우회한다.
+    entries = [{"backend_origin": config["backend_origin"], "backend_token_file": config["backend_token_file"]}]
+    fallbacks = config.get("fallback_backends", [])
+    if not isinstance(fallbacks, list) or len(fallbacks) > 7:
+        raise ValueError("fallback_backends must be a list of up to 7 entries")
+    for item in fallbacks:
+        if not isinstance(item, dict) or set(item) != {"backend_origin", "backend_token_file"}:
+            raise ValueError("invalid fallback backend entry")
+        entries.append(item)
+    backends, seen_endpoints = [], set()
+    for item in entries:
+        host, port = _parse_fixed_https_origin(item["backend_origin"])
+        if (host, port) in seen_endpoints:
+            raise ValueError("duplicate backend origin")
+        seen_endpoints.add((host, port))
+        token = private_token(item["backend_token_file"])
+        if token in forbidden_tokens:
+            raise ValueError("separate backend token required")
+        backends.append((host, port, token))
+    return backends
+
+
 class AutomaticModeProxy:
     """고정 HTTPS 모드 경로만 전달하며 리다이렉트와 시스템 프록시는 사용하지 않는다."""
     def __init__(self, config_file, reader_token):
@@ -1022,17 +1053,14 @@ class AutomaticModeProxy:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("private proxy configuration required")
         config = receive.read_json(config_path)
-        if set(config) != {"backend_origin", "ca_file", "backend_token_file", "operator_token_file"}:
+        if set(config) - {"fallback_backends"} != {"backend_origin", "ca_file", "backend_token_file", "operator_token_file"}:
             raise ValueError("invalid automatic proxy configuration")
-        origin = urlsplit(config["backend_origin"])
-        if origin.scheme != "https" or not origin.hostname or origin.username or origin.password or origin.path or origin.query or origin.fragment:
-            raise ValueError("fixed HTTPS origin required")
-        self.host, self.port = origin.hostname, origin.port or 443
         self.context = ssl.create_default_context(cafile=config["ca_file"])
-        self.backend_token = private_token(config["backend_token_file"])
         operator = private_token(config["operator_token_file"])
-        if len({reader_token, operator, self.backend_token}) != 3:
+        if operator == reader_token:
             raise ValueError("reader, operator and backend roles must differ")
+        self.backends = _parse_backends(config, forbidden_tokens={reader_token, operator})
+        self.host, self.port, self.backend_token = self.backends[0]
         self.authorization = ("Bearer " + operator).encode("ascii")
 
     def request(self, environ, *, allow_trusted=False):
@@ -1072,35 +1100,41 @@ class AutomaticModeProxy:
             except (ValueError, TypeError, AttributeError):
                 raise APIError(400, "INVALID_REQUEST") from None
             body = json.dumps(data, allow_nan=False).encode()
-        connection = HTTPSConnection(self.host, self.port, timeout=5, context=self.context)
-        try:
-            connection.request(method, MODE_PATH, body=body, headers={"Authorization": "Bearer " + self.backend_token, "Content-Type": "application/json"})
-            response = connection.getresponse()
-            # 저장 결과가 불명확한 응답은 503으로 남겨 동일 요청 재확인을 유지한다.
-            if response.status != 200:
-                status = response.status if response.status in {400, 401, 403, 409, 422} else 503
-                raise APIError(status, "MODE_REQUEST_FAILED")
-            raw = response.read(16385)
-            if len(raw) > 16384:
-                raise ValueError()
-            data = json.loads(raw, object_pairs_hook=receive.unique_object)
-            if not isinstance(data, dict) or type(data.get("enabled")) is not bool or not isinstance(data.get("revision"), str) or not re.fullmatch(r"0|[1-9][0-9]{0,18}", data["revision"]):
-                raise ValueError()
-            if str(uuid.UUID(data["controller_boot_id"])) != data["controller_boot_id"]:
-                raise ValueError()
-            result = {key: data[key] for key in ("enabled", "revision", "controller_boot_id")}
-            if method == "POST":
-                if data.get("acknowledged_request_id") != json.loads(body)["request_id"]:
+        expected_request_id = json.loads(body)["request_id"] if method == "POST" else None
+        last_error = APIError(503, "MODE_STATUS_UNKNOWN")
+        # POST는 etcd request_id+expected_revision CAS로 멱등하므로 연결 오류/5xx 시 다음 정상 제어기로 안전하게 우회한다.
+        for host, port, backend_token in self.backends:
+            connection = HTTPSConnection(host, port, timeout=5, context=self.context)
+            try:
+                connection.request(method, MODE_PATH, body=body, headers={"Authorization": "Bearer " + backend_token, "Content-Type": "application/json"})
+                response = connection.getresponse()
+                if response.status != 200:
+                    if response.status in {400, 401, 403, 409, 422}:
+                        raise APIError(response.status, "MODE_REQUEST_FAILED")
+                    last_error = APIError(503, "MODE_REQUEST_FAILED")
+                    continue
+                raw = response.read(16385)
+                if len(raw) > 16384:
                     raise ValueError()
-                result["acknowledged_request_id"] = data["acknowledged_request_id"]
-            result.update(execution_state="not_checked", existing_workloads="unchanged", scope="shared automatic reservations")
-            return result
-        except APIError:
-            raise
-        except Exception:
-            raise APIError(503, "MODE_STATUS_UNKNOWN") from None
-        finally:
-            connection.close()
+                data = json.loads(raw, object_pairs_hook=receive.unique_object)
+                if not isinstance(data, dict) or type(data.get("enabled")) is not bool or not isinstance(data.get("revision"), str) or not re.fullmatch(r"0|[1-9][0-9]{0,18}", data["revision"]):
+                    raise ValueError()
+                if str(uuid.UUID(data["controller_boot_id"])) != data["controller_boot_id"]:
+                    raise ValueError()
+                result = {key: data[key] for key in ("enabled", "revision", "controller_boot_id")}
+                if method == "POST":
+                    if data.get("acknowledged_request_id") != expected_request_id:
+                        raise ValueError()
+                    result["acknowledged_request_id"] = data["acknowledged_request_id"]
+                result.update(execution_state="not_checked", existing_workloads="unchanged", scope="shared automatic reservations")
+                return result
+            except APIError:
+                raise
+            except Exception:
+                last_error = APIError(503, "MODE_STATUS_UNKNOWN")
+            finally:
+                connection.close()
+        raise last_error
 
 
 class NodeStatusProxy:
@@ -1111,16 +1145,11 @@ class NodeStatusProxy:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("private node configuration required")
         config = receive.read_json(path)
-        if set(config) - {"camera_origins"} != {"backend_origin", "ca_file", "backend_token_file", "expected_nodes"}:
+        if set(config) - {"camera_origins", "fallback_backends"} != {"backend_origin", "ca_file", "backend_token_file", "expected_nodes"}:
             raise ValueError("invalid node configuration")
-        origin = urlsplit(config["backend_origin"])
-        if origin.scheme != "https" or not origin.hostname or origin.username or origin.password or origin.path or origin.query or origin.fragment:
-            raise ValueError("fixed HTTPS origin required")
-        self.host, self.port = origin.hostname, origin.port or 443
         self.context = ssl.create_default_context(cafile=config["ca_file"])
-        self.backend_token = private_token(config["backend_token_file"])
-        if self.backend_token == reader_token:
-            raise ValueError("separate backend reader required")
+        self.backends = _parse_backends(config, forbidden_tokens={reader_token})
+        self.host, self.port, self.backend_token = self.backends[0]
         nodes = config["expected_nodes"]
         if not isinstance(nodes, list) or not 1 <= len(nodes) <= 64 or any(not isinstance(n, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", n) for n in nodes) or len(set(nodes)) != len(nodes):
             raise ValueError("unique expected node IDs required")
@@ -1133,10 +1162,11 @@ class NodeStatusProxy:
             if origin_node is not None and origin_node not in nodes:
                 raise ValueError("origin node must be expected")
 
-    def _read_path(self, path):
-        connection = HTTPSConnection(self.host, self.port, timeout=5, context=self.context)
+    def _read_path_on(self, backend, path):
+        host, port, backend_token = backend
+        connection = HTTPSConnection(host, port, timeout=5, context=self.context)
         try:
-            connection.request("GET", path, headers={"Authorization": "Bearer " + self.backend_token})
+            connection.request("GET", path, headers={"Authorization": "Bearer " + backend_token})
             response = connection.getresponse()
             if response.status != 200:
                 raise ValueError("status lookup failed")
@@ -1147,24 +1177,32 @@ class NodeStatusProxy:
         finally:
             connection.close()
 
+    def _read_path(self, path, *, preferred=None):
+        order = [preferred, *(b for b in self.backends if b != preferred)] if preferred is not None else list(self.backends)
+        last_exc = None
+        for backend in order:
+            try:
+                return self._read_path_on(backend, path), backend
+            except Exception as exc:
+                last_exc = exc
+        raise last_exc or ValueError("status lookup failed")
+
     def read(self):
         started = time.monotonic()
         try:
             progress = {}
+            # 1순위 제어기 장애 시 /v1/nodes 조회에서 정상 제어기를 한 번 선택한 뒤 같은 제어기로 카메라 진행을 병렬 조회한다.
+            payload, active_backend = self._read_path("/v1/nodes")
             if self.camera_origins:
                 # 최대 4카메라를 고정 경로로만 병렬 조회해 지연 누적과 임의 URL 접근을 막는다.
-                with ThreadPoolExecutor(max_workers=1 + len(self.camera_origins)) as pool:
-                    nodes_future = pool.submit(self._read_path, "/v1/nodes")
-                    pending = {camera: pool.submit(self._read_path, f"/v1/cameras/{camera}/progress")
+                with ThreadPoolExecutor(max_workers=len(self.camera_origins)) as pool:
+                    pending = {camera: pool.submit(self._read_path, f"/v1/cameras/{camera}/progress", preferred=active_backend)
                                for camera in self.camera_origins}
-                    payload = nodes_future.result()
                     for camera, future in pending.items():
                         try:
-                            progress[camera] = future.result()
+                            progress[camera], _ = future.result()
                         except Exception:
                             progress[camera] = None
-            else:
-                payload = self._read_path("/v1/nodes")
             # 원격 대기 후 시각으로 다시 검사해 대기 중 만료된 FPS를 살리지 않는다.
             processing_seconds = time.monotonic() - started
             now = datetime.now(timezone.utc)

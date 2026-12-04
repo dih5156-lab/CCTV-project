@@ -155,5 +155,48 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["acknowledged_request_id"], REQUEST)
 
+    def test_fallback_backend_serves_get_and_post_when_primary_down(self):
+        # 1순위 제어기(예: 자폴 Jetson A)가 다운돼도 2순위(타 폴 Jetson B)로 GET/POST 모두 우회한다.
+        fb_token = self.root / "backend-b"
+        fb_token.write_text("c" * 32)
+        fb_token.chmod(0o600)
+        self.config["fallback_backends"] = [
+            {"backend_origin": "https://controller-b.invalid:18443", "backend_token_file": str(fb_token)},
+        ]
+        self.save()
+        self.app = api.ArchiveAPI(self.root, "r" * 32, automatic_config=self.config_file)
+        data = {"request_id": REQUEST, "controller_boot_id": BOOT, "enabled": True, "expected_revision": "0"}
+        ok_body = json.dumps({"enabled": True, "revision": "1", "controller_boot_id": BOOT, "acknowledged_request_id": REQUEST}).encode()
+
+        def connect(host, port, timeout, context):
+            conn = unittest.mock.MagicMock()
+            if host == "controller.invalid":
+                conn.request.side_effect = TimeoutError("primary offline")
+            else:
+                conn.getresponse.return_value.status = 200
+                conn.getresponse.return_value.read.return_value = ok_body
+            return conn
+
+        self.https.side_effect = connect
+        code, body = self.request("POST", data=data)
+        self.assertEqual(code, 200)
+        self.assertTrue(body["enabled"])
+        self.assertEqual(body["acknowledged_request_id"], REQUEST)
+        self.assertEqual([c.args[0] for c in self.https.call_args_list], ["controller.invalid", "controller-b.invalid"])
+
+    def test_fallback_does_not_mask_409_cas_conflict(self):
+        # 도달 가능한 1순위 제어기가 409 CAS 충돌을 반환하면 페일오버하지 않고 즉시 409를 돌려준다.
+        fb_token = self.root / "backend-b"
+        fb_token.write_text("c" * 32)
+        fb_token.chmod(0o600)
+        self.config["fallback_backends"] = [
+            {"backend_origin": "https://controller-b.invalid:18443", "backend_token_file": str(fb_token)},
+        ]
+        self.save()
+        self.app = api.ArchiveAPI(self.root, "r" * 32, automatic_config=self.config_file)
+        self.response.status = 409
+        self.assertEqual(self.request()[0], 409)
+        self.assertEqual(self.https.call_count, 1)
+
 if __name__ == "__main__":
     unittest.main()

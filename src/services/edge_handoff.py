@@ -155,6 +155,67 @@ class EdgeHandoff:
         # sample_at/sample_id는 갱신되므로 실행 식별자만 고정하고 매 판단에서 현재 값과 대조한다.
         return {"controller_boot_id": controller_boot_id, "previous": previous, "active": active}
 
+    @staticmethod
+    def read_completed_evacuation(state_dir):
+        """장애 노드 대피(previous_stop=node_down) 완료 journal을 검증해 원소속 자동 복귀 증거로 반환한다."""
+        root = Path(state_dir)
+        paths = (root, root / "handoff.lock", root / "handoff.sqlite3")
+        for index, path in enumerate(paths):
+            info = path.lstat()
+            regular = stat.S_ISDIR(info.st_mode) if index == 0 else stat.S_ISREG(info.st_mode)
+            forbidden = 0o022 if index == 2 else 0o077
+            if not regular or info.st_uid != os.getuid() or info.st_mode & forbidden:
+                raise ValueError("completed recovery files must be owner-only and not symlinks")
+        fd = os.open(paths[1], os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with closing(sqlite3.connect(paths[2].resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION_ID:
+                    raise ValueError("not a handoff database")
+                row = db.execute("SELECT body FROM operation WHERE id=1").fetchone()
+                if row is None or len(row[0]) > 1048576:
+                    raise ValueError("completed recovery record missing or too large")
+                state = json.loads(row[0])
+        finally:
+            os.close(fd)
+        try:
+            fields = ("assignment_id", "node_id", "camera_id", "manifest_id", "epoch", "supervisor_boot_id")
+            previous = {key: state["previous"][key] for key in fields}
+            active = {key: state["activated"][key] for key in (
+                *fields, "session_id", "activation_id", "sequence_floor", "expected_id",
+            )}
+            proof = state["proof"]
+            for binding in (previous, active):
+                for key, value in binding.items():
+                    if key in ("epoch", "sequence_floor"):
+                        if type(value) is not int or value < (1 if key == "epoch" else 0):
+                            raise ValueError("invalid evacuation generation")
+                    else:
+                        _identifier(value)
+            controller_boot_id = _identifier(state["controller_boot_id"])
+            if (
+                state["status"] != "complete" or state.get("rollback") is not None
+                or state["previous_stop"] != "node_down"
+                or (state.get("intent") or {}).get("target_node") != active["node_id"]
+                or previous["node_id"] == active["node_id"]
+                or any(previous[key] != active[key] for key in ("camera_id", "manifest_id"))
+                or previous["supervisor_boot_id"] == active["supervisor_boot_id"]
+                or active["expected_id"] != previous["assignment_id"]
+                or active["epoch"] <= previous["epoch"]
+                or state["target_boot_id"] != active["supervisor_boot_id"]
+                or not isinstance(proof, dict)
+                or type(proof["event_sequence"]) is not int
+                or proof["event_sequence"] <= active["sequence_floor"]
+                or proof["kind"] not in ("event", "observation")
+                or not isinstance(proof["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", proof["sha256"])
+            ):
+                raise ValueError("incomplete or mismatched evacuation transition")
+            _identifier(proof["event_id"])
+        except (KeyError, TypeError, RegistryError) as error:
+            raise ValueError("invalid completed evacuation record") from error
+        return {"controller_boot_id": controller_boot_id, "previous": previous, "active": active}
+
     def __init__(self, state_dir, controller, nodes, *, config_id, clock=time.time):
         self.controller, self.nodes = controller, nodes
         self.config_id, self.clock = config_id, clock

@@ -1,7 +1,21 @@
 {
-  "backend_origin": "https://controller.example.invalid:18443",
+  "backend_origin": "https://controller-pole1.example.invalid:18443",
   "ca_file": "/absolute/private/controller-ca.crt",
-  "backend_token_file": "/absolute/private/controller-reader.token",
+  "backend_token_file": "/absolute/private/controller-pole1-reader.token",
+  "fallback_backends": [
+    {
+      "backend_origin": "https://controller-pole2.example.invalid:18443",
+      "backend_token_file": "/absolute/private/controller-pole2-reader.token"
+    },
+    {
+      "backend_origin": "https://controller-pole3.example.invalid:18443",
+      "backend_token_file": "/absolute/private/controller-pole3-reader.token"
+    },
+    {
+      "backend_origin": "https://controller-pole4.example.invalid:18443",
+      "backend_token_file": "/absolute/private/controller-pole4-reader.token"
+    }
+  ],
   "expected_nodes": [
     "jetson-a",
     "jetson-b",

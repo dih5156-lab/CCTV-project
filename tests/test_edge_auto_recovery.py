@@ -187,3 +187,66 @@ def test_cli_accepts_completed_handoff():
         "--state-dir", "auto", "--completed-handoff", "completed-recovery",
     ])
     assert str(args.completed_handoff) == "completed-recovery"
+
+
+def test_completed_evacuation_proof_unblocks_failback_only_when_restarted_node_is_stopped(automatic, tmp_path):
+    # 장애 대피(previous_stop=node_down) 후 재기동된 원소속 노드가 새 boot에서 stopped·비배정 상태일 때만 자동 복귀를 허용한다.
+    env = automatic
+    evac_dir = tmp_path / "evac-handoff"
+    evac = env.make(evac_dir)
+    env.lab.nodes["jetson-a"]["received_at"] = "2020-01-01T00:00:00+00:00"
+    orig_stop = evac._stop_execution
+
+    def stop_down(name, assignment):
+        if name == "stop_previous":
+            return "node_down"
+        return orig_stop(name, assignment)
+
+    evac._stop_execution = stop_down
+    try:
+        out = evac.run("camera_1", "jetson-b", "lab-v1", stop=Steps(), allow_down_previous=True)
+        assert out["status"] == "complete"
+        assert out["previous_stop"] == "node_down"
+    finally:
+        evac.close()
+
+    new_boot_a = str(uuid.uuid4())
+    env.lab.nodes["jetson-a"]["report"]["service"].update(
+        supervisor_boot_id=new_boot_a,
+        status="stopped",
+        ready=False,
+        assignment_id=None,
+        epoch=0,
+        session_id=None,
+        activation=None,
+    )
+    env.resources["jetson-b"]["gpu_percent"] = 99
+    env.resources["jetson-a"] = dict(cpu_percent=10, gpu_percent=10, memory_percent=20)
+    env.refresh()
+
+    task = EdgeAutoHandoff(
+        tmp_path / "auto-b",
+        evac.controller,
+        evac.nodes,
+        env.policy,
+        config_id="test-config",
+        local_node_id="jetson-b",
+        clock=lambda: env.lab.clock.now,
+        monotonic=lambda: env.monotonic,
+        shared_mode=False,
+    )
+    env.created.append(task)
+    task.control(task.root, "on")
+    assert task.step(Steps())["reason"] == "ownership_cooldown"
+    env.refresh(61)
+
+    assert task.step(Steps())["reason"] == "previous_execution_not_stopped"
+
+    task.register_completed_evacuation(evac_dir)
+    env.lab.nodes["jetson-a"]["report"]["service"]["status"] = "running"
+    assert task.step(Steps())["reason"] == "previous_execution_not_stopped"
+
+    env.lab.nodes["jetson-a"]["report"]["service"]["status"] = "stopped"
+    warmup(env, task)
+    assert task.step(Steps())["status"] == "complete"
+    assert env.lab.store.camera("camera_1")["active"]["node_id"] == "jetson-a"

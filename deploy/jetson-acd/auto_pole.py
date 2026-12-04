@@ -977,6 +977,27 @@ def run_auto_daemon(
     )
     # 로컬 모드는 ON으로 고정하고, 웹 콘솔의 공용 자동 모드(shared_mode)를 단일 마스터 스위치로 사용한다.
     auto.control(auto.root, "on")
+    evac_proof_lock = threading.Lock()
+    # 재기동 전 완료된 자노드 대피 journal이 있으면 최신 증거를 복원해 원소속 복귀가 막히지 않게 한다.
+    if hasattr(auto, "register_completed_evacuation"):
+        loaded_evac_cams = set()
+        for handoff_dir in sorted(
+            (p.parent for p in root.glob("evac-*/handoff-*/handoff.sqlite3")),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        ):
+            try:
+                proof = EdgeHandoff.read_completed_evacuation(handoff_dir)
+            except Exception:
+                continue
+            cam = proof["active"]["camera_id"]
+            if cam in loaded_evac_cams:
+                continue
+            try:
+                auto.register_completed_evacuation(handoff_dir)
+                loaded_evac_cams.add(cam)
+            except Exception:
+                continue
     print(f"AUTO_DAEMON_READY: node={node} (controlled by shared automatic mode)", flush=True)
 
     last_key = None
@@ -1021,9 +1042,10 @@ def run_auto_daemon(
                         evac_dir.mkdir(mode=0o700, exist_ok=True)
                         for wave in waves:
                             def _run_one(cam_id, automatic_revision):
+                                handoff_dir = evac_dir / f"handoff-{cam_id}-{targets[cam_id]}"
                                 task = EdgeHandoff.from_file(
                                     auth / "auto-handoff.json",
-                                    evac_dir / f"handoff-{cam_id}-{targets[cam_id]}",
+                                    handoff_dir,
                                 )
                                 try:
                                     out = task.run(
@@ -1044,6 +1066,17 @@ def run_auto_daemon(
                                     )
                                 finally:
                                     task.close()
+                                # 대피 완료 직후 이 노드가 담당자가 된 채널은 원소속 회복 시 자동 복귀할 수 있도록 증거를 등록한다.
+                                if (
+                                    out.get("status") == "complete"
+                                    and targets[cam_id] == node
+                                    and hasattr(auto, "register_completed_evacuation")
+                                ):
+                                    with evac_proof_lock:
+                                        try:
+                                            auto.register_completed_evacuation(handoff_dir)
+                                        except Exception as reg_err:
+                                            print(f"AUTO_EVAC_PROOF_SKIP: {cam_id}: {reg_err}", flush=True)
 
                             threads = [threading.Thread(target=_run_one, args=(c, revision), daemon=True) for c in wave]
                             for t in threads:
