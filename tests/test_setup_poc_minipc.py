@@ -43,6 +43,31 @@ def test_setup_poc_minipc_validation_and_mediamtx_render():
     assert "b-4:" in yml
 
 
+def test_camera_inputs_validate_before_setting_up(tmp_path):
+    mod = _load_setup_module()
+    path = tmp_path / "cameras.json"
+    sources = {f"a-{i}": f"rtsp://host.invalid/preview-{i}" for i in range(1, 5)}
+    config = {"sources": sources, "grid_sources": {"a-4": "rtsp://ptz.invalid/grid"}, "rotate_180": ["a-4"]}
+    path.write_text(json.dumps(config))
+    path.chmod(0o644)
+    with pytest.raises(ValueError, match="0600"):
+        mod._read_camera_inputs(path, "a")
+    path.chmod(0o600)
+    assert mod._read_camera_inputs(path, "a") == ({**sources, "a-4-grid": config["grid_sources"]["a-4"]}, ["a-4", "a-4-grid"])
+    link = tmp_path / "alias"
+    link.symlink_to(path)
+    with pytest.raises(OSError):
+        mod._read_camera_inputs(link, "a")
+    for override in ({"grid_sources": {"b-4": "rtsp://host.invalid/grid"}}, {"rotate_180": ["other"]}, {"sources": {}}):
+        path.write_text(json.dumps({**config, **override}))
+        with pytest.raises(ValueError):
+            mod._read_camera_inputs(path, "a")
+    path.write_text(json.dumps({"sources": {**sources, "a-1": "https://private-value.invalid/"}}))
+    with pytest.raises(ValueError) as err:
+        mod._read_camera_inputs(path, "a")
+    assert "private-value" not in str(err.value)
+
+
 def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     """실제 four-pole-minipc-release-20261130 번들이 있을 때 격리 HOME에서 전체 원클릭 설치와 단독 콘솔 HTTP 200을 검증한다."""
     rel = Path(
@@ -62,6 +87,12 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     tok_src.write_text("r" * 40 + "\n")
 
     env = {**os.environ, "HOME": str(fake_home)}
+    private_inputs = fake_home / "camera-inputs.json"
+    detail = {f"b-{i}": f"rtsp://test-only@camera-{i}.invalid/detail" for i in range(1, 5)}
+    private_inputs.write_text(json.dumps({
+        "sources": detail, "grid_sources": {"b-4": "rtsp://test-only@ptz.invalid/grid"}, "rotate_180": ["b-4"],
+    }))
+    private_inputs.chmod(0o600)
     cmd = [
         sys.executable,
         "-B",
@@ -74,8 +105,8 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
         "192.168.0.12",
         "--auto-session-cidr",
         "192.168.0.0/24",
-        "--rtsp-url",
-        "b-1=rtsp://cam:pw@192.168.0.111:554/stream1",
+        "--camera-inputs",
+        str(private_inputs),
         "--no-systemd",
     ]
     # setup_poc_minipc.py는 자기 부모 폴더의 kit/을 읽으므로 rel의 사본 링크를 임시 번들에 둔다.
@@ -94,6 +125,27 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     assert result["https_url"] == "https://192.168.0.22:8443/console"
     assert result["standalone_mode"] is True
     assert result["mediamtx_configured"] is True
+    secrets = fake_home / "CCTV-Console-Secrets"
+    active = secrets / "mediamtx.yml"
+    assert active.stat().st_mode & 0o777 == 0o600
+    assert "test-only@" not in out and "test-only@" not in (secrets / "mediamtx.yml.template").read_text()
+    assert all(url in active.read_text() for url in detail.values()) and "b-4-grid:" in active.read_text()
+    live = json.loads((secrets / "live-config.json").read_text())["cameras"]
+    assert [row.get("grid_webrtc_path") for row in live] == [None, None, None, "/webrtc/b-4-grid/"]
+    assert live[-1]["webrtc_path"] == "/webrtc/b-4/"
+    dropin = fake_home / ".config/systemd/user/cctv-minipc-tls-proxy.service.d/20-field-cameras.conf"
+    assert 'CCTV_VIEW_ROTATE_180_CAMERAS=b-4,b-4-grid"' in dropin.read_text()
+    # 장비가 이미 설정된 경우 자격 파일 없이 재설치해도 경로와 회전을 보존한다.
+    retry = [arg for arg in cmd if arg not in {"--camera-inputs", str(private_inputs)}]
+    subprocess.run(retry, env=env, capture_output=True, check=True)
+    assert json.loads((secrets / "live-config.json").read_text())["cameras"] == live
+    assert "test-only@" in active.read_text() and dropin.exists()
+    # 예전 UI를 사용한 이 격리 설치에서는 전용 4분할 경로를 해제한 기존 형식도 확인한다.
+    private_inputs.write_text(json.dumps({"sources": detail}))
+    subprocess.run(cmd, env=env, capture_output=True, check=True)
+    assert all("grid_webrtc_path" not in cam for cam in json.loads((secrets / "live-config.json").read_text())["cameras"])
+    assert "b-4-grid:" not in active.read_text()
+    assert dropin.read_text() == '[Service]\nEnvironment="CCTV_VIEW_ROTATE_180_CAMERAS="\n'
 
     # TLS 인증서에 현장 IP(192.168.0.22)가 SAN으로 들어갔는지 확인한다.
     san = subprocess.check_output(

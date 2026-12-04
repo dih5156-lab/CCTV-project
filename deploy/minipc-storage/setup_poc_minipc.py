@@ -15,9 +15,12 @@ import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 POLE_TO_NODE = {"a": "jetson-a", "b": "jetson-b", "c": "jetson-c", "d": "jetson-d"}
 CAM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -136,7 +139,10 @@ def _render_mediamtx_yml(pole: str, minipc_ip: str, webrtc_port: int, rtsp_urls:
         cam_id = f"{pole}-{idx}"
         src = rtsp_urls.get(cam_id, f"rtsp://USER:PASS@<CAMERA_{idx}_IP>:554/stream1")
         lines.append(f"  {cam_id}:")
-        lines.append(f"    source: {src}")
+        lines.append(f"    source: {json.dumps(src, ensure_ascii=False)}")
+        grid_id = f"{cam_id}-grid"
+        if grid_id in rtsp_urls:
+            lines.extend([f"  {grid_id}:", f"    source: {json.dumps(rtsp_urls[grid_id], ensure_ascii=False)}"])
     return "\n".join(lines) + "\n"
 
 
@@ -145,15 +151,47 @@ def _parse_rtsp_args(raw_list: list[str] | None, pole: str) -> dict[str, str]:
     valid_cams = {f"{pole}-{i}" for i in range(1, 5)}
     for item in raw_list or []:
         if "=" not in item:
-            raise ValueError(f"--rtsp-url은 <카메라ID>=rtsp://... 형식이어야 합니다: {item}")
+            raise ValueError("--rtsp-url은 <카메라ID>=rtsp://... 형식이어야 합니다")
         cam_id, url = item.split("=", 1)
         cam_id, url = cam_id.strip(), url.strip()
         if cam_id not in valid_cams:
-            raise ValueError(f"폴 {pole} 카메라 ID가 아닙니다({sorted(valid_cams)}): {cam_id}")
-        if not url.startswith(("rtsp://", "rtsps://")) or any(ord(c) < 32 for c in url):
+            raise ValueError(f"폴 {pole} 카메라 ID가 아닙니다")
+        try:
+            parts = urlsplit(url)
+            valid = parts.scheme in ("rtsp", "rtsps") and parts.hostname and parts.port != 0
+        except ValueError:
+            valid = False
+        if not valid or any(ord(c) < 33 or c.isspace() for c in url):
             raise ValueError(f"올바른 RTSP URL이 아닙니다: {cam_id}")
         parsed[cam_id] = url
     return parsed
+
+
+def _read_camera_inputs(path: Path, pole: str) -> tuple[dict[str, str], list[str]]:
+    """장비 계정 전용 파일에서만 카메라 4대의 주소와 설치 방향을 읽는다."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("카메라 입력은 설치 계정 소유의 비공개 일반 파일이어야 합니다 (0600)")
+        config = json.load(stream)
+    if not isinstance(config, dict) or set(config) - {"sources", "grid_sources", "rotate_180"}:
+        raise ValueError("카메라 입력의 키를 확인하세요: sources, grid_sources, rotate_180")
+    cameras = {f"{pole}-{index}" for index in range(1, 5)}
+    sources = config.get("sources")
+    if not isinstance(sources, dict) or set(sources) != cameras or not all(isinstance(v, str) for v in sources.values()):
+        raise ValueError(f"폴 {pole}의 카메라 4대 주소가 모두 필요합니다")
+    grids = config.get("grid_sources", {})
+    if not isinstance(grids, dict) or not grids.keys() <= cameras or not all(isinstance(v, str) for v in grids.values()):
+        raise ValueError("grid_sources에는 이 폴의 카메라 ID와 4분할 전용 주소가 필요합니다")
+    rotate = config.get("rotate_180", [])
+    if not isinstance(rotate, list) or any(not isinstance(k, str) or k not in cameras for k in rotate):
+        raise ValueError("rotate_180에는 이 폴의 카메라 ID 목록이 필요합니다")
+    urls = _parse_rtsp_args([f"{key}={value}" for key, value in sources.items()], pole)
+    grid_urls = _parse_rtsp_args([f"{key}={value}" for key, value in grids.items()], pole)
+    urls.update({f"{key}-grid": value for key, value in grid_urls.items()})
+    # 같은 센서의 상세·4분할 영상은 설치 방향이 같으므로 두 실제 플레이어에 함께 적용한다.
+    return urls, sorted(set(rotate) | {f"{key}-grid" for key in rotate if key in grids})
 
 
 def setup_minipc(
@@ -173,6 +211,7 @@ def setup_minipc(
     jetson_reader_token: Path | None = None,
     jetson_auto_token: Path | None = None,
     rtsp_urls: dict[str, str] | None = None,
+    camera_inputs: Path | None = None,
     apply_systemd: bool = True,
 ) -> dict[str, object]:
     """단일 현장 미니PC의 저장소·콘솔·TLS·MediaMTX·30일 정리 타이머를 일괄 구성한다."""
@@ -188,6 +227,11 @@ def setup_minipc(
     auto_cidrs = _validate_cidrs(auto_session_cidr)
     op_cidrs = _validate_cidrs(operator_auto_cidr)
     rtsp_map = dict(rtsp_urls or {})
+    rotated = None
+    if camera_inputs is not None:
+        if rtsp_map:
+            raise ValueError("--camera-inputs와 --rtsp-url은 함께 사용할 수 없습니다")
+        rtsp_map, rotated = _read_camera_inputs(camera_inputs, pole)
 
     kit_dir = bundle_root / "kit"
     if not (kit_dir / "prepare.py").is_file():
@@ -234,12 +278,16 @@ def setup_minipc(
     mediamtx_installed = False
     if mediamtx_src.is_file():
         mediamtx_bin.parent.mkdir(mode=0o700, exist_ok=True)
-        shutil.copy2(mediamtx_src, mediamtx_bin)
-        os.chmod(mediamtx_bin, 0o700)
+        # 실행 중인 바이너리를 다시 설치할 때에도 기존 파일을 열어 덮어쓰지 않는다.
+        with tempfile.TemporaryDirectory(dir=mediamtx_bin.parent) as dirname:
+            staged = Path(dirname) / "mediamtx"
+            shutil.copyfile(mediamtx_src, staged)
+            staged.chmod(0o700)
+            os.replace(staged, mediamtx_bin)
         mediamtx_installed = True
 
     mediamtx_template = secrets_dir / "mediamtx.yml.template"
-    _write_private(mediamtx_template, _render_mediamtx_yml(pole, minipc_ip, webrtc_port, rtsp_map))
+    _write_private(mediamtx_template, _render_mediamtx_yml(pole, minipc_ip, webrtc_port, {}))
     mediamtx_active_cfg = secrets_dir / "mediamtx.yml"
     if len(rtsp_map) > 0:
         _write_private(mediamtx_active_cfg, _render_mediamtx_yml(pole, minipc_ip, webrtc_port, rtsp_map))
@@ -329,6 +377,17 @@ def setup_minipc(
         )
 
     live_cfg_path = secrets_dir / "live-config.json"
+    old_grids = set()
+    if not rtsp_map and live_cfg_path.is_file():
+        # 주소 파일을 다시 주지 않으면 기존 MediaMTX 설정을 유지하므로 관제 경로도 보존한다.
+        old_grids = {
+            row.get("grid_webrtc_path") for row in json.loads(live_cfg_path.read_text())["cameras"]
+        }
+    for camera in cameras:
+        grid_id = f"{camera['camera_id']}-grid"
+        grid_path = f"/webrtc/{grid_id}/"
+        if grid_id in rtsp_map or grid_path in old_grids:
+            camera["grid_webrtc_path"] = grid_path
     _write_private(live_cfg_path, json.dumps(live_cfg, ensure_ascii=False, indent=2) + "\n")
 
     # 5. 현장 단독 관제 console.env 생성 (개발용 .176 ARCHIVE_EDGE_GATEWAY_CONFIG 미포함).
@@ -377,6 +436,10 @@ def setup_minipc(
         f"--upstream-port {archive_port} --webrtc-upstream-host 127.0.0.1 --webrtc-upstream-port {webrtc_port}",
     )
     _write_private(unit_dir / "cctv-minipc-tls-proxy.service", proxy_unit)
+    if rotated is not None:
+        # 개별 카메라의 실제 접속 정보는 MediaMTX에만 전달하고 회전 ID만 서비스에 둔다.
+        rotation_conf = unit_dir / "cctv-minipc-tls-proxy.service.d/20-field-cameras.conf"
+        _write_private(rotation_conf, '[Service]\nEnvironment="CCTV_VIEW_ROTATE_180_CAMERAS=' + ",".join(rotated) + '"\n')
 
     mediamtx_unit = (
         (console_dir / "cctv-minipc-mediamtx.service")
@@ -408,6 +471,12 @@ def setup_minipc(
         if mediamtx_active_cfg.is_file() and mediamtx_installed:
             to_enable.append("cctv-minipc-mediamtx.service")
         subprocess.run(["systemctl", "--user", "enable", "--now", *to_enable], check=True)
+        if rotated is not None:
+            # 재설치에서도 콘솔의 채널 목록, 중계 입력 및 회전 환경을 같은 구성으로 다시 읽는다.
+            subprocess.run([
+                "systemctl", "--user", "restart", "cctv-minipc-mediamtx.service",
+                "cctv-minipc-console.service", "cctv-minipc-tls-proxy.service",
+            ], check=True)
         systemd_active = to_enable
         linger_probe = subprocess.run(
             ["loginctl", "show-user", user, "-p", "Linger"],
@@ -459,7 +528,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jetson-ca", type=Path, help="Jetson controller CA 인증서 경로 (선택)")
     parser.add_argument("--jetson-reader-token", type=Path, help="Jetson controller reader 토큰 파일 (선택)")
     parser.add_argument("--jetson-auto-token", type=Path, help="Jetson automatic-mode 토큰 파일 (선택)")
-    parser.add_argument("--rtsp-url", action="append", help="현장 카메라 RTSP (예: --rtsp-url a-1=rtsp://...)")
+    camera_group = parser.add_mutually_exclusive_group()
+    camera_group.add_argument("--rtsp-url", action="append", help="현장 카메라 RTSP (예: --rtsp-url a-1=rtsp://...)")
+    camera_group.add_argument("--camera-inputs", type=Path, help="카메라 4대 주소·회전 ID를 담은 장비 계정 전용 JSON")
     parser.add_argument("--no-systemd", action="store_true", help="파일·인증서만 생성하고 systemctl 실행은 생략")
     args = parser.parse_args(argv)
 
@@ -481,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
         jetson_reader_token=args.jetson_reader_token,
         jetson_auto_token=args.jetson_auto_token,
         rtsp_urls=rtsp_urls,
+        camera_inputs=args.camera_inputs,
         apply_systemd=not args.no_systemd,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -131,11 +131,15 @@ def test_dry_run_commands_cover_minipc_ssh_and_jetson(tmp_path: Path, capsys: py
     assert mod.main(["show", "--env", str(ENV_EXAMPLE)]) == 0
     assert "jetson-a=192.168.0.51" in capsys.readouterr().out
 
-    assert mod.main(["install-minipc", "--env", str(ENV_EXAMPLE), "--pole", "c", "--with-failover-templates", "--dry-run"]) == 0
+    camera_file = tmp_path / "cameras.json"
+    camera_file.write_text("a-private-field-value")
+    assert mod.main(["install-minipc", "--env", str(ENV_EXAMPLE), "--pole", "c", "--with-failover-templates",
+                     "--camera-inputs", str(camera_file), "--dry-run"]) == 0
     out_minipc = capsys.readouterr().out
     assert "setup_poc_minipc.py" in out_minipc
     assert "--minipc-ip 192.168.0.63" in out_minipc
     assert "--jetson-ip 192.168.0.53" in out_minipc
+    assert str(camera_file) in out_minipc and "a-private-field-value" not in out_minipc
 
     assert mod.main(["setup-ssh", "--env", str(ENV_EXAMPLE), "--dry-run"]) == 0
     out_ssh_full = capsys.readouterr().out

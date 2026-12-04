@@ -458,6 +458,9 @@ def _cmd_install_minipc(cfg: SiteConfig, args: argparse.Namespace) -> int:
         cmd.extend(["--jetson-reader-token", str(args.jetson_reader_token)])
     if args.jetson_auto_token:
         cmd.extend(["--jetson-auto-token", str(args.jetson_auto_token)])
+    if args.camera_inputs:
+        # 설치 로그에는 비공개 파일의 경로만 남기고 카메라 주소·계정은 출력하지 않는다.
+        cmd.extend(["--camera-inputs", str(args.camera_inputs.expanduser().absolute())])
     if args.no_systemd:
         cmd.append("--no-systemd")
 
@@ -619,6 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_minipc.add_argument("--jetson-ca", type=Path)
     p_minipc.add_argument("--jetson-reader-token", type=Path)
     p_minipc.add_argument("--jetson-auto-token", type=Path)
+    p_minipc.add_argument("--camera-inputs", type=Path, help="장비에 보관한 카메라 4대 주소·회전 ID JSON (0600)")
     p_minipc.add_argument("--no-systemd", action="store_true")
     p_minipc.add_argument(
         "--with-failover-templates",
