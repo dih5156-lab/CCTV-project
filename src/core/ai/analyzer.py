@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -23,6 +25,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from ...utils.geometry import boxes_overlap, is_helmet_worn
+from .._yolo_postprocess import extract_pose_crops, restore_crop_keypoints
 from ..events import DetectionEvent, EventType
 from ._appearance_analyzer import BAG_CLASSES, AppearanceAnalyzer
 from ._appearance_pipeline import AppearancePipeline
@@ -80,12 +83,25 @@ class AIAnalyzer:
     """
 
     # ── 클래스 매핑 상수 ──────────────────────────────────────────────
+    # 실제 헬멧 모델은 'hardhat', 'head_protected', 'helmet_off' 등
+    # 다양한 라벨을 사용할 수 있으므로 alias를 넓게 수용한다.
     _HELMET_CLASS_MAP: Dict[str, str] = {
-        "helmet_missing": "head",
-        "no_helmet":      "head",
-        "helmet":         "helmet",
-        "helmet_wearing": "helmet",
-        "head":           "head",
+        "helmet_missing":     "head",
+        "helmet_off":         "head",
+        "hardhat_off":        "head",
+        "no_helmet":          "head",
+        "head":               "head",
+        "head_unprotected":   "head",
+        "without_helmet":     "head",
+        "helmet":             "helmet",
+        "helmet_wearing":     "helmet",
+        "helmet_on":          "helmet",
+        "helmet_protected":   "helmet",
+        "head_protected":     "helmet",
+        "protective_helmet":  "helmet",
+        "hardhat":            "helmet",
+        "hard_hat":           "helmet",
+        "safety_helmet":      "helmet",
     }
     _COMMON_CLASS_MAP: Dict[str, str] = {
         "danger_zone":      "danger_zone",
@@ -137,6 +153,17 @@ class AIAnalyzer:
         self._person_warning_shown  = False
         self._helmet_warning_shown  = False
         self._last_bag_objects: List[Dict] = []
+        self._pose_diag_enabled = os.environ.get("POSE_DIAGNOSTICS_ENABLED", "1").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        self._pose_diag_path = Path(
+            os.environ.get("POSE_DIAGNOSTICS_LOG_PATH", "data/runtime/pose_diagnostics.jsonl")
+        )
+        self._pose_diag_sample_every = max(
+            1, int(os.environ.get("POSE_DIAGNOSTICS_SAMPLE_EVERY", "30"))
+        )
+        self._pose_diag_frame_index = 0
+        self._pose_diag_lock = threading.Lock()
 
         # 전담 컴포넌트
         self._tracker      = ObjectTracker()
@@ -246,7 +273,10 @@ class AIAnalyzer:
         self.last_load_errors.clear()
         self._try_load("helmet", self.helmet_model_path)
         self._try_load("pose",   self.pose_model_path)
-        if self.pose_model is None:
+        crop_mode_enabled = os.environ.get("POSE_CROP_MODE", "0").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        if self.pose_model is None or crop_mode_enabled:
             self._try_load("person", self.person_model_path)
         elif self.person_model_path:
             logger.info("pose 모델이 활성화되어 person 모델 로드는 건너뜁니다.")
@@ -261,11 +291,128 @@ class AIAnalyzer:
 
         # TRT .engine 파일 imgsz 자동 감지
         _MODEL_IMGSZ["helmet"] = detect_engine_imgsz(self.helmet_model, DEFAULT_IMAGE_SIZE_HELMET)
-        _MODEL_IMGSZ["pose"]   = detect_engine_imgsz(self.pose_model,   DEFAULT_IMAGE_SIZE_POSE)
+        _MODEL_IMGSZ["pose"] = detect_engine_imgsz(self.pose_model, DEFAULT_IMAGE_SIZE_POSE)
         logger.info(
             "imgsz 설정 → helmet=%d, pose=%d, person=%d",
             _MODEL_IMGSZ["helmet"], _MODEL_IMGSZ["pose"], _MODEL_IMGSZ["person"],
         )
+
+    def _run_pose_crop(self, frame) -> Tuple[List[DetectionEvent], List[DetectionEvent]]:
+        """person tracker crop 위에서 pose를 실행하는 실험 경로."""
+        started_at = time.perf_counter()
+        person_events: List[DetectionEvent] = []
+        fall_events: List[DetectionEvent] = []
+        conf_threshold = getattr(self, "pose_threshold", self.confidence_threshold)
+        with _IMGSZ_LOCK:
+            imgsz = _MODEL_IMGSZ.get("pose", DEFAULT_IMAGE_SIZE_POSE)
+        if frame is None or self.person_model is None or self.pose_model is None:
+            self._record_pose_diagnostic(
+                stage="crop", imgsz=imgsz, conf_threshold=conf_threshold,
+                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 3),
+                person_events=person_events,
+            )
+            return person_events, fall_events
+
+        detected_people = self._run_single_model(
+            self.person_model, frame, use_tracking=True, model_type="person"
+        )
+        if not detected_people:
+            self._record_pose_diagnostic(
+                stage="crop", imgsz=imgsz, conf_threshold=conf_threshold,
+                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 3),
+                person_events=person_events,
+            )
+            return person_events, fall_events
+        bboxes = [
+            (event.x, event.y, event.x + event.width, event.y + event.height)
+            for event in detected_people
+        ]
+        crops_with_boxes = extract_pose_crops(frame, bboxes)
+        crops = [crop for crop, _ in crops_with_boxes]
+        crop_boxes = [bbox for _, bbox in crops_with_boxes]
+        try:
+            results = list(
+                self.pose_model.predict(
+                    crops, conf=conf_threshold, imgsz=imgsz, verbose=False
+                )
+            )
+        except Exception as exc:
+            logger.warning("crop-pose 추론 실패: %s", exc)
+            self._record_pose_diagnostic(
+                stage="crop", imgsz=imgsz, conf_threshold=conf_threshold,
+                elapsed_ms=round((time.perf_counter() - started_at) * 1000, 3),
+                person_events=person_events,
+            )
+            return person_events, fall_events
+
+        for event, crop_bbox, result in zip(detected_people, crop_boxes, results):
+            keypoints_obj = getattr(result, "keypoints", None)
+            crop_keypoints = (
+                extract_keypoints(keypoints_obj, 0) if keypoints_obj is not None else None
+            )
+            keypoints = restore_crop_keypoints(
+                crop_keypoints,
+                crop_bbox,
+                frame_width=frame.shape[1],
+                frame_height=frame.shape[0],
+            )
+            is_fall = bool(
+                keypoints
+                and self._fall.detect_keypoints(
+                    keypoints, event.width, event.height, bbox_y=event.y
+                )
+            )
+            if not is_fall and keypoints:
+                if not self._fall.validate_person_keypoints(keypoints):
+                    continue
+                if not self._fall.validate_shoulder_keypoints(
+                    keypoints, event.y, event.height
+                ):
+                    continue
+            person_event = DetectionEvent(
+                event_type=EventType.PERSON,
+                x=event.x,
+                y=event.y,
+                width=event.width,
+                height=event.height,
+                confidence=event.confidence,
+                timestamp=time.time(),
+                object_id=event.object_id,
+                class_idx=0,
+                class_name="person",
+                keypoints=keypoints or None,
+            )
+            person_events.append(person_event)
+            if is_fall:
+                fall_events.append(
+                    DetectionEvent(
+                        event_type=EventType.FALL_DETECTED,
+                        x=event.x,
+                        y=event.y,
+                        width=event.width,
+                        height=event.height,
+                        confidence=event.confidence,
+                        timestamp=time.time(),
+                        object_id=event.object_id,
+                        class_idx=0,
+                        class_name="person",
+                        keypoints=keypoints,
+                    )
+                )
+        person_events = self._remove_duplicates(
+            person_events, iou_threshold=PERSON_DUPLICATE_IOU_THRESHOLD
+        )
+        fall_events = self._remove_duplicates(
+            fall_events, iou_threshold=PERSON_DUPLICATE_IOU_THRESHOLD
+        )
+        self._record_pose_diagnostic(
+            stage="crop",
+            imgsz=imgsz,
+            conf_threshold=conf_threshold,
+            elapsed_ms=round((time.perf_counter() - started_at) * 1000, 3),
+            person_events=person_events,
+        )
+        return person_events, fall_events
 
     def get_loaded_model_names(self) -> Dict[str, Optional[Dict[int, str]]]:
         """로드된 모델 클래스명 조회 (디버깅용)."""
@@ -300,11 +447,24 @@ class AIAnalyzer:
     # ── 클래스 매핑 ───────────────────────────────────────────────────
 
     def _map_class_to_event_type(self, class_name: str, model_type: str) -> EventType:
-        """클래스명을 EventType으로 매핑."""
+        """클래스명을 EventType으로 매핑.
+
+        실험/학습 데이터는 공백, 하이픈, 언더스코어가 섞여서 내려오며,
+        helmet 모델 역시 'hardhat', 'head_protected' 같은 변형을 쓸 수 있다.
+        이를 정규화해 라벨 변이를 모두 수용한다.
+        """
         if not class_name:
             return EventType.OTHER
-        normalized   = class_name.lower().strip().replace(" ", "_")
-        mapped_str   = self._CLASS_MAP.get(normalized)
+
+        normalized = (
+            class_name.lower()
+            .strip()
+            .replace("-", "_")
+            .replace(" ", "_")
+            .replace("/", "_")
+        )
+        normalized = "_".join(part for part in normalized.split("_") if part)
+        mapped_str = self._CLASS_MAP.get(normalized)
 
         if model_type == "helmet":
             return {
@@ -429,8 +589,11 @@ class AIAnalyzer:
 
     # ── 포즈 모델 추론 ────────────────────────────────────────────────
 
-    def _run_pose_full_frame(self, frame) -> Tuple[List[DetectionEvent], List[DetectionEvent]]:
+    def _run_pose_full_frame(
+        self, frame, *, _diagnostic_stage: str = "primary"
+    ) -> Tuple[List[DetectionEvent], List[DetectionEvent]]:
         """포즈 모델을 전체 프레임에서 실행 → (person_events, fall_events)."""
+        started_at = time.perf_counter()
         person_events: List[DetectionEvent] = []
         fall_events:   List[DetectionEvent] = []
 
@@ -485,7 +648,9 @@ class AIAnalyzer:
                 if keypoints is not None:
                     _kpts_tmp = extract_keypoints(keypoints, idx)
                     person_keypoints = _kpts_tmp.tolist() if _kpts_tmp is not None else None
-                    is_fallen = self._fall.detect(keypoints, idx, width, height)
+                    is_fallen = self._fall.detect(
+                        keypoints, idx, width, height, bbox_y=y1
+                    )
                     if is_fallen:
                         kpts_for_fall = person_keypoints
 
@@ -525,11 +690,87 @@ class AIAnalyzer:
         person_events = self._remove_duplicates(
             person_events, iou_threshold=PERSON_DUPLICATE_IOU_THRESHOLD
         )
+        self._record_pose_diagnostic(
+            stage=_diagnostic_stage,
+            imgsz=imgsz,
+            conf_threshold=conf_threshold,
+            elapsed_ms=round((time.perf_counter() - started_at) * 1000, 3),
+            person_events=person_events,
+        )
         logger.debug(
             "포즈 전체 프레임: 사람 %d명 (중복 제거 후), 낙상 %d건",
             len(person_events), len(fall_events),
         )
         return person_events, fall_events
+
+    def _run_pose_retry_full_frame(self, frame) -> Tuple[List[DetectionEvent], List[DetectionEvent]]:
+        """첫 pose 추론이 비었을 때만 큰 입력 크기로 한 번 재시도한다."""
+        retry_imgsz = int(os.environ.get("POSE_RETRY_IMGSZ", "960"))
+        with _IMGSZ_LOCK:
+            original_imgsz = _MODEL_IMGSZ.get("pose", DEFAULT_IMAGE_SIZE_POSE)
+            _MODEL_IMGSZ["pose"] = max(original_imgsz, retry_imgsz)
+        try:
+            return self._run_pose_full_frame(frame, _diagnostic_stage="retry")
+        finally:
+            with _IMGSZ_LOCK:
+                _MODEL_IMGSZ["pose"] = original_imgsz
+
+    def _record_pose_diagnostic(
+        self,
+        *,
+        stage: str,
+        imgsz: int,
+        conf_threshold: float,
+        elapsed_ms: Optional[float],
+        person_events: List[DetectionEvent],
+    ) -> None:
+        """pose 품질을 저비용 JSONL 진단 로그로 남긴다."""
+        if not self._pose_diag_enabled:
+            return
+        self._pose_diag_frame_index += 1
+        keypoint_sets = [
+            getattr(event, "keypoints", None)
+            for event in person_events
+            if getattr(event, "keypoints", None)
+        ]
+        keypoint_count = sum(len(points) for points in keypoint_sets)
+        confidence_values = [
+            float(point[2])
+            for points in keypoint_sets
+            for point in points
+            if len(point) >= 3
+        ]
+        should_write = (
+            stage != "primary"
+            or not person_events
+            or not keypoint_sets
+            or self._pose_diag_frame_index % self._pose_diag_sample_every == 0
+        )
+        if not should_write:
+            return
+        record = {
+            "timestamp": time.time(),
+            "stage": stage,
+            "frame_index": self._pose_diag_frame_index,
+            "imgsz": int(imgsz),
+            "confidence_threshold": float(conf_threshold),
+            "person_count": len(person_events),
+            "keypoint_person_count": len(keypoint_sets),
+            "keypoint_count": keypoint_count,
+            "keypoint_confidence_avg": (
+                sum(confidence_values) / len(confidence_values)
+                if confidence_values
+                else None
+            ),
+            "elapsed_ms": elapsed_ms,
+        }
+        try:
+            with self._pose_diag_lock:
+                self._pose_diag_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._pose_diag_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            logger.debug("pose 진단 로그 기록 실패: %s", exc)
 
     # ── 헬멧 검출 ────────────────────────────────────────────────────
 
@@ -639,9 +880,11 @@ class AIAnalyzer:
         helmet_events: Optional[List[DetectionEvent]],
     ) -> List[Dict]:
         """외형 분석에 필요한 주변 객체 문맥을 합친다."""
-        nearby: List[Dict] = list(bag_objects or [])
-        for event in helmet_events or []:
-            if event.event_type != EventType.HELMET:
+        raw_bags = list(bag_objects or [])
+        raw_helmets = list(helmet_events or [])
+        nearby: List[Dict] = list(raw_bags)
+        for event in raw_helmets:
+            if event.event_type not in (EventType.HELMET, EventType.HEAD):
                 continue
             nearby.append({
                 "class_name": str(event.class_name or event.event_type.value).lower(),
@@ -653,6 +896,12 @@ class AIAnalyzer:
                 "confidence": event.confidence,
                 "metadata": dict(event.metadata or {}),
             })
+        if not nearby:
+            logger.info(
+                "[helmet_debug] nearby_empty bag_count=%d helmet_count=%d",
+                len(raw_bags),
+                len(raw_helmets),
+            )
         return nearby
 
     # ── 공개 API — 이벤트 분류 ───────────────────────────────────────
@@ -779,10 +1028,17 @@ class AIAnalyzer:
     # ── 하위 호환 위임 메서드 (테스트·외부 코드 호환성 유지) ──────────
 
     def _detect_fall_from_keypoints(
-        self, keypoints, idx: int, bbox_width: int, bbox_height: int
+        self,
+        keypoints,
+        idx: int,
+        bbox_width: int,
+        bbox_height: int,
+        bbox_y: int = 0,
     ) -> bool:
         """FallDetector.detect() 위임 — 기존 호출부 호환성 유지."""
-        return self._fall.detect(keypoints, idx, bbox_width, bbox_height)
+        return self._fall.detect(
+            keypoints, idx, bbox_width, bbox_height, bbox_y=bbox_y
+        )
 
     def _validate_person_keypoints(self, keypoints, idx: int) -> bool:
         """FallDetector.validate_person() 위임 — 기존 호출부 호환성 유지."""

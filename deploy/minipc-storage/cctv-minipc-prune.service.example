@@ -1,0 +1,12 @@
+[Unit]
+Description=CCTV MiniPC B-Plan Archive Retention Pruner (14d normal / 90d alert / 7d archive / 80% disk cap)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# 운영 적용 시 User/Group 및 경로를 해당 미니PC 전용 계정에 맞춰 수정한다.
+# 2026-11-30 B안 확정: 일반 검출 14일, 위험·경고 사건 90일, etcd 백업 7일, 디스크 80% 초과 시 우선 정리.
+ExecStart=/usr/bin/python3 -B %h/CCTV-Storage/prune_archive.py --normal-days 14 --alert-days 90 --archive-days 7 --max-disk-percent 80 --owner-archive --apply
+UMask=0077
+Nice=10
+IOSchedulingClass=idle

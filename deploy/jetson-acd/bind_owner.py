@@ -1,0 +1,115 @@
+"""기존 제한 계정으로 인증·담당권 조회만 하고 새 제품 연결 설정을 만든다."""
+
+import argparse
+import json
+import os
+import stat
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from prepare_auth import ROOT, private_directory, save
+from topology import CURRENT, ENDPOINTS, NODES, TARGET
+
+sys.path.insert(0, str(ROOT / "vendor"))
+import client  # noqa: E402
+from etcd_transport import EtcdTLS  # noqa: E402
+
+CLUSTER_ID = "17079394870511146555"
+BOOT_ID = "0f03050c-c839-43d0-9051-c1ee53181b46"
+
+
+def validate_control(control):
+    if (not isinstance(control, dict) or control.get("controller_boot_id") != BOOT_ID
+            or not isinstance(control.get("state"), dict)
+            or control["state"].get("controller_boot_id") != BOOT_ID):
+        raise ValueError("기존 담당권 세대와 불일치: 초기화/덮어쓰기 금지")
+    uuid.UUID(control["controller_boot_id"])
+
+
+def binding_config(directory, source, node_id):
+    private_directory(directory)
+    node = json.loads((directory / "node.json").read_text())
+    if node["node_id"] != node_id:
+        raise ValueError("다른 노드 인증 묶음")
+    if Path("/etc/machine-id").read_text().strip() != node["machine_id"]:
+        raise ValueError("실제 장비 ID 불일치")
+    # 기존 CA/키/계정 파일은 읽기만 하며 원본 token.txt도 교체하지 않는다.
+    for name in ("client.json", "cluster.json", "ca.crt", "client.crt", "client.key", "credentials.json"):
+        path = source / name
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError("현재 계정의 일반 클라이언트 파일 필요")
+    config, context = client.settings(source)
+    if config["user"] != node_id or json.loads((source / "cluster.json").read_text())["cluster_id"] != CLUSTER_ID:
+        raise ValueError("제한 계정 또는 클러스터 ID 불일치")
+    # D는 etcd 멤버가 아닌 클라이언트다. 복구된 A/B/C 3멤버 endpoint 전체가 포함된 설정만 허용한다.
+    if not isinstance(config["endpoints"], list) or not all(e in config["endpoints"] for e in ENDPOINTS):
+        raise ValueError("기존 클라이언트에 A/B/C endpoint 없음")
+    config = dict(config, endpoints=list(ENDPOINTS))
+    client.private(source / "credentials.json")
+    credentials = json.loads((source / "credentials.json").read_text())
+    endpoint = ENDPOINTS[0]
+    answer = client.api(endpoint, context, "/v3/auth/authenticate", {
+        "name": node_id, "password": credentials[node_id],
+    })
+    token = answer["token"]
+    if not isinstance(token, str) or not 0 < len(token) <= 8192 or any(not 32 < ord(c) < 127 for c in token):
+        raise ValueError("인증 토큰 형식 오류")
+    return config, context, token
+
+
+def bind(directory, source, node_id, *, refresh=False):
+    config, context, token = binding_config(directory, source, node_id)
+    staging = directory / "owner-token.pending"
+    save(staging, token)
+    try:
+        peer = EtcdTLS(config["endpoints"], ca_file=str(source / "ca.crt"),
+                       token_file=staging, cluster_id=CLUSTER_ID, timeout=5)
+        peer.context = context
+        # 공용 저장소의 기존 읽기 검증을 재사용하며 txn/initialize는 호출하지 않는다.
+        from src.services.edge_shared_owner.partitioned_storage import PartitionedStore
+        store = PartitionedStore(peer, CLUSTER_ID, None, clock=time.time)
+        control, revision = store.read("control")
+        validate_control(control)
+        owner = {
+            "endpoints": config["endpoints"], "cluster_id": CLUSTER_ID,
+            "controller_boot_id": BOOT_ID, "ca_file": str(source / "ca.crt"),
+            "cert_file": str(source / "client.crt"), "key_file": str(source / "client.key"),
+            "token_file": str(directory / "etcd.token"),
+        }
+        destination = directory / "owner-etcd.json"
+        if refresh:
+            client.private(destination)
+            if json.loads(destination.read_text()) != owner:
+                raise ValueError("연결 설정 변경 감지: 토큰 갱신 중단")
+        else:
+            if destination.exists() or (directory / "etcd.token").exists():
+                raise FileExistsError("기존 연결은 refresh로 확인; 덮어쓰기 금지")
+            save(destination, owner)
+        os.replace(staging, directory / "etcd.token")
+        print(json.dumps({"status": "ETCD_BOUND_READ_ONLY", "node_id": node_id,
+                          "cluster_id": CLUSTER_ID, "controller_boot_id": BOOT_ID,
+                          "control_revision": revision, "runtime_ready": False}))
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--node", choices=NODES, required=True)
+    parser.add_argument("--client", type=Path, required=True)
+    parser.add_argument("--refresh", action="store_true")
+    args = parser.parse_args()
+    if args.client.absolute() != Path.home() / NODES[args.node]["client"]:
+        raise ValueError("장비별 제한 계정 경로 불일치")
+    selected = CURRENT.resolve(strict=True)
+    if selected != Path.home() / ("product-owner-reader-" + args.node + "-v1"):
+        raise ValueError("선택된 호환 실행본 불일치")
+    sys.path.insert(0, str(CURRENT / "application"))
+    bind(TARGET / "nodes" / args.node, args.client.absolute(), args.node, refresh=args.refresh)
+
+
+if __name__ == "__main__":
+    main()

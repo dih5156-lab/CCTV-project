@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily CCTV Jetson 72-hour Closed Session Pruner (%i)
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=600
+Persistent=true
+Unit=cctv-jetson-prune-sessions@%i.service
+
+[Install]
+WantedBy=timers.target

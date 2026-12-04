@@ -1,0 +1,684 @@
+/* 미니PC 통합 관제용 4채널 실시간 WebRTC 및 담당 노드 추론 프리뷰 화면 모듈. */
+
+import {formatNodeLabel, ownershipText} from './node-status.mjs';
+
+const PREVIEW_STATE_LABELS = {
+  not_configured: '추론 프리뷰 설정 없음 · 실시간 WebRTC 모드를 사용하세요.',
+  unassigned: '현재 배정된 추론 노드가 없습니다.',
+  awaiting_inference: '담당 노드 추론 준비 중입니다.',
+  preview_disabled: '제어기 추론 프리뷰 비활성 · 실시간 WebRTC는 계속 시청할 수 있습니다.',
+  awaiting_frame: '담당 노드의 새 추론 프레임을 기다리는 중입니다.',
+};
+
+function decodeBase64Bytes(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function verifySha256Hex(bytes, expectedHex, subtle = globalThis.crypto?.subtle) {
+  if (!/^[a-f0-9]{64}$/.test(String(expectedHex || ''))) return false;
+  if (!subtle || typeof subtle.digest !== 'function') return false;
+  const digestBuf = await subtle.digest('SHA-256', bytes);
+  const hex = Array.from(new Uint8Array(digestBuf), b => b.toString(16).padStart(2, '0')).join('');
+  return hex === expectedHex;
+}
+
+export function liveOwnershipSummary(owner, fpsValue = null) {
+  if (!owner) return {text: '담당 미조회', tone: ''};
+  const base = ownershipText(owner, owner.executing_node || owner.assigned_node || null);
+  const fpsPart = typeof fpsValue === 'number' && Number.isFinite(fpsValue) ? ` · 추론 ${fpsValue.toFixed(1)} FPS` : '';
+  const tone = owner.status === 'confirmed' ? 'good' : (owner.status === 'unassigned' || owner.status === 'unknown' ? 'warn' : 'blue');
+  return {text: base + fpsPart, tone};
+}
+
+export function mountLiveConsole(doc, {
+  fetcher = fetch,
+  subtle = globalThis.crypto?.subtle,
+  urlApi = globalThis.URL,
+  nodePollMs = 5000,
+  previewPollMs = 2000,
+  streamTimeoutMs = 12000,
+} = {}) {
+  const form = doc.querySelector('[data-live-login]');
+  const root = doc.getElementById('camera-preview');
+  if (!form || !root) return;
+
+  const input = doc.querySelector('[data-live-token]');
+  const disconnectBtn = doc.querySelector('[data-live-disconnect]');
+  const statusBadge = doc.querySelector('[data-live-status]');
+  const messageEl = doc.querySelector('[data-live-message]');
+  const allWebrtcBtn = doc.querySelector('[data-live-mode-webrtc]');
+  const allPreviewBtn = doc.querySelector('[data-live-mode-preview]');
+  const layout1Btn = doc.querySelector('[data-live-layout="1ch"]');
+  const layout4Btn = doc.querySelector('[data-live-layout="4ch"]');
+  const fullscreenBtn = doc.querySelector('[data-live-fullscreen]');
+  const liveStageEl = doc.querySelector('#tab-live .live-stage');
+
+  const dialog = doc.getElementById('camera-modal-backdrop');
+  const modalTitle = doc.getElementById('camera-modal-title');
+  const modalId = doc.getElementById('camera-modal-id');
+  const modalFrame = doc.getElementById('camera-modal-frame');
+  const modalPreviewImg = doc.getElementById('camera-modal-preview-image');
+  const modalCloseBtn = doc.getElementById('camera-modal-close');
+  const modalOpenBtn = doc.getElementById('camera-modal-open-stream');
+
+  let token = '';
+  let generation = 0;
+  let cameras = [];
+  let previewConfigured = false;
+  let nodeTimer = null;
+  let nodeExpiry = null;
+  let activeAbort = null;
+  let modalCameraId = '';
+  let modalReturnFocus = null;
+
+  // 카메라별 상태(모드, 타이머, blob URL, 프레임 순번)를 분리 관리해 전환·해제 시 누수를 막는다.
+  const cardStates = new Map();
+
+  const el = (tag, text = '', className = '') => {
+    const node = doc.createElement(tag);
+    if (text !== '') node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+
+  function revokeCardBlob(camState) {
+    if (camState?.blobUrl) {
+      try { urlApi.revokeObjectURL(camState.blobUrl); } catch {}
+      camState.blobUrl = '';
+    }
+  }
+
+  function clearCardTimers(camState) {
+    if (!camState) return;
+    clearTimeout(camState.streamTimer);
+    clearTimeout(camState.previewTimer);
+    clearTimeout(camState.previewExpiry);
+    camState.abort?.abort();
+    camState.streamTimer = null;
+    camState.previewTimer = null;
+    camState.previewExpiry = null;
+    camState.abort = null;
+  }
+
+  function detachIframe(frame) {
+    if (!frame) return;
+    try { frame.src = 'about:blank'; } catch {}
+    frame.removeAttribute('src');
+  }
+
+  function closeModal() {
+    if (!dialog) return;
+    dialog.classList.remove('show');
+    if (dialog.open && typeof dialog.close === 'function') dialog.close();
+    detachIframe(modalFrame);
+    if (modalFrame) modalFrame.hidden = false;
+    if (modalPreviewImg) {
+      modalPreviewImg.hidden = true;
+      modalPreviewImg.removeAttribute('src');
+    }
+    modalCameraId = '';
+    if (modalReturnFocus?.isConnected && typeof modalReturnFocus.focus === 'function') {
+      modalReturnFocus.focus();
+    }
+    modalReturnFocus = null;
+  }
+
+  function cleanupAllCards() {
+    for (const camState of cardStates.values()) {
+      clearCardTimers(camState);
+      revokeCardBlob(camState);
+      detachIframe(camState.iframe);
+    }
+    cardStates.clear();
+  }
+
+  function renderEmpty(title, detail, tone = '') {
+    cleanupAllCards();
+    const box = el('div', '', `empty-state ${tone}`.trim());
+    box.append(el('strong', title));
+    if (detail) box.append(el('span', detail));
+    root.replaceChildren(box);
+  }
+
+  function setTopStatus(text, tone = '') {
+    if (!statusBadge) return;
+    statusBadge.textContent = text;
+    statusBadge.className = `badge ${tone}`.trim();
+  }
+
+  function stop(label = '연결 전', detail = '조회 토큰을 입력하면 4채널 실시간 화면을 불러옵니다.') {
+    generation++;
+    token = '';
+    if (input) input.value = '';
+    clearTimeout(nodeTimer);
+    clearTimeout(nodeExpiry);
+    activeAbort?.abort();
+    nodeTimer = null;
+    nodeExpiry = null;
+    activeAbort = null;
+    closeModal();
+    setTopStatus(label, label.includes('실패') ? 'bad' : '');
+    if (messageEl) messageEl.textContent = detail;
+    renderEmpty(label, detail, label.includes('실패') ? 'bad' : '');
+  }
+
+  function setWebrtcBadge(camState, status) {
+    if (!camState) return;
+    if (status === 'error') {
+      camState.streamFailed = true;
+      camState.modeBadge.className = 'badge bad';
+      camState.modeBadge.textContent = '연결 실패';
+      camState.errorBox.textContent = '스트림 연결 실패 · MediaMTX 또는 카메라 RTSP 연결을 확인하세요.';
+      camState.errorBox.hidden = false;
+      camState.iframe.hidden = true;
+      return;
+    }
+    if (status === 'playing') {
+      camState.streamFailed = false;
+      clearTimeout(camState.streamTimer);
+      camState.modeBadge.className = 'badge good';
+      camState.modeBadge.textContent = '실시간 WebRTC';
+      camState.errorBox.hidden = true;
+      camState.iframe.hidden = false;
+    }
+  }
+
+  function inspectIframe(camState) {
+    try {
+      const fdoc = camState.iframe.contentDocument;
+      if (!fdoc) return;
+      const video = fdoc.querySelector('video');
+      if (!video) {
+        // 동일 출처 응답에 video 요소가 없으면 404/502 오류 응답이므로 정상 재생으로 표시하지 않는다.
+        setWebrtcBadge(camState, 'error');
+        return;
+      }
+      const onReady = () => setWebrtcBadge(camState, 'playing');
+      const onErr = () => setWebrtcBadge(camState, 'error');
+      // 사용자 요청(2026-11-20): 채널 칸과 영상 크기를 맞추도록 동일 출처 재생 화면의 여백(레터박스)을 없앤다.
+      if (video.style) {
+        video.style.width = '100%';
+        video.style.height = '100%';
+        video.style.objectFit = 'fill';
+        video.style.background = '#000';
+      }
+      if (fdoc.body?.style) {
+        fdoc.body.style.margin = '0';
+        fdoc.body.style.background = '#000';
+      }
+      video.addEventListener('loadeddata', onReady);
+      video.addEventListener('playing', onReady);
+      video.addEventListener('error', onErr);
+      if (video.readyState >= 2) onReady();
+    } catch {
+      // 교차 출처 프레임은 내부 접근을 생략한다.
+    }
+  }
+
+  async function pollInferencePreview(camState, currentGen) {
+    if (generation !== currentGen || camState.mode !== 'preview' || !token) return;
+    const abort = new AbortController();
+    camState.abort = abort;
+    const started = performance.now();
+    try {
+      const resp = await fetcher(`/api/v1/live/cameras/${encodeURIComponent(camState.camera.camera_id)}/inference-preview`, {
+        signal: abort.signal,
+        cache: 'no-store',
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: {Authorization: `Bearer ${token}`},
+      });
+      if (generation !== currentGen || camState.mode !== 'preview') return;
+      if (resp.status === 401) {
+        stop('인증 실패', '인증에 실패했습니다. 이전 화면을 지웠으며 조회 토큰을 다시 입력해야 합니다.');
+        return;
+      }
+      if (!resp.ok) throw new Error('preview_http_' + resp.status);
+      const payload = await resp.json();
+      if (generation !== currentGen || camState.mode !== 'preview') return;
+
+      if (payload.preview_state !== 'ok') {
+        revokeCardBlob(camState);
+        camState.previewImg.hidden = true;
+        camState.previewImg.removeAttribute('src');
+        camState.errorBox.textContent = PREVIEW_STATE_LABELS[payload.preview_state] || '추론 프리뷰 미확인';
+        camState.errorBox.hidden = false;
+        camState.modeBadge.className = 'badge warn';
+        camState.modeBadge.textContent = payload.assigned_node
+          ? `배정 ${formatNodeLabel(payload.assigned_node)} · 프리뷰 대기`
+          : '추론 프리뷰 대기';
+        return;
+      }
+
+      const bytes = decodeBase64Bytes(payload.jpeg_base64);
+      const validHash = await verifySha256Hex(bytes, payload.sha256, subtle);
+      if (!validHash) throw new Error('preview_sha256_mismatch');
+      if (generation !== currentGen || camState.mode !== 'preview') return;
+
+      const frameToken = payload.frame?.frame_token;
+      const frameGen = payload.frame?.generation;
+      if (
+        camState.lastAssignment === payload.assignment_id
+        && camState.lastFrameGen !== null
+        && (frameGen < camState.lastFrameGen || (frameGen === camState.lastFrameGen && frameToken <= camState.lastFrameToken))
+      ) {
+        throw new Error('preview_not_advancing');
+      }
+
+      const remainingMs = 2000 - Number(payload.age_seconds || 0) * 1000 - (performance.now() - started);
+      if (remainingMs <= 0) throw new Error('preview_expired');
+
+      const nextBlobUrl = urlApi.createObjectURL(new Blob([bytes], {type: 'image/jpeg'}));
+      revokeCardBlob(camState);
+      camState.blobUrl = nextBlobUrl;
+      camState.lastAssignment = payload.assignment_id;
+      camState.lastFrameGen = frameGen;
+      camState.lastFrameToken = frameToken;
+
+      camState.errorBox.hidden = true;
+      camState.previewImg.src = nextBlobUrl;
+      camState.previewImg.hidden = false;
+      camState.modeBadge.className = 'badge good';
+      camState.modeBadge.textContent = `추론 프리뷰 · ${formatNodeLabel(payload.assigned_node)} (e${payload.epoch})`;
+      if (modalCameraId === camState.camera.camera_id && modalPreviewImg && !modalPreviewImg.hidden) {
+        modalPreviewImg.src = nextBlobUrl;
+      }
+
+      clearTimeout(camState.previewExpiry);
+      camState.previewExpiry = setTimeout(() => {
+        if (generation !== currentGen || camState.mode !== 'preview') return;
+        revokeCardBlob(camState);
+        camState.previewImg.hidden = true;
+        camState.previewImg.removeAttribute('src');
+        camState.errorBox.textContent = '새 추론 프레임 갱신 대기 중입니다.';
+        camState.errorBox.hidden = false;
+        camState.modeBadge.className = 'badge warn';
+        camState.modeBadge.textContent = '프레임 갱신 대기';
+      }, Math.max(120, remainingMs));
+    } catch {
+      if (generation === currentGen && camState.mode === 'preview') {
+        revokeCardBlob(camState);
+        camState.previewImg.hidden = true;
+        camState.previewImg.removeAttribute('src');
+        camState.errorBox.textContent = '담당 추론 프리뷰를 확인하지 못했습니다.';
+        camState.errorBox.hidden = false;
+        camState.modeBadge.className = 'badge bad';
+        camState.modeBadge.textContent = '프리뷰 조회 실패';
+      }
+    } finally {
+      if (generation === currentGen && camState.mode === 'preview' && token) {
+        camState.previewTimer = setTimeout(() => pollInferencePreview(camState, currentGen), previewPollMs);
+      }
+    }
+  }
+
+  function applyCardMode(camState, nextMode, currentGen = generation) {
+    clearCardTimers(camState);
+    revokeCardBlob(camState);
+    camState.mode = nextMode;
+    camState.lastAssignment = '';
+    camState.lastFrameGen = null;
+    camState.lastFrameToken = null;
+
+    if (nextMode === 'preview') {
+      detachIframe(camState.iframe);
+      camState.iframe.hidden = true;
+      camState.previewImg.hidden = true;
+      camState.errorBox.textContent = '담당 노드의 추론 프리뷰를 조회하는 중입니다.';
+      camState.errorBox.hidden = false;
+      camState.modeBadge.className = 'badge blue';
+      camState.modeBadge.textContent = '추론 프리뷰 조회 중';
+      camState.toggleBtn.textContent = '실시간 WebRTC';
+      pollInferencePreview(camState, currentGen);
+      return;
+    }
+
+    camState.previewImg.hidden = true;
+    camState.previewImg.removeAttribute('src');
+    camState.toggleBtn.textContent = '추론 프리뷰';
+    if (!camState.camera.webrtc_path) {
+      camState.iframe.hidden = true;
+      camState.errorBox.textContent = '스트림 미설정 · WebRTC 경로가 지정되지 않았습니다.';
+      camState.errorBox.hidden = false;
+      camState.modeBadge.className = 'badge warn';
+      camState.modeBadge.textContent = '스트림 미설정';
+      return;
+    }
+
+    camState.streamFailed = false;
+    camState.errorBox.hidden = true;
+    camState.iframe.hidden = false;
+    camState.modeBadge.className = 'badge warn';
+    camState.modeBadge.textContent = '스트림 확인 중';
+    camState.iframe.src = camState.camera.webrtc_path;
+    camState.streamTimer = setTimeout(() => {
+      if (generation !== currentGen || camState.mode !== 'webrtc') return;
+      if (camState.modeBadge.textContent === '스트림 확인 중') {
+        setWebrtcBadge(camState, 'error');
+      }
+    }, streamTimeoutMs);
+  }
+
+  function openModalForCamera(cameraId, trigger) {
+    const camState = cardStates.get(cameraId);
+    if (!camState || !dialog) return;
+    if (camState.mode === 'webrtc' && (!camState.camera.webrtc_path || camState.streamFailed)) {
+      if (messageEl) messageEl.textContent = `${cameraId}: 현재 연결된 실시간 스트림이 없어 확대할 수 없습니다.`;
+      return;
+    }
+    if (camState.mode === 'preview' && !camState.blobUrl) {
+      if (messageEl) messageEl.textContent = `${cameraId}: 표시 가능한 추론 프리뷰 프레임이 없습니다.`;
+      return;
+    }
+    modalReturnFocus = trigger || doc.activeElement;
+    modalCameraId = cameraId;
+    if (modalTitle) modalTitle.textContent = camState.camera.name || cameraId;
+    if (modalId) modalId.textContent = cameraId;
+    if (!dialog.open && typeof dialog.showModal === 'function') dialog.showModal();
+    dialog.classList.add('show');
+
+    if (camState.mode === 'preview') {
+      detachIframe(modalFrame);
+      if (modalFrame) modalFrame.hidden = true;
+      if (modalPreviewImg) {
+        modalPreviewImg.src = camState.blobUrl;
+        modalPreviewImg.hidden = false;
+      }
+      if (modalOpenBtn) modalOpenBtn.hidden = true;
+    } else {
+      if (modalPreviewImg) {
+        modalPreviewImg.hidden = true;
+        modalPreviewImg.removeAttribute('src');
+      }
+      if (modalOpenBtn) modalOpenBtn.hidden = false;
+      if (modalFrame) {
+        modalFrame.hidden = false;
+        modalFrame.src = camState.camera.webrtc_path;
+      }
+    }
+    modalCloseBtn?.focus();
+  }
+
+  function renderCards(currentGen) {
+    cleanupAllCards();
+    root.replaceChildren();
+    if (!cameras.length) {
+      renderEmpty('등록된 라이브 채널이 없습니다.', 'live-config.json의 카메라 목록을 확인하세요.', 'warn');
+      return;
+    }
+    for (const camera of cameras) {
+      const card = el('div', '', 'camera-card');
+      card.dataset.cameraModal = camera.camera_id;
+      card.title = '채널 화면을 클릭하면 크게 확대합니다';
+
+      const viewport = el('div', '', 'camera-viewport');
+      const iframe = el('iframe', '');
+      iframe.title = `${camera.name || camera.camera_id} 실시간 WebRTC`;
+      iframe.setAttribute('allow', 'autoplay; fullscreen; picture-in-picture');
+      iframe.tabIndex = -1;
+
+      const previewImg = el('img', '', 'live-inference-preview');
+      previewImg.alt = `${camera.name || camera.camera_id} 담당 노드 추론 프리뷰`;
+      previewImg.hidden = true;
+
+      const errorBox = el('div', '스트림 확인 중', 'camera-error');
+      errorBox.hidden = true;
+
+      const zoomSurface = el('div', '', 'camera-zoom-surface');
+      zoomSurface.setAttribute('aria-hidden', 'true');
+      zoomSurface.title = '클릭하여 채널 확대';
+      viewport.append(iframe, previewImg, errorBox, zoomSurface);
+
+      const caption = el('div', '', 'camera-caption');
+      const titleWrap = el('div', '', 'camera-title-wrap');
+      const nameEl = el('strong', camera.name || camera.camera_id, 'camera-title-name');
+      const locText = camera.location ? `${camera.location} · ${camera.camera_id}` : camera.camera_id;
+      const locEl = el('span', locText, 'camera-title-location');
+      titleWrap.append(nameEl, locEl);
+      const metaWrap = el('div', '', 'camera-meta');
+      const modeBadge = el('span', '스트림 확인 중', 'badge warn');
+      const ownerBadge = el('span', camera.origin_node ? `원래 ${formatNodeLabel(camera.origin_node)} · 담당 미조회` : '담당 미조회', 'badge');
+      const expandBtn = el('button', '확대');
+      expandBtn.type = 'button';
+      expandBtn.dataset.liveExpand = camera.camera_id;
+      expandBtn.setAttribute('aria-label', `${camera.name || camera.camera_id} 영상 확대`);
+      expandBtn.setAttribute('aria-haspopup', 'dialog');
+
+      const toggleBtn = el('button', '추론 프리뷰');
+      toggleBtn.type = 'button';
+      toggleBtn.dataset.liveToggleMode = camera.camera_id;
+      toggleBtn.disabled = !previewConfigured;
+      if (!previewConfigured) toggleBtn.title = '제어기 추론 프리뷰 설정 전';
+      // 사용자 요청(2026-11-20): 화면이 나오지 않는 추론 프리뷰 버튼은 노출하지 않는다(기능 코드는 비활성 보존).
+      toggleBtn.hidden = true;
+
+      metaWrap.append(modeBadge, ownerBadge, expandBtn, toggleBtn);
+      caption.append(titleWrap, metaWrap);
+      card.append(viewport, caption);
+      root.append(card);
+
+      const camState = {
+        camera,
+        card,
+        nameEl,
+        locEl,
+        iframe,
+        previewImg,
+        errorBox,
+        modeBadge,
+        ownerBadge,
+        expandBtn,
+        toggleBtn,
+        mode: 'webrtc',
+        streamFailed: false,
+        streamTimer: null,
+        previewTimer: null,
+        previewExpiry: null,
+        abort: null,
+        blobUrl: '',
+        lastAssignment: '',
+        lastFrameGen: null,
+        lastFrameToken: null,
+      };
+      iframe.addEventListener('error', () => setWebrtcBadge(camState, 'error'));
+      iframe.addEventListener('load', () => inspectIframe(camState));
+      expandBtn.addEventListener('click', () => openModalForCamera(camera.camera_id, expandBtn));
+      toggleBtn.addEventListener('click', () => {
+        applyCardMode(camState, camState.mode === 'webrtc' ? 'preview' : 'webrtc', currentGen);
+      });
+      // 채널 영상 영역 클릭(단일 클릭·더블클릭 모두 지원) 시 즉시 전체 확대창을 연다.
+      zoomSurface.addEventListener('click', event => {
+        event?.preventDefault?.();
+        openModalForCamera(camera.camera_id, expandBtn);
+      });
+      card.addEventListener('dblclick', event => {
+        if (event?.target?.closest?.('button, a, input, select, summary, .camera-tools')) return;
+        event?.preventDefault?.();
+        openModalForCamera(camera.camera_id, expandBtn);
+      });
+
+      cardStates.set(camera.camera_id, camState);
+      applyCardMode(camState, 'webrtc', currentGen);
+    }
+  }
+
+  function clearOwnershipBadges(label = '담당 상태 미확인') {
+    for (const camState of cardStates.values()) {
+      camState.ownerBadge.className = 'badge warn';
+      camState.ownerBadge.textContent = label;
+    }
+  }
+
+  async function pollNodeOwnership(currentGen) {
+    if (generation !== currentGen || !token || doc.body.dataset.nodeStatus !== 'enabled') return;
+    const started = performance.now();
+    try {
+      const resp = await fetcher('/api/v1/system/nodes', {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: {Authorization: `Bearer ${token}`},
+      });
+      if (generation !== currentGen) return;
+      if (resp.status === 401) {
+        stop('인증 실패', '인증에 실패했습니다. 조회 토큰을 다시 입력해야 합니다.');
+        return;
+      }
+      if (!resp.ok) throw new Error('nodes_failed');
+      const data = await resp.json();
+      if (generation !== currentGen) return;
+
+      const serverWaitMs = Math.max(0, Number(data.processing_seconds || 0) * 1000);
+      const rttMs = Math.max(0, performance.now() - started - serverWaitMs);
+      const lifetimeMs = Number(data.expires_in_seconds || 0) * 1000 - rttMs;
+      if (lifetimeMs <= 0) {
+        clearOwnershipBadges('담당 표본 만료');
+        return;
+      }
+
+      const fpsByCamera = new Map();
+      for (const node of data.nodes || []) {
+        if (node.freshness !== 'online' || node.simulation !== false) continue;
+        for (const cam of node.cameras || []) {
+          if (cam.freshness === 'online' && cam.reported_status === 'running' && typeof cam.inference_fps === 'number') {
+            fpsByCamera.set(cam.camera_id, cam.inference_fps);
+          }
+        }
+      }
+      const owners = new Map((data.ownerships || []).map(item => [item.camera_id, item]));
+      for (const [camId, camState] of cardStates.entries()) {
+        const summary = liveOwnershipSummary(owners.get(camId), fpsByCamera.get(camId) ?? null);
+        camState.ownerBadge.className = `badge ${summary.tone}`.trim();
+        camState.ownerBadge.textContent = summary.text;
+      }
+      clearTimeout(nodeExpiry);
+      nodeExpiry = setTimeout(() => {
+        if (generation === currentGen) clearOwnershipBadges('담당 갱신 대기');
+      }, lifetimeMs);
+    } catch {
+      if (generation === currentGen) clearOwnershipBadges('담당 조회 실패');
+    } finally {
+      if (generation === currentGen && token && doc.body.dataset.nodeStatus === 'enabled') {
+        nodeTimer = setTimeout(() => pollNodeOwnership(currentGen), nodePollMs);
+      }
+    }
+  }
+
+  async function connect(nextToken) {
+    const currentGen = ++generation;
+    token = nextToken;
+    activeAbort?.abort();
+    const abort = new AbortController();
+    activeAbort = abort;
+    setTopStatus('연결 중', 'blue');
+    if (messageEl) messageEl.textContent = '4채널 카메라 구성을 확인하고 있습니다.';
+    try {
+      const resp = await fetcher('/api/v1/live/cameras', {
+        signal: abort.signal,
+        cache: 'no-store',
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: {Authorization: `Bearer ${token}`},
+      });
+      if (generation !== currentGen) return;
+      if (resp.status === 401) {
+        stop('인증 실패', '인증에 실패했습니다. 이전 화면을 지웠으며 조회 토큰을 다시 입력해야 합니다.');
+        return;
+      }
+      if (!resp.ok) throw new Error('live_cameras_failed');
+      const data = await resp.json();
+      if (generation !== currentGen) return;
+      cameras = Array.isArray(data.cameras) ? data.cameras : [];
+      previewConfigured = Boolean(data.preview_configured);
+      if (allPreviewBtn) allPreviewBtn.disabled = !previewConfigured;
+      setTopStatus(`${cameras.length}채널 연결됨`, 'good');
+      if (messageEl) {
+        messageEl.textContent = '실시간 WebRTC 4채널 AI 탐지 영상을 표시합니다.';
+      }
+      renderCards(currentGen);
+      if (doc.body.dataset.nodeStatus === 'enabled') {
+        pollNodeOwnership(currentGen);
+      }
+    } catch {
+      if (generation === currentGen) {
+        stop('조회 실패', '라이브 채널 구성을 불러오지 못했습니다. 서버 설정과 네트워크를 확인하세요.');
+      }
+    }
+  }
+
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const candidate = input?.value.trim() || '';
+    if (input) input.value = '';
+    if (!candidate) {
+      stop('연결 전', '조회 토큰을 입력하세요.');
+      return;
+    }
+    connect(candidate);
+  });
+
+  disconnectBtn?.addEventListener('click', () => stop());
+  allWebrtcBtn?.addEventListener('click', () => {
+    for (const camState of cardStates.values()) applyCardMode(camState, 'webrtc', generation);
+  });
+  allPreviewBtn?.addEventListener('click', () => {
+    if (!previewConfigured) return;
+    for (const camState of cardStates.values()) applyCardMode(camState, 'preview', generation);
+  });
+
+  // 현장 관제 화면의 1분할/4분할 레이아웃 전환과 전체화면 토글을 지원한다.
+  function setLiveLayout(mode) {
+    const isOne = mode === '1ch';
+    root.classList?.toggle?.('grid-1ch', isOne);
+    root.classList?.toggle?.('grid-4ch', !isOne);
+    layout1Btn?.setAttribute?.('aria-pressed', String(isOne));
+    layout4Btn?.setAttribute?.('aria-pressed', String(!isOne));
+  }
+  layout1Btn?.addEventListener('click', () => setLiveLayout('1ch'));
+  layout4Btn?.addEventListener('click', () => setLiveLayout('4ch'));
+  fullscreenBtn?.addEventListener('click', () => {
+    const target = liveStageEl || root;
+    if (doc.fullscreenElement && typeof doc.exitFullscreen === 'function') {
+      doc.exitFullscreen().catch?.(() => {});
+    } else if (target && typeof target.requestFullscreen === 'function') {
+      target.requestFullscreen().catch?.(() => {});
+    }
+  });
+
+  modalCloseBtn?.addEventListener('click', closeModal);
+  dialog?.addEventListener('cancel', event => {
+    event.preventDefault();
+    closeModal();
+  });
+  dialog?.addEventListener('click', event => {
+    if (event.target === dialog) closeModal();
+  });
+  modalOpenBtn?.addEventListener('click', () => {
+    const camState = cardStates.get(modalCameraId);
+    if (camState?.camera?.webrtc_path && doc.defaultView?.open) {
+      doc.defaultView.open(camState.camera.webrtc_path, '_blank', 'noopener,noreferrer');
+    }
+  });
+  doc.defaultView?.addEventListener('pagehide', () => stop());
+
+  function updateCameraLocation(cameraId, nextName, nextLocation) {
+    const camState = cardStates.get(cameraId);
+    if (!camState) return;
+    if (nextName) camState.camera.name = nextName;
+    camState.camera.location = nextLocation || '';
+    if (camState.nameEl) camState.nameEl.textContent = camState.camera.name || cameraId;
+    if (camState.locEl) {
+      camState.locEl.textContent = camState.camera.location
+        ? `${camState.camera.location} · ${cameraId}`
+        : cameraId;
+    }
+  }
+
+  renderEmpty('연결 전', '상단 관제 인증에 조회 토큰을 입력하면 4채널 실시간 화면을 불러옵니다.');
+  const api = {connect, stop, updateCameraLocation};
+  if (doc.defaultView) doc.defaultView.__cctvLiveController = api;
+  return api;
+}

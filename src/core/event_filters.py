@@ -174,8 +174,10 @@ class CumulativeViolationFilter:
             violation_types if violation_types is not None else {"head", "fall_detected"}
         )
         self.enabled = enabled
-        self._history: Dict[Tuple[str, int], deque] = {}
-        self._last_seen: Dict[Tuple[str, int], float] = {}
+        self._history: Dict[Tuple[str, int, str], deque] = {}
+        self._last_seen: Dict[Tuple[str, int, str], float] = {}
+        self._last_frame: Dict[Tuple[str, int, str], Tuple[int, int, int]] = {}
+        self._history_timeout: Optional[float] = None
         self._lock = Lock()
 
     def filter(self, camera_id: str, events: List[DetectionEvent]) -> List[DetectionEvent]:
@@ -183,45 +185,67 @@ class CumulativeViolationFilter:
             return events
 
         filtered: List[DetectionEvent] = []
-        seen_ids = {event.object_id for event in events if event.object_id is not None}
-        violation_ids = {
-            event.object_id
-            for event in events
-            if event.object_id is not None and event.event_type.value in self.violation_types
-        }
-
-        violation_summary: Dict[Tuple[str, int], Tuple[int, int]] = {}
+        observations: Dict[int, List[DetectionEvent]] = {}
+        for event in events:
+            if event.object_id is not None:
+                observations.setdefault(event.object_id, []).append(event)
+        violation_summary: Dict[Tuple[str, int, str], Tuple[int, int]] = {}
         now = time.time()
 
         with self._lock:
-            # _history 업데이트 및 violation_summary 수집.
-            # violation_summary 는 로컬 변수이므로 락 해제 후에도 안전하게 읽을 수 있음.
-            for object_id in seen_ids:
-                key = self._history_key(camera_id, object_id)
-                if key not in self._history:
-                    self._history[key] = deque(maxlen=self.history_max_size)
-                history = self._history[key]
-                history.append(object_id in violation_ids)
-                self._last_seen[key] = now
+            for object_id, observed_events in observations.items():
+                kinds = {event.event_type.value for event in observed_events}
+                for violation_type in self.violation_types:
+                    # PERSON/tracker 콜백은 안전모 미추론이다. HELMET만 HEAD의 음성 관측이다.
+                    if violation_type == "head":
+                        relevant = [event for event in observed_events
+                                    if event.event_type.value in {"head", "helmet"}]
+                        if not relevant:
+                            continue
+                        positive = "head" in kinds and "helmet" not in kinds
+                    else:
+                        relevant = observed_events
+                        positive = violation_type in kinds
+                    key = self._history_key(camera_id, object_id, violation_type)
+                    frame = self._frame_key(relevant[0])
+                    previous_frame = self._last_frame.get(key)
+                    if self._history_timeout is not None and (
+                        now - self._last_seen.get(key, now) > self._history_timeout
+                    ):
+                        self._history.pop(key, None)
+                        self._last_frame.pop(key, None)
+                        previous_frame = None
+                    history = self._history.setdefault(key, deque(maxlen=self.history_max_size))
+                    if frame is not None and previous_frame is not None:
+                        if frame[0] == previous_frame[0] and frame[1] < previous_frame[1]:
+                            continue
+                        if frame[:2] == previous_frame[:2] and frame[2] <= previous_frame[2]:
+                            # 같은 프레임은 한 번만 센다. 뒤늦은 HELMET은 음성으로 합친다.
+                            if frame == previous_frame and history:
+                                history[-1] = history[-1] and positive
+                            continue
+                        if frame[:2] != previous_frame[:2]:
+                            history.clear()
+                    history.append(positive)
+                    self._last_seen[key] = now
+                    if frame is None:
+                        self._last_frame.pop(key, None)
+                    else:
+                        self._last_frame[key] = frame
+                    if positive:
+                        violation_summary[key] = (sum(history), len(history))
 
-            for event in events:
-                if event.object_id is None:
-                    continue
-                if event.event_type.value not in self.violation_types:
-                    continue
-                key = self._history_key(camera_id, event.object_id)
-                history = self._history.get(key, deque())
-                violation_summary[key] = (sum(history), len(history))
-
+        emitted_keys = set()
         for event in events:
             if event.event_type.value not in self.violation_types or event.object_id is None:
                 filtered.append(event)
                 continue
 
-            key = self._history_key(camera_id, event.object_id)
+            key = self._history_key(camera_id, event.object_id, event.event_type.value)
             violation_count, history_size = violation_summary.get(key, (0, 0))
-            if violation_count >= self.violation_threshold:
+            if violation_count >= self.violation_threshold and key not in emitted_keys:
                 filtered.append(event)
+                emitted_keys.add(key)
                 logger.info(
                     "[%s] 객체 %s: 누적 판정 결과 위반 (%s/%s) -> %s",
                     camera_id,
@@ -250,6 +274,7 @@ class CumulativeViolationFilter:
             for key in keys:
                 self._history.pop(key, None)
                 self._last_seen.pop(key, None)
+                self._last_frame.pop(key, None)
 
         return len(keys)
 
@@ -257,10 +282,13 @@ class CumulativeViolationFilter:
         cutoff = time.time() - timeout_seconds
         removed = 0
         with self._lock:
+            # 기존 cleanup 주기 사이에도 긴 미추론 이후 첫 관측에 오래된 이력을 더하지 않는다.
+            self._history_timeout = timeout_seconds
             for key, last_seen in list(self._last_seen.items()):
                 if last_seen < cutoff:
                     self._last_seen.pop(key, None)
                     self._history.pop(key, None)
+                    self._last_frame.pop(key, None)
                     removed += 1
         return removed
 
@@ -269,14 +297,24 @@ class CumulativeViolationFilter:
             return len(self._history)
 
     @staticmethod
-    def _history_key(camera_id: str, object_id: int) -> Tuple[str, int]:
-        return camera_id, object_id
+    def _history_key(camera_id: str, object_id: int, violation_type: str) -> Tuple[str, int, str]:
+        return camera_id, object_id, violation_type
+
+    @staticmethod
+    def _frame_key(event: DetectionEvent) -> Optional[Tuple[int, int, int]]:
+        identity = (event.metadata or {}).get("frame_identity")
+        if not isinstance(identity, dict):
+            return None
+        values = tuple(identity.get(name) for name in ("source_id", "generation", "frame_token"))
+        if any(type(value) is not int or value < 0 for value in values):
+            return None
+        return values
 
     def _keys_for_purge(
         self,
         camera_id: str,
         object_ids: Optional[Iterable[int]],
-    ) -> List[Tuple[str, int]]:
+    ) -> List[Tuple[str, int, str]]:
         if object_ids is None:
             return [key for key in list(self._history.keys()) if key[0] == camera_id]
 

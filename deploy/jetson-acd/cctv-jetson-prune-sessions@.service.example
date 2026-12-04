@@ -1,0 +1,14 @@
+[Unit]
+Description=CCTV Jetson 72-hour Closed Session Folder Pruner (%i)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=sawwave
+Group=sawwave
+# 종료(cleanup.json) + 전송 완료(minipc-legacy-drained.json, 미저장 0건) + 72시간 경과 세션만 정리한다.
+# 봉인된 시험 세션(minipc-sealed.json)은 기본 보존하며 0600 요약 로그(~/jetson-session-prune.jsonl)를 남긴다.
+ExecStart=/usr/bin/python3 -B /home/sawwave/product-acd-handoff-v1/prune_sessions.py --node %i --hours 72 --apply
+UMask=0077
+Nice=10
+IOSchedulingClass=idle

@@ -48,6 +48,8 @@ data/archive/
 data/face_snapshots/
 data/insightface/
 data/runtime/
+# 보드별 모델 준비본은 로컬 산출물이며 원본 해시는 진행 기록에 보존한다.
+data/deploy/
 snapshots/
 logs/
 tmp_probe_dir/
@@ -76,6 +78,8 @@ desktop.ini
 # 환경설정 (개인정보)
 .env
 .env.jetson
+# 환경 백업에도 실제 인증값이 남으므로 예제 파일과 분리한다.
+.env.*.backup*
 
 # parser code  (테스트 및 코드 리뷰용)
 parser-code/
@@ -118,6 +122,12 @@ models/commercial_face/*.onnx
 models/commercial_face/*.LICENSE
 models/experiments/
 models/training/
+# 하위 모델 폴더의 가중치도 로컬에 보존하고 명세·라벨만 버전 관리한다.
+models/**/*.pt
+models/**/*.onnx
+models/**/*.pkl
+models/**/*.joblib
+models/**/*.pdiparams
 
 .venv/
 .venv-par/
@@ -125,6 +135,7 @@ models/training/
 .venv-mediapipe/
 .venv-jetson-train/
 .venv-code-review-graph/
+.training_env/
 
 # 로컬 에이전트/코드리뷰 도구 설정
 .claude/
@@ -138,6 +149,8 @@ models/training/
 .mcp.json
 opencode.jsonc
 AGENTS.md
+# 프로젝트 공통 Codex 규칙은 새 작업 폴더에도 전달되도록 관리한다.
+!/AGENTS.md
 CLAUDE.md
 CODEBUDDY.md
 GEMINI.md
@@ -156,9 +169,16 @@ data/*.jsonl.*
 data/fall_eval/
 data/fall_review_clips/
 data/fall_dataset/
+
+# 대용량 외부 학습 데이터와 인증 파일은 원격 저장소에 올리지 않는다.
+archive*.zip
+data/datasets/coco_pose/
+kaggle.json
 data/datasets/
+tools/aihub/aihubshell
 data/backups/
 data/training/
 Sample/
 # Added by code-review-graph
 .code-review-graph/
+.codebase-memory/

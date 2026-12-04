@@ -18,7 +18,20 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.canonical_event import canonicalize_event_payload, get_payload_event_type  # noqa: E402
+from src.canonical_event import (  # noqa: E402
+    canonicalize_event_payload,
+    get_payload_event_type,
+)
+from src.core.sensor_detection import SensorAlertEvent  # noqa: E402
+
+# 센서 규칙 경로가 생성하는 이벤트는 영상 기본값으로 오분류되지 않도록 별도 집합으로 검증한다.
+SENSOR_EVENT_TYPES = {
+    "tilt_alert",
+    "temperature_alert",
+    "vibration_alert",
+    "sensor_fault",
+    "sensor_temperature",
+}
 
 EVENT_TYPES = {
     "person",
@@ -125,6 +138,12 @@ def validate_payload(payload: Mapping[str, Any], *, index: int = 0) -> dict[str,
             errors.append("legacy type was not preserved during canonicalization")
         if not isinstance(canonical.get("event"), Mapping):
             errors.append("canonical event must be an object")
+        elif event_type in SENSOR_EVENT_TYPES:
+            # 센서 이벤트가 vision 기본값(ai_detection_event/vision)으로 오분류된 채 통과하는 것을 차단한다.
+            if canonical.get("message_type") != "sensor_event":
+                errors.append("sensor event must have message_type='sensor_event'")
+            if canonical["event"].get("source_type") != "sensor":
+                errors.append("sensor event must have event.source_type='sensor'")
     except Exception as exc:  # pragma: no cover - defensive boundary for CLI input
         errors.append(f"canonicalization failed: {exc}")
 
@@ -154,7 +173,15 @@ def _sample_payloads() -> list[dict[str, Any]]:
         {**base, "type": "crowd_warning", "metadata": {"person_count": 10, "threshold": 8}},
         {**base, "type": "appearance_match", "metadata": {"upper_color": "blue", "lower_color": "black", "has_helmet": True}},
         {**base, "type": "unsafe_behavior", "metadata": {"reason": "restricted_motion"}},
-        {"device_id": "sensor-01", "type": "tilt_alert", "timestamp": 1770000000.0, "metadata": {"telemetry": {"angle_x_deg": 52.0}}},
+        # 실제 센서 생성 경로의 payload를 사용해 message_type/source_type 계약까지 함께 검증한다.
+        SensorAlertEvent(
+            camera_id="sensor-01",
+            event_type="tilt_alert",
+            severity="critical",
+            message="기울기 이상 감지 (52.0°)",
+            timestamp=1770000000.0,
+            metadata={"source": "lora_tlv", "telemetry": {"angle_x_deg": 52.0}},
+        ).to_payload(),
     ]
 
 

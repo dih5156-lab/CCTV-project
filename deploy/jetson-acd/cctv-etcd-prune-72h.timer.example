@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily CCTV Shared etcd 72-hour History Archive/Prune Schedule
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=600
+Persistent=true
+Unit=cctv-etcd-prune-72h.service
+
+[Install]
+WantedBy=timers.target

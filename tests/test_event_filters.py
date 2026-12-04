@@ -3,6 +3,9 @@ test_event_filters.py — TrackManager / CumulativeViolationFilter 단위 테스
 """
 import time
 
+import pytest
+
+from src.core._deepstream_event_queue import apply_existing_event_pipeline
 from src.core.event_filters import CumulativeViolationFilter, TrackManager
 from src.core.events import DetectionEvent, EventType
 
@@ -176,3 +179,131 @@ class TestCumulativeViolationFilter:
         for t in threads:
             t.join()
         assert errors == []
+
+
+def _frame_event(kind, frame_num, object_id=37, generation=1):
+    event = _evt(kind, object_id)
+    event.metadata = {"frame_identity": {
+        "source_id": 0, "generation": generation,
+        "frame_token": frame_num + 1, "frame_num": frame_num,
+        "source_pts_ns": frame_num * 33_333_333,
+    }}
+    return event
+
+
+@pytest.mark.parametrize("interval", [0, 1])
+def test_head_observations_survive_person_and_tracker_callbacks(interval):
+    """실제 공통 파이프라인에서 미추론 PERSON이 맨머리 관측을 지우면 안 된다."""
+    violation_filter = CumulativeViolationFilter(3, 2, {"head"})
+    track_manager = TrackManager(track_timeout=10, max_missed_frames=30)
+    queued = []
+    def submit(events):
+        apply_existing_event_pipeline(
+            camera_name=CAM, events=events,
+            assign_synthetic_object_ids=lambda camera, batch: batch,
+            track_manager=track_manager, violation_filter=violation_filter,
+            submit_face_work=lambda *_: None, zone_manager=None,
+            enqueue_zone_events_cb=lambda *_: None,
+            enqueue_event=lambda event, camera: queued.append(event),
+            add_filtered_event_count=lambda _: None,
+        )
+    for frame_num in range(12):
+        submit([_frame_event("person", frame_num)])
+        if frame_num % (interval + 1) == 0:
+            submit([_frame_event("head", frame_num)])
+        submit([_frame_event("person", frame_num)])
+    assert sum(e.event_type == EventType.HEAD for e in queued) == 12 // (interval + 1) - 1
+
+
+def test_head_only_counts_model_observations_and_helmet_negatives():
+    f = CumulativeViolationFilter(3, 2, {"head"})
+    def observe(kind, frame):
+        return f.filter(CAM, [_frame_event(kind, frame)])
+    assert observe("head", 0) == []
+    assert len(observe("head", 1)) == 1
+    for frame in range(2, 20):
+        assert len(observe("person", frame)) == 1
+    for frame in range(20, 23):
+        assert len(observe("helmet", frame)) == 1
+    assert observe("head", 23) == []
+    assert len(observe("head", 24)) == 1
+
+
+def test_head_duplicate_frame_cannot_reach_threshold_or_emit_again():
+    f = CumulativeViolationFilter(3, 2, {"head"})
+    assert f.filter(CAM, [_frame_event("head", 0)]) == []
+    assert f.filter(CAM, [_frame_event("head", 0)]) == []
+    assert len(f.filter(CAM, [_frame_event("head", 1)])) == 1
+    assert f.filter(CAM, [_frame_event("head", 1)]) == []
+
+
+@pytest.mark.parametrize("order", [("head", "helmet"), ("helmet", "head")])
+def test_same_frame_head_helmet_conflict_is_not_positive(order):
+    for split_callbacks in (False, True):
+        f = CumulativeViolationFilter(3, 2, {"head"})
+        events = [_frame_event(kind, 0) for kind in order]
+        result = []
+        for batch in ([[e] for e in events] if split_callbacks else [events]):
+            result += f.filter(CAM, batch)
+        assert [e.event_type for e in result] == [EventType.HELMET]
+        assert f.filter(CAM, [_frame_event("head", 1)]) == []
+        assert len(f.filter(CAM, [_frame_event("head", 2)])) == 1
+
+
+def test_head_history_isolated_by_camera_violation_and_stream_generation():
+    f = CumulativeViolationFilter(3, 2, {"head", "fall_detected"})
+    assert f.filter("cam_a", [_frame_event("head", 0)]) == []
+    assert f.filter("cam_b", [_frame_event("head", 0)]) == []
+    assert f.filter("cam_a", [_frame_event("fall_detected", 1)]) == []
+    assert len(f.filter("cam_a", [_frame_event("head", 2)])) == 1
+    assert f.filter("cam_a", [_frame_event("head", 0, generation=2)]) == []
+
+
+def test_head_person_callbacks_do_not_extend_cleanup_or_allocate_history(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("src.core.event_filters.time.time", lambda: clock[0])
+    f = CumulativeViolationFilter(3, 2, {"head"})
+    assert f.filter(CAM, [_frame_event("head", 0)]) == []
+    clock[0] = 111.0
+    for object_id in range(100):
+        f.filter(CAM, [_frame_event("person", 1, object_id)])
+    assert f.history_size() == 1
+    assert f.cleanup(10.0) == 1
+    assert f.history_size() == 0
+    assert f.filter(CAM, [_frame_event("head", 2)]) == []
+    for frame in range(3, 20):
+        f.filter(CAM, [_frame_event("head", frame)])
+    assert len(next(iter(f._history.values()))) == 3
+    assert f.purge(CAM, [37]) == 1
+    assert f.history_size() == 0
+
+
+@pytest.mark.parametrize("order", [("head", "helmet"), ("helmet", "head")])
+def test_head_helmet_conflict_at_threshold_and_duplicate_batch(order):
+    f = CumulativeViolationFilter(3, 2, {"head"})
+    assert f.filter(CAM, [_frame_event("head", 0)]) == []
+    assert [event.event_type for event in f.filter(
+        CAM, [_frame_event(kind, 1) for kind in order]
+    )] == [EventType.HELMET]
+    repeated = [_frame_event("head", 2), _frame_event("head", 2)]
+    assert len(f.filter(CAM, repeated)) == 1
+    assert f.filter(CAM, repeated) == []
+
+
+def test_head_history_expires_before_periodic_cleanup_and_rejects_old_frame(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("src.core.event_filters.time.time", lambda: clock[0])
+    f = CumulativeViolationFilter(3, 2, {"head"})
+    f.cleanup(10.0)
+    assert f.filter(CAM, [_frame_event("head", 0)]) == []
+    clock[0] += 11
+    # PERSON도, 복귀 직후 HEAD도 긴 미추론 구간 이전 이력을 살리지 않는다.
+    f.filter(CAM, [_frame_event("person", 1)])
+    assert f.filter(CAM, [_frame_event("head", 2)]) == []
+    assert len(f.filter(CAM, [_frame_event("head", 3)])) == 1
+    assert f.filter(CAM, [_frame_event("head", 1)]) == []
+    assert f.filter(CAM, [_frame_event("head", 0, generation=2)]) == []
+    assert f.filter(CAM, [_frame_event("head", 4, generation=1)]) == []
+    assert len(f.filter(CAM, [_frame_event("head", 1, generation=2)])) == 1
+    assert f.purge(CAM) == 1
+    assert not f._last_frame and not f._last_seen

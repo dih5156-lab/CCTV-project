@@ -15,6 +15,7 @@ from scripts.datasets.train_yolo_pose_fall_rf import (
     _scene_base,
     _select_rows,
     _select_tracked_pose_index,
+    _slice_rows,
     _summarize_frames,
 )
 
@@ -182,6 +183,46 @@ def test_group_holdout_keeps_camera_variants_together():
     assert set(labels[holdout_indices]) == {0, 1}
 
 
+def test_group_holdout_keeps_reviewed_hard_case_groups_in_training():
+    scene_ids = [
+        "fall_a_C1",
+        "fall_a_C2",
+        "fall_b_C1",
+        "fall_c_C1",
+        "normal_a_C1",
+        "normal_b_C1",
+        "normal_c_C1",
+    ]
+    labels = np.asarray([1, 1, 1, 1, 0, 0, 0], dtype=np.int64)
+
+    train_indices, holdout_indices, split_info = _group_holdout_indices(
+        scene_ids,
+        labels,
+        test_size=0.25,
+        random_state=42,
+        forced_train_scene_ids={"fall_a_C1"},
+    )
+
+    train_groups = {_scene_base(scene_ids[index]) for index in train_indices}
+    holdout_groups = {_scene_base(scene_ids[index]) for index in holdout_indices}
+    assert "fall_a" in train_groups
+    assert "fall_a" not in holdout_groups
+    assert split_info["forced_train_groups"] == ["fall_a"]
+
+
+def test_reviewed_hard_case_weights_apply_only_to_selected_training_rows():
+    scene_ids = ["fall_a_C1", "fall_b_C1", "normal_a_C1"]
+    base_weights = np.asarray([1.0, 2.0, 1.0])
+
+    weighted = train_yolo_pose_fall_rf._apply_reviewed_hard_case_weights(
+        base_weights,
+        scene_ids,
+        {"fall_a_C1": 3.0, "normal_a_C1": 4.0},
+    )
+
+    np.testing.assert_array_equal(weighted, np.asarray([3.0, 2.0, 4.0]))
+
+
 def test_dataset_summary_reports_scene_group_counts():
     summary = _dataset_summary(
         ["fall_a_C1", "fall_a_C2", "normal_a_C1", "normal_b_C1"],
@@ -240,6 +281,23 @@ def test_select_rows_round_robins_across_scene_environments():
         ("집", "거실"),
         ("요양병원", "화장실"),
     }
+
+
+def test_slice_rows_supports_exact_chunk_resume_without_dropping_rows():
+    rows = [{"scene_id": f"scene_{index}"} for index in range(6)]
+
+    first = _slice_rows(rows, offset=0, limit=2)
+    second = _slice_rows(rows, offset=2, limit=2)
+    last = _slice_rows(rows, offset=4, limit=0)
+
+    assert [row["scene_id"] for row in first + second + last] == [
+        "scene_0",
+        "scene_1",
+        "scene_2",
+        "scene_3",
+        "scene_4",
+        "scene_5",
+    ]
 
 
 def test_summarize_frames_reports_temporal_fall_transition():

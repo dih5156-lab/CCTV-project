@@ -1,0 +1,183 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "영상·센서·장치 연결 · 2026-10-26",
+    "quality_profile": "showcase",
+    "viewBox": [
+      1380,
+      640
+    ]
+  },
+  "components": [
+    {
+      "id": "vision",
+      "type": "backend",
+      "label": "영상 AI · DeepStream",
+      "sublabel": "RTSP 입력 · 탐지/추적/낙상",
+      "pos": [
+        30,
+        70
+      ],
+      "size": [
+        230,
+        80
+      ]
+    },
+    {
+      "id": "mqtt",
+      "type": "messagebus",
+      "label": "MQTT 이벤트",
+      "sublabel": "AI 직접 구독 · 센서 발행",
+      "pos": [
+        390,
+        70
+      ],
+      "size": [
+        230,
+        80
+      ]
+    },
+    {
+      "id": "action",
+      "type": "backend",
+      "label": "Action Bridge",
+      "sublabel": "정책 · 영속 입력/장치별 큐",
+      "pos": [
+        750,
+        70
+      ],
+      "size": [
+        230,
+        80
+      ]
+    },
+    {
+      "id": "output",
+      "type": "backend",
+      "label": "EdgeX · 장치 서비스",
+      "sublabel": "명령 전달 · 결과 수집",
+      "pos": [
+        1110,
+        70
+      ],
+      "size": [
+        230,
+        80
+      ]
+    },
+    {
+      "id": "sensor",
+      "type": "backend",
+      "label": "센서 · TLV 파서",
+      "sublabel": "MQTT / Core Data 병렬 전달",
+      "pos": [
+        30,
+        440
+      ],
+      "size": [
+        230,
+        80
+      ]
+    },
+    {
+      "id": "rules",
+      "type": "backend",
+      "label": "센서 규칙 · eKuiper",
+      "sublabel": "임계값 판단 · 선택 규칙 경로",
+      "pos": [
+        390,
+        440
+      ],
+      "size": [
+        230,
+        80
+      ]
+    },
+    {
+      "id": "storage",
+      "type": "database",
+      "label": "기록 · 관제",
+      "sublabel": "기존 DB / 선택형 공통 저장",
+      "pos": [
+        750,
+        440
+      ],
+      "size": [
+        230,
+        80
+      ]
+    },
+    {
+      "id": "devices",
+      "type": "external",
+      "label": "전광판 · 스피커 · 사이렌",
+      "sublabel": "실물 합격은 장치별 별도",
+      "pos": [
+        1110,
+        440
+      ],
+      "size": [
+        230,
+        80
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "to": "mqtt",
+      "label": "AI 이벤트",
+      "from": "vision"
+    },
+    {
+      "to": "action",
+      "label": "구독",
+      "from": "mqtt"
+    },
+    {
+      "to": "output",
+      "label": "명령",
+      "from": "action"
+    },
+    {
+      "to": "devices",
+      "label": "장치 프로토콜",
+      "from": "output",
+      "labelDy": 80
+    },
+    {
+      "to": "rules",
+      "label": "센서 MQTT",
+      "from": "sensor"
+    },
+    {
+      "to": "mqtt",
+      "label": "경보 발행",
+      "from": "rules"
+    },
+    {
+      "to": "storage",
+      "label": "명령·결과 기록",
+      "from": "action",
+      "labelDy": 80
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "수집·저장 분리",
+      "items": [
+        "센서 Core Data HTTP와 MQTT는 병렬 경로",
+        "영상 영속 접수·관제 재전송은 별도 저장 경로"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "검증 범위",
+      "items": [
+        "소스 구조이며 모든 옵션의 운영 활성화를 뜻하지 않음",
+        "P5.1/P5.2 진행 · WBS 완료 9/37"
+      ]
+    }
+  ]
+}

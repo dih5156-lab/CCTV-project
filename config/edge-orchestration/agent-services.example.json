@@ -1,0 +1,12 @@
+{
+  "camera_101": {
+    "url": "https://jetson-b.invalid:18444",
+    "ca_file": "/absolute/private/ca.pem",
+    "token_file": "/absolute/private/jetson-b-camera-101-reader.token"
+  },
+  "camera_102": {
+    "url": "https://jetson-b.invalid:18445",
+    "ca_file": "/absolute/private/ca.pem",
+    "token_file": "/absolute/private/jetson-b-camera-102-reader.token"
+  }
+}

@@ -1,0 +1,545 @@
+{
+  "status": "RETURNED_STORAGE_ROUNDTRIP_PASS",
+  "verified_at": "2026-10-26T09:58:05.146497+09:00",
+  "source_directory": "/tmp/minipc-20261026c-n3pkxwt0",
+  "preserved_directory": "/media/sawwave/Learning11/CCTV-project/data/runtime/gpu_coordination_20261023_ksweql0f/minipc_attempt3_evidence",
+  "preserved_sha256": {
+    "manifest.json": "6232e265c48adbfe609f09bf7b8e950284cc048e7f15b120d7a2c6eb07e30429",
+    "cleanup.json": "6776046d59c82cf3aa9fbd9e136de3557a8402d97a3c5744242513f6c67bf110",
+    "remote-read.stdout.bin": "55780782759bb50658d80e80cefa927513ebe653c85cdbcbcb4a1dc2fead984f",
+    "control-check.stdout.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "control-exit.stdout.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "create-poc-directory.stdout.bin": "60abf76fb2f54c56c87dd0d964c90f312cd03cc2046f595b3d4db6556cf9a5c6",
+    "sftp-readback.stdout.bin": "0590399cac0ef8b30db2ee8c9231ffa89cbb2d6b0848f8c04b60323a6e65dcb0",
+    "sftp-upload.stdout.bin": "60dd4d05d333b3e09a23404cbcf42d7eb662e7f3ce65bdeb2d9db3bbc649d222",
+    "remote-hashes.stdout.bin": "812ee1fc39312ff7ecc210dad632579f3869d53c5acd0f1d3a3739c3469157ba",
+    "control-exit.stderr.bin": "f221bc2585c4efebca01f34f20087bcddc8e9389f57abc26d57eab159b7d1b2b",
+    "keyscan.stderr.bin": "7f6d449ecc707be4599a1659f548feb79664fed95107f54ff768a0617d046268",
+    "remote-read.stderr.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sftp-readback.stderr.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "control-check.stderr.bin": "d3a8433fe68f4eac9bf1b2964872ccb9c4d2932e2d710ad56ad59b119a8d7218",
+    "remote-hashes.stderr.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sftp-upload.stderr.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "create-poc-directory.stderr.bin": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "readback/detections.jsonl": "624df2a59675dae9d0ca4c16c71c02639473dfb291717e7fcc3a2d38c01984c3",
+    "readback/images/storage_test.jpg": "4e8125abe5a9ee2965c5081f47adce665ec25718a2747fcd56eaddbd4f7a69c9",
+    "readback/sensors.jsonl": "8b0a4f6b0b38b223d4deff78aa52d9d244e668744fdacb2caaccf7a3e6f302ec"
+  },
+  "actual_started_at": "2026-10-26T00:50:11.981678+00:00",
+  "authenticated_at": "2026-10-26T00:54:56.860535+00:00",
+  "finished_at": "2026-10-26T00:55:04.897200+00:00",
+  "cleanup_checked_at": "2026-10-26T00:55:35.084380+00:00",
+  "return_recorded_at": "2026-10-26T00:56:14.607459+00:00",
+  "identity": {
+    "host": "192.168.0.20",
+    "mac": "00:e2:69:98:60:a6",
+    "host_key": "SHA256:7cUq1ai7u1Hon31bz+6CL+zWLIwMIB29EwsAANIt9G4",
+    "reference_match": true
+  },
+  "remote_info": {
+    "user": "DESKTOP-ML1IJLU\\JECS",
+    "machine": "DESKTOP-ML1IJLU",
+    "profile": "C:\\Users\\JECS",
+    "os": "Microsoft Windows 10 IoT Enterprise LTSC",
+    "version": "10.0.19044",
+    "drive": "C",
+    "free_bytes": 95617433600,
+    "used_bytes": 31611531264
+  },
+  "remote_poc_path": "C:\\Users\\JECS\\cctv-storage-poc-20261026-n3pkxwt0",
+  "files": [
+    {
+      "path": "detections.jsonl",
+      "bytes": 278,
+      "sha256": "624df2a59675dae9d0ca4c16c71c02639473dfb291717e7fcc3a2d38c01984c3"
+    },
+    {
+      "path": "images/storage_test.jpg",
+      "bytes": 2871,
+      "sha256": "4e8125abe5a9ee2965c5081f47adce665ec25718a2747fcd56eaddbd4f7a69c9"
+    },
+    {
+      "path": "sensors.jsonl",
+      "bytes": 199,
+      "sha256": "8b0a4f6b0b38b223d4deff78aa52d9d244e668744fdacb2caaccf7a3e6f302ec"
+    }
+  ],
+  "total_bytes_each_direction": 3348,
+  "upload_and_readback": "3_OF_3_SHA256_MATCH",
+  "all_steps_exit0": true,
+  "cleanup": {
+    "own_processes": [],
+    "control_socket_exists": false,
+    "control_exit_code": 0
+  },
+  "verification": "saved manifest + remote hash output list + local readback bytes/SHA and cleanup checked; no new network query",
+  "scope": "single synthetic JSONL2+JPEG1 POC, files retained in unique Windows directory",
+  "limits": [
+    "actual production data automatic collection not implemented/validated",
+    "retention policy and recovery/long-term storage not tested",
+    "operating stability and extra load headroom not assessed"
+  ],
+  "operating_changes": false,
+  "automatic_retry": false,
+  "bounded_existing_file_inspection_20261026": {
+    "status": "RETURNED_READ_COMPLETE",
+    "source": "/tmp/minipc-inventory-20261026-jwd0rp9q",
+    "sha256": {
+      "inventory.json": "2b3e9a42b797a10dd7386e4d0a86c9d6903c7767cf07dad7a71a649837691adc",
+      "return.json": "cf49280168c52f90c28dda096ea533afa7d6931eff475ddee893c13106610c83"
+    },
+    "started_at": "2026-10-26T10:28:11.166174+09:00",
+    "finished_at_owner_report": "2026-10-26T10:28:11.170973+09:00",
+    "cleanup": {
+      "checked_at": "2026-10-26T10:28:40.922101+09:00",
+      "exact_script_processes": [],
+      "network_calls": 0,
+      "db_connections": 0,
+      "status": "RETURNED_READ_COMPLETE"
+    },
+    "exit_code_owner_report": 0,
+    "finding": "active detection JSONL; sensor JSONL last modification2026-09-07; last2 records each without image reference, not whole-log absence proof; appearance crops directory and DB exist only, no SQL",
+    "actual_return": "explicit owner notice received",
+    "return_acknowledged_at": "2026-10-26T10:29:57.801072+09:00"
+  },
+  "sensor_connection_confirmation_20261026": {
+    "status": "USER_CONFIRMED_NOT_CONNECTED",
+    "confirmed_date": "2026-10-26",
+    "source_thread_id": "01a16768-1af3-7073-89ab-66375066d5ca",
+    "source_user_message_id": "01a175d5-f370-7b21-b356-bc6f370fcbde",
+    "source_text": "아직 센서는 연결하지 않음",
+    "integrator_verified_at": "2026-10-26T10:34:09.272121+09:00",
+    "interpretation": "old sensor JSONL is not evidence of an active collection fault; existing record delivery and future connected-sensor live validation remain separate",
+    "sensor_live_inspection_request": "WITHDRAWN"
+  },
+  "appearance_readonly_followup_20261026": {
+    "status": "SCOPE_ACCEPTED_TIME_NOT_ALLOCATED",
+    "after": "engine actual return then already queued ROI CPU actual return",
+    "database": "/media/sawwave/Learning11/CCTV-project/data/runtime/appearances.db",
+    "read_only": true,
+    "query_only": true,
+    "busy_timeout_ms": 100,
+    "sql_timeout_seconds": 1,
+    "runner_timeout_seconds": 30,
+    "sql_limit": 3,
+    "row_limit": 2,
+    "scope": "appearance_log columns then latest id/timestamp/crop_path internal comparison; sanitized column names,row count,latest time,path type/allowed-root and referenced image stat only",
+    "no_raw_rows_ids_devices_faces_or_full_paths": true,
+    "no_image_content_backup_recursive_scan_or_network": true,
+    "automatic_retry": false,
+    "start_at": null,
+    "end_at": null
+  },
+  "appearance_readonly_allocation_20261026": {
+    "status": "RETURNED_READ_COMPLETE",
+    "owner": "miniPC",
+    "start_at": "2026-10-26T10:47:00+09:00",
+    "end_at": "2026-10-26T10:49:00+09:00",
+    "stop_new_work_at": "2026-10-26T10:48:30+09:00",
+    "runner": "/tmp/minipc-auto-20261026-g2hv7wy3/db_read.py",
+    "runner_sha256": "a4fd13e2132a385e70645731dbb485b5f25b325a2acb60dccfea80778d2c1c34",
+    "cpu_affinity": [
+      0
+    ],
+    "nice": 19,
+    "runner_timeout_seconds": 30,
+    "read_deadline_seconds": 1,
+    "sql_limit": 3,
+    "row_limit": 2,
+    "database": "/media/sawwave/Learning11/CCTV-project/data/runtime/appearances.db",
+    "read_only": true,
+    "query_only": true,
+    "busy_timeout_ms": 100,
+    "scope": "appearance_log column names then latest2 id/timestamp/crop_path internal comparison; output column names,count,latest time,path type/allowlist and crop2 lstat only",
+    "forbidden": "raw rows/IDs/face/device names/full paths/image contents/recursive scans/backups/network/Docker/GPU/CPU tests/indexing/writes",
+    "first_failure": "save sanitized result,close own connection,return; no retry",
+    "automatic_retry": false,
+    "extension": false,
+    "actual_return": null,
+    "integrator_review": "AST/hash/time120sec/previous-result-refusal/SIGALRM1sec/lexical-root-before-resolve verified; not executed"
+  },
+  "appearance_readonly_result_20261026": {
+    "status": "RETURNED_READ_COMPLETE",
+    "source": "/tmp/minipc-auto-20261026-g2hv7wy3",
+    "preserved": "/media/sawwave/Learning11/CCTV-project/data/runtime/gpu_coordination_20261023_ksweql0f/minipc_appearance_read_20261026",
+    "sha256": {
+      "db_inventory.json": "b1246ce586f8a222e1238b6bfb77e3879d84cc8aa7fa846788b587cd074c77b3",
+      "db_return.json": "6945c5c66f3e7ffa183d817b5f4c295fecb12cd569583edd45ff9daa764ae90e"
+    },
+    "started_at": "2026-10-26T10:47:08.240705+09:00",
+    "ended_at": "2026-10-26T10:47:08.251202+09:00",
+    "cleanup_verified_at": "2026-10-26T10:47:31.773775+09:00",
+    "actual_return_owner_report": "2026-10-26T10:47:31.773775+09:00",
+    "sql_count": 3,
+    "rows_read": 2,
+    "id_integer_primary_key": true,
+    "latest_timestamp_kst": "2026-10-26T10:47:07.938557+09:00",
+    "crops": [
+      {
+        "has_reference": true,
+        "path_kind": "app_data",
+        "within_crop_root": true,
+        "exists": true,
+        "regular": true,
+        "symlink": false,
+        "bytes": 42493,
+        "extension": ".jpg"
+      },
+      {
+        "has_reference": true,
+        "path_kind": "app_data",
+        "within_crop_root": true,
+        "exists": true,
+        "regular": true,
+        "symlink": false,
+        "bytes": 10512,
+        "extension": ".jpg"
+      }
+    ],
+    "raw_identifying_values_saved": false,
+    "network_calls": 0,
+    "image_bytes_read": 0,
+    "db_connection_closed": true,
+    "remaining_processes": [],
+    "exit_code_owner_report": 0,
+    "limits": "schema and2referenced image metadata only; no actual image transfer/decode/retention/recovery validation"
+  },
+  "cpu_mock20_allocation_20261026": {
+    "status": "ALLOCATED_PREFLIGHT_REQUIRED",
+    "owner": "miniPC",
+    "start_at": "2026-10-26T10:52:00+09:00",
+    "end_at": "2026-10-26T10:55:00+09:00",
+    "stop_running_commands_at": "2026-10-26T10:54:30+09:00",
+    "runner": "/tmp/minipc-auto-20261026-g2hv7wy3/cpu_check.py",
+    "runner_sha256": "82e3be67d3f886d4728979a1893370c870a8001f7bbb400ad2943f39d169c3ab",
+    "sources_manifest": "/tmp/minipc-auto-20261026-g2hv7wy3/sources.json",
+    "sources_manifest_sha256": "102189a01a8773f36f10456587abc62a64499c9e0899481d43aae183ff28f742",
+    "source_files": {
+      "scripts/ops/sync_minipc_storage.py": {
+        "bytes": 20288,
+        "sha256": "1962ded8df57aa3d5e739748aa8ddf20bbf2b0735366f7247342c72f1209768a"
+      },
+      "deploy/minipc-storage/receive.ps1": {
+        "bytes": 7632,
+        "sha256": "20365f92a6ba328b61537e790e1fc4d685802f38014463554b285ef732601093"
+      },
+      "deploy/minipc-storage/config.example.json": {
+        "bytes": 917,
+        "sha256": "5eedfe1ce66d47778633346456bedc6e7052411f23d3bdab22f7f5d2baf18cbd"
+      },
+      "deploy/minipc-storage/cctv-minipc-storage.service": {
+        "bytes": 339,
+        "sha256": "bf8b84ffb285cdef7640b470eacaf048a8a41e3bc476fd1c41e9a8b02ee9d519"
+      },
+      "deploy/minipc-storage/cctv-minipc-storage.timer": {
+        "bytes": 179,
+        "sha256": "235806f6f83047574bc24d67d7d359e313a18c2ff1d056a713566c53b031c081"
+      },
+      "tests/test_minipc_storage.py": {
+        "bytes": 13020,
+        "sha256": "1accfe3d2f1967c3579bad0feee3b9dd0f83ab9f0dd861216576cc8d4db8fa81"
+      },
+      "docs/ops/MINIPC_STORAGE.md": {
+        "bytes": 7771,
+        "sha256": "2de10405e6b76baa55e4d33cc37bdce2068c14860cbafa8d15b4024e2553a659"
+      }
+    },
+    "workdir": "/home/sawwave/.codex/worktrees/minipc-storage/CCTV-project",
+    "scope": "CPU0/nice19 new30sec protection preflight -> unittest20 pure tempfile/memory receiver -> Ruff2Pythonfiles -> final5sec protection",
+    "combined_test_limit_seconds": 60,
+    "per_command_limit_seconds": 25,
+    "guard_interval_seconds": 5,
+    "guard": {
+      "minimum_fps": 27,
+      "minimum_primary_hz": 13.5,
+      "maximum_age_seconds": 1,
+      "minimum_memory_gib": 8,
+      "temperature_stop_c": 80,
+      "error_restart_drop_increase": 0
+    },
+    "actual_db_images_ssh_reads": false,
+    "remote_or_camera_network": false,
+    "gpu_docker_conversion_indexing": false,
+    "automatic_retry": false,
+    "extension": false,
+    "first_failure": "save original evidence,stop only own children,return",
+    "actual_return": null,
+    "integrator_static_review": "7source hashes/runner AST and only sources-hash substitution verified; no new tests run"
+  },
+  "cpu20_result_20261026": {
+    "status": "RETURNED_CPU20_RUFF_PASS",
+    "started_at": "2026-10-26T10:52:18.671152+09:00",
+    "finished_at": "2026-10-26T10:53:04.418816+09:00",
+    "actual_return": "2026-10-26T10:53:35.605772+09:00",
+    "tests_passed": 20,
+    "ruff": "PASS",
+    "guard_windows_recomputed": 9,
+    "guard_windows_passed": 9,
+    "minimum_fps": 29.256360708485886,
+    "minimum_primary_hz": 14.825858467138117,
+    "source7_unchanged_at_test_end": true,
+    "current_source6_unchanged": true,
+    "post_test_documentation_change": [
+      "docs/ops/MINIPC_STORAGE.md"
+    ],
+    "release_manifest_sha256": "1aea11e3750dad8e1060670c850beb356a62d24b11800a4015190a14d7617bb4",
+    "own_remaining": [],
+    "installed_or_enabled": false,
+    "actual_remote_or_db_test": false,
+    "source": "/tmp/minipc-auto-20261026-g2hv7wy3",
+    "preserved": "/media/sawwave/Learning11/CCTV-project/data/runtime/gpu_coordination_20261023_ksweql0f/minipc_cpu_20261026",
+    "sha256": {
+      "cpu_result.json": "c9222749dc031c7fcda93b876b99294a4952329d899f5a4c5f65c2bf0b8a9695",
+      "cpu_return.json": "01e0bf6654bbc43c9f310a75536dace63203d374fa53909ca37ee7bb8a6a285c",
+      "sources.json": "102189a01a8773f36f10456587abc62a64499c9e0899481d43aae183ff28f742",
+      "cpu_check.py": "82e3be67d3f886d4728979a1893370c870a8001f7bbb400ad2943f39d169c3ab",
+      "initial_preflight.json": "8acefbebce2ad576c429ea9867a3a688e2d5a3751a39b6ca839009161600118f",
+      "operating_check.json": "b82580d9975ea084045d40d26e546f46c14c8736b4030bf66118238c1963f83f",
+      "unittest.log": "000304363f00d7004459daa3fc1ec66899cae3444fbc94143ec1078eebeb9fa0",
+      "ruff.log": "82b3e6a6c090a57601d22943bd23fca9218d1031dbe5a7b754092f9a156b4f18",
+      "release_sources.json": "1aea11e3750dad8e1060670c850beb356a62d24b11800a4015190a14d7617bb4",
+      "ruff.guard.json": "fcacdde0b392d85bf5055d11669ad778028ae73b2c27467a20cc3b1027202eee",
+      "unittest.guard.json": "6f2a633483e592f0094e214bdc7d4fbc229988a6e4ea3077c08de402207002cd"
+    }
+  },
+  "integrator_source_review_20261026": {
+    "scope": "7frozen source files and deployment/readiness drafts",
+    "result": "NO_BLOCKING_DEFECT_IDENTIFIED_IN_STATIC_REVIEW; WINDOWS_EXECUTION_UNVERIFIED",
+    "checks": [
+      "cursor advances only after validated ACK",
+      "pending reused after ACK loss",
+      "rotation mismatch fails without skipping",
+      "image root/hash/complete-file checks",
+      "private state and atomic cursor writes",
+      "Windows completed batch moves and receipt recovery"
+    ],
+    "remaining": [
+      "Actual PowerShell syntax/runtime and same-ID receipt retrieval",
+      "exact key installation/rollback review after readonly Windows readiness",
+      "small synthetic receiver validation then authorized realdata readback",
+      "timer and operating impact verification"
+    ],
+    "integration_or_installation": false
+  },
+  "sensor_followup_scope_20261026": {
+    "owner": "existing miniPC thread",
+    "requested": "historical real sensor sample storage/readback/deduplication; sensors currently disconnected",
+    "source_report": "sensor coordination thread01a175ec-d99a-7600-8f86-d6c5cf5080a4",
+    "new_db_query_or_source_scope": "not allocated; existingJSONL reuse considered first",
+    "original_event_time_preserved": true,
+    "destination_storage_time": "KST",
+    "replay_to_operating_MQTT_API": false
+  },
+  "windows_readiness_allocation_20261026": {
+    "status": "RETURNED_WINDOWS_READINESS_COMPLETE",
+    "owner": "miniPC",
+    "start_at": "2026-10-26T11:20:00+09:00",
+    "end_at": "2026-10-26T11:30:00+09:00",
+    "auth_cutoff": "2026-10-26T11:27:00+09:00",
+    "master_term_at": "2026-10-26T11:29:55+09:00",
+    "master_kill_latest": "2026-10-26T11:29:57+09:00",
+    "source": "/tmp/minipc-auto-20261026-g2hv7wy3/windows-ready",
+    "ready_sha256": "80c86f3fd1692020e9772f5f58e0cf756b07cd2ab9667fe8229dda12748dffab",
+    "file_sha256": {
+      "connect.sh": "20f6c6d21b81786c5712978ca51f9db02bea8833795390b8adf101cf325fbeef",
+      "read_windows.py": "4804b02b235bcb1253240b07860581d522fb1726e6575a839ffb767a186b610d",
+      "check_identity.py": "7f611fcbdaa83f5aa45f700ce334b9c714be88502f48aa7d4c9f571c82dc3910",
+      "slot_proposal.json": "943857789b4dfa583621badb6ca7d6f004f8e9e71c2bbef896ead67dfe645fbf",
+      "known_hosts": "f37688e7868bc787fdc88e41964f04970b5b020e76dcc6346d197912abc9dbc1"
+    },
+    "windows_readiness_sha256": "ad129c7fe156a424ceded1e82d87e7fa3bb5967541c3e0dd355c648d79432a35",
+    "scope": "one pinnedhost identity check, one direct user password auth, same controlmaster readonly Windows account/sshd keypath/ACL/policies/freecapacity; no keycreation/upload/install/operatingDB/GPU",
+    "actual_return": "2026-10-26T11:24:49.152306+09:00",
+    "remote_writes": false,
+    "automatic_retry": false,
+    "confirmation": "AB unusedslot actual return acknowledged; ROI modelread actual return11:13:32.412431; allothershold",
+    "authentication_status": "CORRECTED_SHELL_EPOCH_CHECK_PASS_USER_DIRECT_AUTH_ALLOWED",
+    "review_correction": "connect.sh upper epoch was11:30, must equal11:27authcutoff; identity/read scope remains allocated, userconnect withheld until corrected SHA",
+    "auth_cutoff_shell_epoch_verified": 1792981620,
+    "preserved": "/media/sawwave/Learning11/CCTV-project/data/runtime/gpu_coordination_20261023_ksweql0f/minipc_windows_readiness_20261026",
+    "sha256": {
+      "identity_result.json": "073078989e01d2d99e6a353dfa8800ac6745fc3a1d6017746f87d6f09747685e",
+      "windows_result.json": "73a3554ea7938a4f67ae8158b5a85cf4dee4ae6fb5199057bd5bc05431b1914b",
+      "return.json": "77c3502421c9c09bcad02310ee071a72a5a4438611d3b0ab8d1739944eb827d6",
+      "READY_V3.json": "80c86f3fd1692020e9772f5f58e0cf756b07cd2ab9667fe8229dda12748dffab",
+      "slot_proposal.json": "943857789b4dfa583621badb6ca7d6f004f8e9e71c2bbef896ead67dfe645fbf",
+      "connect.sh": "20f6c6d21b81786c5712978ca51f9db02bea8833795390b8adf101cf325fbeef",
+      "read_windows.py": "4804b02b235bcb1253240b07860581d522fb1726e6575a839ffb767a186b610d",
+      "check_identity.py": "7f611fcbdaa83f5aa45f700ce334b9c714be88502f48aa7d4c9f571c82dc3910"
+    },
+    "started_at": "2026-10-26T11:23:56.541823+09:00",
+    "finished_at": "2026-10-26T11:24:01.644530+09:00",
+    "own_remaining": [],
+    "socket_exists": false,
+    "key_generation": 0,
+    "new_installation": false,
+    "summary": {
+      "identity_route_key_mac": "PASS",
+      "account": "DESKTOP-ML1IJLU\\JECS",
+      "admin_membership": true,
+      "authorized_keys_path": "C:/ProgramData/ssh/administrators_authorized_keys",
+      "authorized_keys_exists": false,
+      "public_key_authentication": true,
+      "strict_modes": true,
+      "GPO_execution_policy": "Undefined",
+      "free_bytes": 95617048576,
+      "storage_and_data_directories_exist": false
+    },
+    "remaining": "exact key/receiver installation review; synthetic receiver and ACK retry checks; real sensor/detection/image readback; separate timer validation"
+  },
+  "install_synthetic_allocation_20261026": {
+    "status": "RETURNED_PREFLIGHT_BLOCKED",
+    "owner": "miniPC",
+    "thread_id": "01a16768-1af3-7073-89ab-66375066d5ca",
+    "start_at": "2026-10-26T11:55:00+09:00",
+    "auth_cutoff": "2026-10-26T12:05:00+09:00",
+    "work_cutoff": "2026-10-26T12:09:30+09:00",
+    "end_at": "2026-10-26T12:10:00+09:00",
+    "master_term_at": "2026-10-26T12:09:55+09:00",
+    "master_kill_at": "2026-10-26T12:09:57+09:00",
+    "ready_path": "/tmp/minipc-auto-20261026-g2hv7wy3/install-ready/READY.json",
+    "ready_sha256": "d6a10e356d053137ac23b98dca11106e9e83d1b28935db4296ec3c869372b3a0",
+    "fixed_files": 24,
+    "scope": "identity/one direct password auth; new dedicated key and receiver only after fresh30s protection,2auth pure mocks and unchanged Windows missing destinations; key-only auth; fresh guarded synthetic twoJSONL+image roundtrip/status/commit/dedup/readback; <=1KiB; no real data/timer/linger",
+    "guard": "27FPS/13.5Hz,age1s,8GiB,80C,error/restart/drop increments0; CPU0/nice19; first failure stop own work; partial remote changes retained and uncertainty recorded",
+    "automatic_retry": false,
+    "actual_source_read": false,
+    "timer_activation_allowed": false,
+    "operating_model_change_allowed": false,
+    "codegraph_change_allowed": false,
+    "requires_actual_return": true,
+    "actual_return": "2026-10-26T12:05:26.733355+09:00",
+    "result_reference_key": "install_preflight_stop_20261026"
+  },
+  "install_preflight_stop_20261026": {
+    "status": "RETURNED_PREFLIGHT_BLOCKED_INSTALL_AND_SYNTHETIC_NOT_RUN",
+    "source": "/tmp/minipc-auto-20261026-g2hv7wy3/install-ready",
+    "preserved": "/media/sawwave/Learning11/CCTV-project/data/runtime/gpu_coordination_20261023_ksweql0f/minipc_install_guard_stop_20261026",
+    "sha256": {
+      "READY.json": "d6a10e356d053137ac23b98dca11106e9e83d1b28935db4296ec3c869372b3a0",
+      "identity_result.json": "67f39399252ffdb2aadbb764891052e68afe170cda251b64e195a9506104eb42",
+      "auth_result.json": "4abb7ca15f941bf752aa9909de85606ee5a3f6b108f356d2708fa242fd614b51",
+      "master_result.json": "8f8cd55877b05d1df7ae36d44c82c6edda8f98a26941223e9ace54185a5b47dc",
+      "preflight.json": "fcbe7d5216592b290cd702f4f312e2ad83fc9b7d2d357712823a697a43226c12",
+      "result.json": "c8338e9c5e15ae7f393d745aafc1d062ea3610834a3109650f46076c13821dd9",
+      "return.json": "e911de41b8ecad8bcd51bd212f0c556caceb43448c4ecd4dd996249d46ab47bc"
+    },
+    "run": {
+      "status": "STOPPED",
+      "started_at": "2026-10-26T12:04:37.162671+09:00",
+      "stage": "install",
+      "automatic_retries": 0,
+      "reason": "운영 처리율 미달: 18.885206 FPS / 9.442603 Hz (최소 27 / 13.5); 운영 프레임 정체: 2.470550초",
+      "finished_at": "2026-10-26T12:04:59.028778+09:00"
+    },
+    "return": {
+      "status": "RETURNED_PREFLIGHT_BLOCKED",
+      "returned_at": "2026-10-26T12:05:26.733355+09:00",
+      "own_pids": [],
+      "socket_exists": false,
+      "master": {
+        "status": "MASTER_EXITED",
+        "started_at": "2026-10-26T12:03:53.150604+09:00",
+        "authenticated_at": "2026-10-26T12:03:57.114805+09:00",
+        "ssh_returncode": 255,
+        "finished_at": "2026-10-26T12:05:12.770088+09:00"
+      },
+      "installer_started": false,
+      "synthetic_started": false,
+      "deployment_directory_exists": false,
+      "remote_writes": 0,
+      "key_generation": 0,
+      "automatic_retries": 0
+    },
+    "samples": 5,
+    "windows": 4,
+    "first_three_windows": "PASS",
+    "failure_sample": {
+      "observed_at": "2026-10-26T12:04:57.359583+09:00",
+      "guard_passed": false,
+      "window": {
+        "duration_seconds": 6.671888926008251,
+        "frames_delta": 126.0,
+        "inferred_delta": 63.0,
+        "fps": 18.88520648310388,
+        "primary_hz": 9.44260324155194,
+        "error_deltas": {
+          "cctv_processor_source_error_identified_total": 0.0,
+          "cctv_processor_source_error_unidentified_total": 0.0,
+          "cctv_processor_pipeline_restart_executed_total": 0.0,
+          "cctv_processor_frames_dropped_total": 0.0
+        }
+      },
+      "at": 255690.277412436,
+      "values": {
+        "cctv_processor_frames_processed_total": 7612264.0,
+        "cctv_camera_primary_frames_inferred_total{camera_id=\"camera_1\"}": 3742355.0,
+        "cctv_camera_primary_last_frame_age_seconds{camera_id=\"camera_1\"}": 2.470550310012186,
+        "cctv_processor_source_error_identified_total": 2.0,
+        "cctv_processor_source_error_unidentified_total": 0.0,
+        "cctv_processor_pipeline_restart_executed_total": 0.0,
+        "cctv_processor_frames_dropped_total": 0.0
+      },
+      "memory_available_kib": 42541356,
+      "temperatures_c": [
+        51.968,
+        48.0,
+        48.75,
+        51.781,
+        47.968
+      ],
+      "max_temperature_c": 51.968,
+      "reason": "운영 처리율 미달: 18.885206 FPS / 9.442603 Hz (최소 27 / 13.5); 운영 프레임 정체: 2.470550초"
+    },
+    "integration_raw_counter_recalculation": "4windows PASS using monotonic not observed_at string",
+    "installation_auth_tests": "NOT_RUN",
+    "private_key_created": false,
+    "receiver_installed": false,
+    "real_data_or_timer_started": false,
+    "current_recovery": "NOT_OBSERVED_AFTER_RETURN",
+    "cause": "UNCONFIRMED; install did not start"
+  },
+  "install_retry_20261026_1430": {
+    "status": "RETURNED_PREFLIGHT_PASS_AUTH_NOT_STARTED",
+    "integrator_ack_at": "2026-10-26T14:54:48.796763+09:00",
+    "actual_return": "2026-10-26T14:47:55.800296+09:00",
+    "preserved": "/media/sawwave/Learning11/CCTV-project/data/runtime/gpu_coordination_20261023_ksweql0f/minipc_install_retry_20261026",
+    "sha256": {
+      "READY.json": "019c571fed0dfd73e066c8f5313939b8418b2fe94a9aef328b2b95904dbc9455",
+      "return.json": "6cf1aef0c461165758a68debb77dd2383e72958cb561b5f44e2aaa33610656e9",
+      "identity_result.json": "9829fa78561118132410e803061e0b8191c916e239eef0366882745173b2d7f1",
+      "preflight-guard/preflight.json": "8518968f4f545c23aa384451b2467dc6a9541392803d986a4425d8f9044c46e3",
+      "preflight-guard/operating_check.json": "8518968f4f545c23aa384451b2467dc6a9541392803d986a4425d8f9044c46e3",
+      "preflight-guard/result.json": "b6551893920b7ea492de85703313e16c1fd1114dbeb973801abe18d5961e77ea",
+      "preflight-guard/auth-deadline-tests.log": "0c6c4e160bc908c236fe8e5da17e8fe1d811a9096e69950f21cefa5fd9736fc6"
+    },
+    "result": {
+      "status": "RETURNED_PREFLIGHT_PASS_AUTH_NOT_STARTED",
+      "returned_at": "2026-10-26T14:47:55.800296+09:00",
+      "own_pids": [],
+      "socket_exists": false,
+      "authentication_started": false,
+      "authentication_completed": false,
+      "installer_started": false,
+      "synthetic_started": false,
+      "deployment_directory_exists": false,
+      "remote_writes": 0,
+      "key_generation": 0,
+      "execution_retries": 0,
+      "permission_review_timeout_before_process_creation": 1,
+      "permission_review_retry": 1
+    },
+    "preflight": {
+      "start": "2026-10-26T14:39:12.770993+09:00",
+      "end": "2026-10-26T14:39:43.027930+09:00",
+      "seconds": 30.250645236985292,
+      "fps": 29.94977439001198,
+      "primary_hz": 14.97488719500599,
+      "windows": 6,
+      "all_windows_pass": true,
+      "long_term_recovery": "NOT_ESTABLISHED"
+    },
+    "authentication_deadline_mocks": "2 PASS in 0.016s; synthetic only",
+    "new_root_live_observations": 0
+  }
+}

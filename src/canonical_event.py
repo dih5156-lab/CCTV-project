@@ -7,6 +7,7 @@ import json
 from typing import Any, Dict, Mapping, Optional
 
 from .time_utils import now_kst_iso, timestamp_to_kst_iso
+from .video_observation import normalize_tracking_ids
 
 SKIP_ALERT_FORWARD_METADATA_KEY = "skip_alert_forward"
 
@@ -346,27 +347,40 @@ def canonicalize_event_payload(
             "metadata": normalized.get("metadata"),
             "attributes": normalized.get("attributes"),
         }
-        normalized.update(
-            build_canonical_event(
-                camera_id=camera_id,
-                event_type=event_type,
-                message_type=message_type,
-                occurred_at=occurred_at,
-                source=source,
-                source_type=source_type,
-                severity=severity,
-                confidence=confidence,
-                message_id=get_payload_message_id(normalized),
-                message=get_payload_display_message(normalized),
-                display_message=get_payload_display_message(normalized),
-                tts_message=get_payload_tts_message(normalized),
-                device={"camera_id": camera_id},
-                decoded={},
-                raw=raw_fields,
-            )
+        canonical = build_canonical_event(
+            camera_id=camera_id,
+            event_type=event_type,
+            message_type=message_type,
+            occurred_at=occurred_at,
+            source=source,
+            source_type=source_type,
+            severity=severity,
+            confidence=confidence,
+            message_id=get_payload_message_id(normalized),
+            message=get_payload_display_message(normalized),
+            display_message=get_payload_display_message(normalized),
+            tts_message=get_payload_tts_message(normalized),
+            device={"camera_id": camera_id},
+            decoded={},
+            raw=raw_fields,
         )
+        # 보강용 기본값보다 입력 생산자가 제공한 필드를 우선한다.
+        for key in ("device", "gateway", "event", "decoded", "raw"):
+            existing = normalized.get(key)
+            if isinstance(existing, Mapping):
+                canonical[key].update(existing)
+        for key in ("schema_version", "message_type"):
+            if key in normalized:
+                canonical[key] = normalized[key]
+        normalized.update(canonical)
 
     normalized.setdefault("event_id", get_payload_event_id(normalized))
+    # 기존 이벤트 ID 계산 뒤 표현만 바꿔 재처리 ID와 센서 원본 계약을 보존한다.
+    if normalized.get("message_type") == "ai_detection_event":
+        # 수신 측 재정규화로 규칙 요약을 검출 원본으로 바꾸지 않는다.
+        if source == "cctv-ai-engine" and source_type == "vision":
+            normalized.setdefault("record_kind", "detection")
+        normalized = normalize_tracking_ids(normalized)
     return normalized
 
 

@@ -42,7 +42,7 @@ from ._display_grid import _DisplayGrid
 from ._inference_pipeline import _InferencePipeline
 from .ai._yolo_helpers import has_dynamic_input_shape
 from .ai.analyzer import AIAnalyzer
-from .base_processor import BaseProcessor
+from .base_processor import BaseProcessor, validate_managed_camera
 from .detection_snapshot_store import DetectionSnapshotStore
 from .event_debouncer import EventDebouncer
 from .event_dispatcher import EventDispatcher
@@ -137,6 +137,8 @@ class VideoProcessor(BaseProcessor):
                         공유하여 중복 로드를 방지한다.
     """
 
+    edge_runtime_backend = "video_processor"
+
     def __init__(self, config: AppConfig) -> None:
         super().__init__(config)
         self._analyzers: Dict[str, AIAnalyzer] = {}
@@ -164,6 +166,8 @@ class VideoProcessor(BaseProcessor):
         )
 
         # ── MQTT 퍼블리셔 ─────────────────────────────────────────────
+        from .video_event_ingest import VideoEventIngest
+        self._video_ingest = VideoEventIngest.from_env(backend="opencv", topic_prefix=config.mqtt.topic_prefix)
         self.event_publisher = MqttEventPublisher(
             broker=config.mqtt.broker,
             port=config.mqtt.port,
@@ -176,7 +180,8 @@ class VideoProcessor(BaseProcessor):
         # ── 이벤트 큐 ────────────────────────────────────────────────
         self.event_queue = Queue(maxsize=config.events.queue_max_size * 3)
         self._event_dispatcher = EventDispatcher(
-            self.event_queue, self._debouncer, self._increment_stat
+            self.event_queue, self._debouncer, self._increment_stat,
+            video_ingest=self._video_ingest,
         )
 
         # ── 탐지 스냅샷 저장소 ──────────────────────────────────────
@@ -200,6 +205,8 @@ class VideoProcessor(BaseProcessor):
             enabled=config.processing.cumulative_detection_enabled,
         )
         self._history_timeout = max(10.0, self.track_manager.track_timeout * 10)
+        # 첫 주기 정리 전에도 기존 이력 만료 시간을 적용한다.
+        self.violation_filter.cleanup(self._history_timeout)
 
         # ── Zone / Dataset ────────────────────────────────────────────
         self.zone_manager: Optional[ZoneManager] = None
@@ -637,6 +644,7 @@ class VideoProcessor(BaseProcessor):
         zones_data: Optional[List[Dict]] = None,
     ) -> bool:
         """처리 파이프라인에 카메라를 추가한다."""
+        validate_managed_camera(camera_id)
         if camera_id in self._cams.cameras:
             logger.warning("[%s] 이미 등록된 카메라입니다", camera_id)
             return False
@@ -904,10 +912,17 @@ class VideoProcessor(BaseProcessor):
         """이벤트 MQTT 발행 워커."""
         consecutive_failures = 0
         while self.running and not self.stop_event.is_set():
+            video_ingest = getattr(self, "_video_ingest", None)
+            if video_ingest is not None:
+                video_ingest.poll_recovery()
             try:
                 event_data = self.event_queue.get(timeout=1.0)
                 try:
-                    if self.event_publisher.publish_event(event_data):
+                    published = (
+                        video_ingest.publish(event_data, mqtt_publish=None, event_publisher=self.event_publisher)
+                        if video_ingest is not None else self.event_publisher.publish_event(event_data)
+                    )
+                    if published:
                         self._increment_stat("events_sent")
                         consecutive_failures = 0
                     else:
