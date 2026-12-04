@@ -103,6 +103,34 @@ PC는 OpenCV, Jetson은 DeepStream/TensorRT로 분리했다. YOLO-Pose를 이용
 
 manifest 기준은 Precision 0.85 이상, Recall 0.90 이상, latency 50ms 이하이며 기록상 만족한다. 다만 현장 조명·거리·가림을 대표하는지는 별도로 확인한다.
 
+#### 4채널 Jetson의 장비별 헬멧 엔진 검증
+
+Jetson A의 30W·DeepStream 7.1·TensorRT 10.3.0.30에서 기존과 같은 FP16·B1·320×320 모델의 빌드 탐색 수준과 반복 횟수를 각각 3으로 높였다. 4채널 직결 240초 동안 10초창 96개에서 최저 6.99 FPS를 기록했다. 최대 5개 사람 ROI를 처리한 채널도 포함한다. A에서 검증한 엔진 SHA256은 `feb69d0f1c0003d62162ee42147c5301a3be01012a2fcfb46887a0062048e7b7`이다. 다른 장비에서 생성된 엔진은 각 장비의 해시와 측정값을 기록한다.
+
+아래 명령은 대상 Jetson의 유휴 정비 시간에 프로젝트 루트에서 실행한다. `HELMET_ONNX`는 해당 노드의 원본 ONNX 경로, `OLD_ENGINE`과 `OLD_SHA`는 현재 실행 manifest의 헬멧 엔진 경로와 SHA256, `CANDIDATE_DIR`은 사용 전인 버전 디렉터리로 설정한다. 기존 검증 이미지·라벨을 읽을 수 있는 디렉터리를 `HELMET_EVAL`로 지정한다.
+
+```bash
+umask 077
+mkdir -m 700 -- "$CANDIDATE_DIR"
+python3 -m scripts.convert.convert_onnx_to_engine \
+  --onnx "$HELMET_ONNX" --sha256 e044fbb813683416adfa74d325491932aca0701e893980afce2cde626b98d409 \
+  --engine "$CANDIDATE_DIR/helmet.engine" --input-name input \
+  --min-shape 1x3x320x320 --opt-shape 1x3x320x320 --max-shape 1x3x320x320 \
+  --builder-optimization-level 3 --avg-timing 3 --build > "$CANDIDATE_DIR/build.json"
+```
+
+생성 성공 후 `build.json`의 `engine_sha256`을 `CANDIDATE_SHA`로 설정한다. 다음 명령은 이미지·라벨 100쌍의 해시를 확인하고 같은 이미지에 대한 현행·후보의 클래스별 검출과 정답 대조 집계만 출력한다. 운영 기준은 입력 320×320, confidence 0.65, NMS IoU 0.45, 정답과의 매칭 IoU 0.5다. 양성 라벨은 헬멧 281개·맨머리 71개다.
+
+```bash
+python3 -m scripts.ops.compare_tensorrt_helmet_candidate \
+  --reference "$OLD_ENGINE" --reference-sha256 "$OLD_SHA" \
+  --candidate "$CANDIDATE_DIR/helmet.engine" --candidate-sha256 "$CANDIDATE_SHA" \
+  --dataset "$HELMET_EVAL" --dataset-manifest docs/planning/evidence/helmet_validation_20261007.json \
+  > "$CANDIDATE_DIR/parity.json"
+```
+
+결과가 `passed: true`이면 해당 장비에서 실물 스트림·헬멧 부하·추론 FPS를 별도로 확인한다. 원래 실행 manifest를 보존하고 검증된 후보에 대해 `--helmet-model`의 경로와 `models[]`의 해당 경로·SHA256을 함께 지정한다. 복귀 시에는 그 장비의 이전 manifest와 엔진을 한 쌍으로 복원한다.
+
 ### 5.6 레거시 헬멧 `helmet_model_ver0.5`
 
 `models/legacy/helmet_model_ver0.5.*`에 보관한다. Precision `0.9305`, Recall `0.8577`, 평균 `28.7ms`다. Precision은 높지만 운영 최소 Recall을 만족하지 못하므로 현재 운영 모델로 되돌리지 않는다.

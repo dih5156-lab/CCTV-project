@@ -45,26 +45,31 @@ def pose_tensor_difference(reference, candidate):
     }
 
 
-def letterbox_pose(frame, size=640):
+def letterbox_pose(frame, size=640, *, padding=114):
     import cv2
 
     height, width = frame.shape[:2]
     scale = min(size / width, size / height)
     resized_width, resized_height = round(width * scale), round(height * scale)
     resized = cv2.resize(frame, (resized_width, resized_height))
-    canvas = np.full((size, size, 3), 114, dtype=np.uint8)
+    # 헬멧 SGIE의 검은 여백도 같은 RGB 입력 변환으로 검증한다.
+    canvas = np.full((size, size, 3), padding, dtype=np.uint8)
     left, top = (size - resized_width) // 2, (size - resized_height) // 2
     canvas[top : top + resized_height, left : left + resized_width] = resized
     rgb = canvas[:, :, ::-1].transpose(2, 0, 1)[None]
     return np.ascontiguousarray(rgb, dtype=np.float32) / 255.0
 
 
-def load_runtime(path):
+def load_runtime(path, *, expected_sha256=None):
     import tensorrt as trt
 
     from src.core.ai._attribute_runtimes import TensorRTNamedOutputsRuntime
 
     serialized = path.read_bytes()
+    digest = hashlib.sha256(serialized).hexdigest()
+    # 같은 바이트를 검증한 뒤 역직렬화해 다른 노드 엔진이 잘못 선택되는 것을 막는다.
+    if expected_sha256 is not None and digest != expected_sha256.lower():
+        raise ValueError("대상 장비 엔진 SHA256 불일치")
     owner = trt.Runtime(trt.Logger(trt.Logger.WARNING))
     engine = owner.deserialize_cuda_engine(serialized)
     if engine is None:
@@ -79,14 +84,14 @@ def load_runtime(path):
         if engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT
     ]
     if len(inputs) != 1 or "output" not in outputs:
-        raise ValueError("expected one input and a Pose output named 'output'")
+        raise ValueError("입력 한 개와 'output' 출력 텐서가 필요합니다.")
     context = engine.create_execution_context()
     if context is None:
         raise RuntimeError("cannot create TensorRT execution context")
     adapter = TensorRTNamedOutputsRuntime(engine, context, inputs[0], outputs)
     details = {
         "path": str(path),
-        "sha256": hashlib.sha256(serialized).hexdigest(),
+        "sha256": digest,
         "tensorrt_version": trt.__version__,
         "input_name": inputs[0],
         "input_shape": list(engine.get_tensor_shape(inputs[0])),
