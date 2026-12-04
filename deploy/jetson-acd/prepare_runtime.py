@@ -65,7 +65,22 @@ def runtime_configuration(origin, dest, manifest_data, environment, cameras, sou
     return data, environment, cameras
 
 
-def prepare(node, reader, *, primary_interval='2'):
+def field_camera_file(site_dir, camera, read_private):
+    """현장에서 생성한 채널 설정만 사용하고 다른 폴의 자격이나 주소를 로그에 남기지 않는다."""
+    cameras = read_private(site_dir / camera / 'cameras.json')
+    if not isinstance(cameras, list) or len(cameras) != 1 or not isinstance(cameras[0], dict):
+        raise ValueError(f'{camera}: 현장 카메라 설정 한 건 필요')
+    entry = cameras[0]
+    if entry.get('id') != camera or entry.get('enabled') is not True or not isinstance(entry.get('source'), str):
+        raise ValueError(f'{camera}: 현장 채널 ID·활성 상태·입력 확인 필요')
+    url = urlsplit(entry['source'])
+    if (url.scheme != 'rtsp' or not url.hostname or not url.port or not url.username or not url.password
+            or not url.path.strip('/') or url.fragment or any(ord(c) < 32 for c in entry['source'])):
+        raise ValueError(f'{camera}: 인증된 현장 RTSP 입력 필요')
+    return cameras
+
+
+def prepare(node, reader=None, *, site_dir=None, primary_interval='2'):
     home = Path.home()
     if (home != Path('/home/sawwave') or os.geteuid() == 0
             or Path('/etc/machine-id').read_text().strip() != NODES[node]['machine_id']):
@@ -75,8 +90,10 @@ def prepare(node, reader, *, primary_interval='2'):
     sys.path.insert(0, str(CURRENT / 'application'))
     from src.services.edge_service import ServiceManifest, _private_json
 
-    reader_data = _private_json(reader)
-    sources = reader_sources(reader_data, time.time())
+    if (reader is None) == (site_dir is None) or (site_dir is not None and LAYOUT != 'four-pole'):
+        raise ValueError('시험 reader 또는 4폴 현장 설정이 필요합니다')
+    reader_data = _private_json(reader) if reader is not None else None
+    sources = reader_sources(reader_data, time.time()) if reader is not None else {}
     output = RUNTIME
     if output.exists() or output.is_symlink():
         raise FileExistsError('기존 시험 설정을 덮지 않습니다')
@@ -95,11 +112,21 @@ def prepare(node, reader, *, primary_interval='2'):
         cameras = _private_json(origin / 'cameras.json')
         if len(cameras) != 1 or cameras[0]['id'] != template:
             raise ValueError('원본 카메라 구성 불일치')
+        site_cameras = field_camera_file(site_dir, camera, _private_json) if site_dir is not None else None
+        source = site_cameras[0]['source'] if site_cameras is not None else sources[camera]
         data, environment, cameras = runtime_configuration(
-            origin, dest, manifest.data, environment, cameras, sources[camera],
+            origin, dest, manifest.data, environment, cameras, source,
             primary_interval=str(primary_interval),
             channel_id=camera if LAYOUT == 'four-pole' else None, metrics_port=18770 + index,
         )
+        if site_cameras is not None:
+            # 모델 엔진은 장비 사본을 쓰고 추론 코드는 검증한 설치 묶음에서 불러온다.
+            main_file = CURRENT / 'application' / 'main.py'
+            script = str(origin / 'application' / 'main.py')
+            if data['argv'].count(script) != 1 or not main_file.is_file():
+                raise ValueError(f'{camera}: 제품 실행 스크립트 경로 불일치')
+            data['argv'][data['argv'].index(script)] = str(main_file)
+            cameras = site_cameras
         prepared.append((dest, data, environment, cameras))
     output.mkdir(mode=0o700)
     for dest, data, environment, cameras in prepared:
@@ -108,7 +135,8 @@ def prepare(node, reader, *, primary_interval='2'):
         for name, value in [('manifest.json', data), ('environment.json', environment), ('cameras.json', cameras)]:
             save(dest / name, value)
         ServiceManifest(dest / 'manifest.json').verify_models()
-    save(output / 'input-window.json', {'expires_at': reader_data['expires_at']})
+    if reader_data is not None:
+        save(output / 'input-window.json', {'expires_at': reader_data['expires_at']})
     print(json.dumps({'status': ('FOUR_POLE_RUNTIMES_PREPARED_NOT_RUNNING' if LAYOUT == 'four-pole'
                                  else 'FOUR_RUNTIMES_PREPARED_NOT_RUNNING'), 'node': node,
                       'cameras': list(CAMERAS), 'primary_interval': str(primary_interval),
@@ -118,9 +146,11 @@ def prepare(node, reader, *, primary_interval='2'):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--node', choices=NODES, required=True)
-    parser.add_argument('--reader', type=Path, required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--reader', type=Path)
+    inputs.add_argument('--site-dir', type=Path, help='configure_site.py가 만든 16채널 비공개 폴더')
     parser.add_argument('--primary-interval', choices=('1', '2'), default='2',
                         help='30FPS 실시간 입력 대비 주 모델 추론 주기 (1=15FPS, 2=10FPS)')
     args = parser.parse_args()
     os.umask(0o077)
-    prepare(args.node, args.reader, primary_interval=args.primary_interval)
+    prepare(args.node, args.reader, site_dir=args.site_dir, primary_interval=args.primary_interval)

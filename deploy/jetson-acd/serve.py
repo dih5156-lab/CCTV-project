@@ -28,13 +28,15 @@ from topology import (
     NODES,
     RUNTIME,
     TARGET,
+    cluster_identity,
+    expected_product,
     peer_ips,
 )
 
 IMAGE = "ros@sha256:def377f78b58f925e26a2f1f082708d5efed8a602ed43f66449c73618df349a9"
 
 HERE = Path(__file__).resolve().parent
-BOOT_ID = "0f03050c-c839-43d0-9051-c1ee53181b46"
+_, BOOT_ID = cluster_identity()
 MAX_MINIPC_DRAIN_PASSES = 16
 
 
@@ -221,7 +223,7 @@ class Session:
         self.ip, self.machine, source = identity["last_reported_ip"], identity["machine_id"], identity["client"]
         self.source = self.home / source
         self.prepared = CURRENT.resolve(strict=True)
-        if self.prepared != self.home / ("product-owner-reader-" + node + "-v1"):
+        if self.prepared != expected_product(node, self.home):
             raise ValueError("공통 기동 경로가 검증된 장비 사본과 다릅니다")
         self.application = self.prepared / "application"
         self.integration = HERE / "vendor"

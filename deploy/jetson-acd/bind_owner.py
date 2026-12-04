@@ -10,14 +10,20 @@ import uuid
 from pathlib import Path
 
 from prepare_auth import ROOT, private_directory, save
-from topology import CURRENT, ENDPOINTS, NODES, TARGET
+from topology import (
+    CURRENT,
+    ENDPOINTS,
+    NODES,
+    TARGET,
+    cluster_identity,
+    expected_product,
+)
 
 sys.path.insert(0, str(ROOT / "vendor"))
 import client  # noqa: E402
 from etcd_transport import EtcdTLS  # noqa: E402
 
-CLUSTER_ID = "17079394870511146555"
-BOOT_ID = "0f03050c-c839-43d0-9051-c1ee53181b46"
+CLUSTER_ID, BOOT_ID = cluster_identity()
 
 
 def validate_control(control):
@@ -42,7 +48,7 @@ def binding_config(directory, source, node_id):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
             raise ValueError("현재 계정의 일반 클라이언트 파일 필요")
     config, context = client.settings(source)
-    if config["user"] != node_id or json.loads((source / "cluster.json").read_text())["cluster_id"] != CLUSTER_ID:
+    if not CLUSTER_ID or not BOOT_ID or config["user"] != node_id or json.loads((source / "cluster.json").read_text())["cluster_id"] != CLUSTER_ID:
         raise ValueError("제한 계정 또는 클러스터 ID 불일치")
     # D는 etcd 멤버가 아닌 클라이언트다. 복구된 A/B/C 3멤버 endpoint 전체가 포함된 설정만 허용한다.
     if not isinstance(config["endpoints"], list) or not all(e in config["endpoints"] for e in ENDPOINTS):
@@ -105,7 +111,7 @@ def main():
     if args.client.absolute() != Path.home() / NODES[args.node]["client"]:
         raise ValueError("장비별 제한 계정 경로 불일치")
     selected = CURRENT.resolve(strict=True)
-    if selected != Path.home() / ("product-owner-reader-" + args.node + "-v1"):
+    if selected != expected_product(args.node, Path.home()):
         raise ValueError("선택된 호환 실행본 불일치")
     sys.path.insert(0, str(CURRENT / "application"))
     bind(TARGET / "nodes" / args.node, args.client.absolute(), args.node, refresh=args.refresh)

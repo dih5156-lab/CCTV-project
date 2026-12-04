@@ -1,0 +1,81 @@
+# 4폴 설치 후보 사용법
+
+현장 관리자가 예약한 VLAN·주소·게이트웨이를 실제 장비에 먼저 적용한다. 이 도구는 설치 파일의 주소를 생성한다. 장비 NIC, DHCP, 스위치 설정은 현장의 관리 대상이다. USB 원본의 무결성을 확인한 다음 장비에 복사한 `site.env`에 제원을 입력한다. 접속 자격은 일반 배포 묶음 밖에 둔다.
+
+## Jetson 4대 준비
+
+각 Jetson에서 해당 폴 문자로 실행한다. 아래의 `pole=a`는 A 예시다. 준비된 제품 소스와 모델 엔진, ROS·etcd 고정 ARM64 이미지, 송신 키가 있는 출고 장비를 대상으로 한다. 기존 서비스가 실행 중인 장비는 별도 설치 경로와 정비 창을 사용한다. 설치기는 결과를 `JETSON_CURRENT_LINK`에 연결한다.
+
+```bash
+cd ~/field-setup
+pole=a
+python3 -B field_setup.py show --env site.env
+python3 -B field_setup.py install-jetson --env site.env --pole "$pole" --check-ports
+python3 -B ~/four-pole-current/kit/prepare_runtime.py --node "jetson-$pole" --site-dir "$HOME/poc-site-$pole-01"
+python3 -B ~/four-pole-current/kit/vendor/node.py probe --node "jetson-$pole" > "$HOME/jetson-$pole.json"
+```
+
+상시 서비스는 `--continuous`와 그 노드에서 생성한 `poc-site-<폴>-01/minipc-storage.json`을 사용한다. 카메라별 모델 엔진은 원래 장비에 두고 현장용 manifest의 입력과 실행 코드만 검증한 설치본으로 연결한다. 16채널 런타임 준비는 실제 추론 기동과 별개다.
+
+## 새 사이트의 제어 인증과 etcd
+
+다음은 **신규 원장** 설치 절차다. 기존 원장의 IP 변경·데이터 이관은 별도 정비 작업이다. 준비 Jetson의 소유자 전용 `~/field-probes`에 A/B/C/D가 각각 출력한 `jetson-a.json`부터 `jetson-d.json`까지 모은다. 새 비공개 출력 폴더를 사용한다. A/B/C 각 장비에서 현장 IP로 포트 12379·12380을 바인딩할 수 있어야 한다.
+
+```bash
+cd ~/field-setup
+python3 -B field_setup.py prepare-control --env site.env --probes ~/field-probes --output ~/field-control
+```
+
+준비 호스트에서 각 멤버의 `~/field-control/etcd/jetson-<폴>-member` 하나만 인증된 SSH로 해당 A/B/C 장비의 `~/field-member`로 전달한다. 소유자와 개인키 권한을 유지한다. 각 멤버에서 자기 폴 문자로 실행한다.
+
+```bash
+cd ~/field-setup
+pole=a
+python3 -B field_setup.py start-member --env site.env --pole "$pole" --member ~/field-member
+```
+
+세 멤버 기동 후 준비 호스트에서 실행한다.
+
+```bash
+cd ~/field-setup
+python3 -B field_setup.py initialize-control --env site.env --output ~/field-control
+```
+
+`FIELD_CONTROL_READY`가 나오면 A/B/C/D 각각에 아래 파일만 보낸다. 기존 경로가 있다면 사이트와 생성 세대를 확인한 후 정비 창에서 전환한다.
+
+| 준비 호스트 원본 | 해당 Jetson의 목적지 |
+| --- | --- |
+| `~/field-control/auth/field-cluster.json` | `~/product-four-pole-auth-01/field-cluster.json` |
+| `~/field-control/auth/nodes/jetson-<폴>/` 전체 | `~/product-four-pole-auth-01/nodes/jetson-<폴>/` |
+
+각 Jetson의 일반 사용자로 실행한다. 전체 CA 개인키와 etcd admin 계정은 준비 호스트에서만 보관한다.
+
+```bash
+pole=a
+python3 -B ~/four-pole-current/kit/bind_owner.py --node "jetson-$pole" \
+  --client "$HOME/product-four-pole-auth-01/nodes/jetson-$pole/etcd-client"
+```
+
+## 미니PC 4대 준비
+
+준비 호스트가 생성한 `field-control/minipc-access`의 관제용 파일 9개를 인증된 경로로 각 미니PC의 비공개 `~/field-minipc-access`에 전달한다. 기존 운영 자격을 보존해야 하는 경우 새 계정이나 격리 경로에서 먼저 설치한다. 새 미니PC의 자기 폴 문자를 사용한다.
+
+```bash
+cd ~/field-setup
+pole=a
+access="$HOME/field-minipc-access"
+secrets="$HOME/CCTV-Console-Secrets"
+install -d -m 700 "$secrets"
+install -m 600 "$access"/controller-*.token "$secrets/"
+python3 -B field_setup.py install-minipc --env site.env --pole "$pole" \
+  --jetson-ca "$access/controller-ca.crt" --jetson-reader-token "$access/controller-$pole-reader.token" \
+  --jetson-auto-token "$access/controller-$pole-auto.token"
+python3 -B field_setup.py render-minipc-failover --env site.env --pole "$pole" --write-active
+systemctl --user restart cctv-minipc-console.service
+```
+
+자기 폴의 카메라 4개 RTSP 주소와 자격을 새 미니PC의 비공개 `CCTV-Console-Secrets/mediamtx.yml`에 입력하고 MediaMTX를 기동한다. 상세 배선과 공개키 등록 방법은 USB의 설치 매뉴얼을 따른다. 각 Jetson에서는 실제 미니PC SSH 호스트키를 현장 대장과 대조한 다음 `python3 -B field_setup.py setup-ssh --env site.env --skip-copy-id`로 4개 경로를 확인한다.
+
+## 대표 1폴 인수
+
+Jetson과 미니PC 양쪽에서 카메라 4대의 RTSP 접근 경로를 확인한다. 개발 중계 없이 브라우저 4분할의 실제 표시 프레임과 Jetson 채널별 실제 추론 증가량을 같은 구간에 기록한다. 원소속 미니PC에 시험 사건이 도착하는지, 인계 및 원복 후에도 접수되는지 확인한다. 지속 녹화는 이번 시험 범위에서 제외한다.

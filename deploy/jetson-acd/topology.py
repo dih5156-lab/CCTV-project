@@ -80,6 +80,29 @@ if LAYOUT == 'four-pole':
     RUNTIME = RUNTIME.with_name('product-four-pole-runtime-01')
 
 
+# 출고본은 설치 시 검증한 제품과 새 클러스터의 세대를 참조한다.
+def expected_product(node, home):
+    if LAYOUT == "four-pole":
+        return Path(__file__).resolve().parent.parent / "product"
+    return home / ("product-owner-reader-" + node + "-v1")
+
+
+def cluster_identity():
+    if LAYOUT != "four-pole":
+        return "17079394870511146555", "0f03050c-c839-43d0-9051-c1ee53181b46"
+    pin = TARGET / "field-cluster.json"
+    if not pin.exists():
+        # 설치기의 정책 검사에서는 아직 etcd가 기동되기 전이다.
+        return None, None
+    data = json.loads(pin.read_text())
+    return data["cluster_id"], data["controller_boot_id"]
+
+
+if LAYOUT == "four-pole":
+    for name in NODES:
+        NODES[name]["client"] = str(TARGET / "nodes" / name / "etcd-client")
+
+
 def camera_peers(ip, directory, node):
     """각 장비가 네 채널을 개별 감독자로 인계받게 한다. 등록이 GPU 시작을 뜻하지 않는다."""
     return {camera: {'url': f'https://{ip}:{18444 + index}',

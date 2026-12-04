@@ -1877,3 +1877,19 @@ def test_fleet_ip_portability_fastdds_and_install_overlays(modules):
         "jetson-a": "192.168.0.11",
         "jetson-b": "192.168.0.12",
     }
+
+
+def test_field_camera_file_preserves_site_settings_and_rejects_wrong_slot(modules, tmp_path):
+    runtime = importlib.import_module("prepare_runtime")
+    from src.services.edge_service import _private_json
+
+    path = tmp_path / "a-1" / "cameras.json"
+    path.parent.mkdir()
+    camera = {"id": "a-1", "enabled": True, "source": "rtsp://test:test@10.20.30.10:554/media/1/1/Profile1", "zones": []}
+    path.write_text(json.dumps([camera]))
+    path.chmod(0o600)
+    assert runtime.field_camera_file(tmp_path, "a-1", _private_json) == [camera]
+    for changed in (dict(camera, id="a-2"), dict(camera, enabled=False), dict(camera, source="file:///dev/null")):
+        path.write_text(json.dumps([changed]))
+        with pytest.raises(ValueError):
+            runtime.field_camera_file(tmp_path, "a-1", _private_json)

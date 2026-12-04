@@ -86,7 +86,7 @@ def launch_args(root, config, owner):
         "--pull",
         "never",
         "--restart",
-        "no",
+        "unless-stopped" if config.get("field_install") else "no",
         "--name",
         config["container"],
         "--cidfile",
@@ -144,7 +144,7 @@ def launch_args(root, config, owner):
         "--peer-trusted-ca-file=/tls/ca.crt",
         "--peer-client-cert-auth=true",
         "--peer-cert-allowed-cn=etcd-peer",
-        "--quota-backend-bytes=67108864",
+        "--quota-backend-bytes=8589934592" if config.get("field_install") else "--quota-backend-bytes=67108864",
         "--max-wals=2",
         "--max-snapshots=2",
         "--snapshot-count=1000",
@@ -186,8 +186,8 @@ def manage(root, action):
         raise ValueError("이 묶음으로 시작한 저장소가 없습니다")
     owner = tls_owner(root)
     image = json.loads(run("docker", "image", "inspect", IMAGE))[0]
-    if image["Architecture"] != "arm64" or shutil.disk_usage(root).free < 2 * 1024**3:
-        raise ValueError("ARM64 이미지 및 디스크 여유 2GiB 필요")
+    if image["Architecture"] != "arm64" or shutil.disk_usage(root).free < (10 if config.get("field_install") else 2) * 1024**3:
+        raise ValueError("ARM64 이미지·디스크 여유 확인 필요(현장 10GiB, 시험 2GiB)")
     if (
         config["container"]
         in run("docker", "ps", "-a", "--format", "{{.Names}}").splitlines()

@@ -96,7 +96,7 @@ def issue(ca, destination, cn, ip=None):
     return cert, key
 
 
-def generate(config, output):
+def generate(config, output, *, field=False):
     validate(config)
     config = {name: config[name] for name in ("jetson-a", "jetson-b", "jetson-c")}
     output.mkdir(mode=0o700, exist_ok=False)
@@ -148,6 +148,7 @@ def generate(config, output):
                 container="smartpole-etcd-" + name,
                 cluster_token=token,
                 initial_cluster=initial,
+                **({"field_install": True} if field else {}),
             ),
         )
     # 노드별 개인키만 전달하고 CA 개인키와 전체 암호 목록은 배포하지 않는다.
@@ -189,8 +190,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("config", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--field", action="store_true", help="현장 8 GiB 클러스터 구성")
     args = parser.parse_args()
-    generate(json.loads(args.config.read_text()), args.output.resolve())
+    generate(json.loads(args.config.read_text()), args.output.resolve(), field=args.field)
 
 
 if __name__ == "__main__":

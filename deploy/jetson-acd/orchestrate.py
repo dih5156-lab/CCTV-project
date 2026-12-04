@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from serve import HERE, verify_files, write_json
-from topology import CURRENT, DOMAIN, NODES, RUNTIME, TARGET
+from topology import CURRENT, DOMAIN, NODES, RUNTIME, TARGET, expected_product
 
 MAX_SECONDS = 900
 
@@ -35,7 +35,7 @@ class Orchestrator:
         self.root = None
         self.input_expires_at = None
         self.prepared = CURRENT.resolve(strict=True)
-        if self.prepared != self.home / ("product-owner-reader-" + node + "-v1"):
+        if self.prepared != expected_product(node, self.home):
             raise ValueError("공통 기동 경로가 검증된 장비 사본과 다릅니다")
         self.application = self.prepared / "application"
 
