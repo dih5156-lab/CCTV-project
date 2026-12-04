@@ -15,7 +15,7 @@
 |`application/src/services/edge_result_delivery.py`|영수증 GET 대기 중 신규 미발행 원본 즉시 발행 + 72시간 경과 미확정 재발행 차단|
 |`application/src/core/_deepstream_source_manager.py`|카메라 입력과 디코더 설정에 공통 실행 코드 적용|
 |`application/src/core/_deepstream_event_factory.py`|동일 프레임 트랙 기준 사람 중복 검출 병합|
-|`application/src/core/deepstream_processor.py`|운영본(`2c365a89…`) 기준 동일 프레임 사람 병합 이식|
+|`application/src/config/config.py` · `application/src/core/deepstream_processor.py`|실제 PGIE와 헬멧 SGIE 각각에 채널이 지정한 TensorRT 엔진 절대 경로를 전달하고 동일 프레임 사람 검출을 병합|
 |`application/src/services/edge_shared_owner/partitioned_storage.py`|`etcd` 축약 관측 영수증 혼합 읽기(상시) + 축약 쓰기(`CCTV_COMPACT_OBSERVATIONS=1` 또는 `compact_observations.json`)|
 |`integration/partitioned_storage.py`|A/B 사본에 존재 시 동일 축약 관측 영수증 혼합 읽기·쓰기 함께 교체(선택 오버레이)|
 |`application/scripts/ops/sync_minipc_storage.py`|종료 완료 세션 건너뛰기(`session-drained.json`)로 장기 운용 64세션 상한 해소|
@@ -70,3 +70,5 @@ python3 -B kit/prepare_runtime.py --node "$JETSON_NODE" --site-dir "$SITE_CAMERA
 ```
 
 이미 가동 중인 구성은 담당 채널을 먼저 인계하고 감독자를 멈춘 정비 창에서 전환한다. 이전 manifest와 엔진을 보관해 원복할 때 경로와 SHA를 한 쌍으로 복원한다.
+
+실물 기동 후 DeepStream 로그의 PGIE(UID 1)·헬멧 SGIE(UID 2) 역직렬화 경로를 해당 채널 `manifest.json`의 모델 경로와 대조하고 두 파일의 SHA256을 확인한다. 두 엔진 로딩과 연속 추론 카운터 증가를 확인한 뒤 같은 부하에서 FPS를 측정한다.

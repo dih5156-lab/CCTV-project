@@ -26,6 +26,7 @@ OVERLAYS = (
     "application/src/services/edge_orchestrator.py",
     "application/src/services/edge_result_dds.py",
     "application/src/services/edge_result_delivery.py",
+    "application/src/config/config.py",
     "application/src/core/_deepstream_source_manager.py",
     "application/src/core/_deepstream_event_factory.py",
     "application/src/core/_deepstream_event_queue.py",

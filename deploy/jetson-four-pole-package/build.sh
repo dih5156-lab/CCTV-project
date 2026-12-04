@@ -11,6 +11,7 @@ P="$OUT/$NAME"
 mkdir -p \
   "$P/overlay/application/src/services/edge_shared_owner" \
   "$P/overlay/application/src/core" \
+  "$P/overlay/application/src/config" \
   "$P/overlay/application/scripts/ops" \
   "$P/overlay/application/runners" \
   "$P/overlay/integration" \
@@ -31,6 +32,8 @@ cp "$W/src/services/edge_shared_owner/partitioned_storage.py" \
    "$P/overlay/application/src/services/edge_shared_owner/"
 # 복귀 요청과 로컬 원장 마감·재시도 코드는 같은 버전으로 설치한다.
 cp "$W/runners/run_edge_orchestration.py" "$P/overlay/application/runners/"
+# 채널의 manifest가 지정한 모델 경로를 장비의 nvinfer 인스턴스까지 전달한다.
+cp "$W/src/config/config.py" "$P/overlay/application/src/config/"
 cp "$W/src/core/_deepstream_source_manager.py" \
    "$W/src/core/_deepstream_event_factory.py" \
    "$W/src/core/_deepstream_event_queue.py" \
