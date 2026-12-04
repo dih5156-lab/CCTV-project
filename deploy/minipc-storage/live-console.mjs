@@ -111,6 +111,10 @@ export function mountLiveConsole(doc, {
 
   function clearCardTimers(camState) {
     if (!camState) return;
+    camState.streamAttempt = null;
+    camState.hasFirstFrame = null;
+    camState.cancelFrameWatch?.();
+    camState.cancelFrameWatch = null;
     clearTimeout(camState.streamTimer);
     clearTimeout(camState.previewTimer);
     clearTimeout(camState.previewExpiry);
@@ -146,7 +150,7 @@ export function mountLiveConsole(doc, {
     suspendedGridGeneration = null;
     if (resumeGrid) {
       for (const state of cardStates.values()) {
-        if (state.mode === 'webrtc') applyCardMode(state, 'webrtc');
+        if (state.mode === 'webrtc') applyCardMode(state, 'webrtc', generation, true);
       }
     }
   }
@@ -191,7 +195,7 @@ export function mountLiveConsole(doc, {
     renderEmpty(label, detail, label.includes('실패') ? 'bad' : '');
   }
 
-  function setWebrtcBadge(camState, status) {
+  function setWebrtcBadge(camState, status, hideFrame = true) {
     if (!camState) return;
     if (status === 'error') {
       camState.streamFailed = true;
@@ -201,7 +205,7 @@ export function mountLiveConsole(doc, {
         ? '원본 영상을 불러오지 못했습니다. 원본을 다시 선택하거나 탐지 영상으로 전환해 주세요.'
         : '스트림 연결 실패 · MediaMTX 또는 카메라 RTSP 연결을 확인하세요.';
       camState.errorBox.hidden = false;
-      camState.iframe.hidden = true;
+      camState.iframe.hidden = hideFrame;
       return;
     }
     if (status === 'playing') {
@@ -218,7 +222,9 @@ export function mountLiveConsole(doc, {
     if (suspendedGridGeneration === generation) return;
     try {
       const fdoc = camState.iframe.contentDocument;
-      if (!fdoc) return;
+      const attempt = camState.streamAttempt;
+      // 확대를 닫을 때 이전 iframe의 빈 중간 문서가 늦게 도착할 수 있다.
+      if (!attempt || !fdoc || fdoc.URL === 'about:blank') return;
       const video = fdoc.querySelector('video');
       if (!video) {
         // 동일 출처 응답에 video 요소가 없으면 404/502 오류 응답이므로 정상 재생으로 표시하지 않는다.
@@ -227,9 +233,18 @@ export function mountLiveConsole(doc, {
       }
       // 다른 스트림으로 전환한 뒤 이전 플레이어의 뒤늦은 이벤트가 현재 상태를 덮지 않게 한다.
       const report = status => {
-        if (camState.mode === 'webrtc' && camState.iframe.contentDocument === fdoc) setWebrtcBadge(camState, status);
+        if (camState.streamAttempt === attempt && camState.iframe.contentDocument === fdoc) {
+          setWebrtcBadge(camState, status);
+        }
       };
-      const onReady = () => report('playing');
+      const hasFirstFrame = () => {
+        if (camState.iframe.contentDocument !== fdoc || video.readyState < 2 ||
+            !(video.videoWidth > 0 && video.videoHeight > 0)) return false;
+        const quality = video.getVideoPlaybackQuality?.();
+        return quality ? quality.totalVideoFrames > quality.droppedVideoFrames : !video.requestVideoFrameCallback;
+      };
+      camState.hasFirstFrame = hasFirstFrame;
+      const checkFrame = () => { if (hasFirstFrame()) report('playing'); };
       const onErr = () => report('error');
       // 사용자 요청(2026-11-20): 채널 칸과 영상 크기를 맞추도록 동일 출처 재생 화면의 여백(레터박스)을 없앤다.
       if (video.style) {
@@ -242,10 +257,16 @@ export function mountLiveConsole(doc, {
         fdoc.body.style.margin = '0';
         fdoc.body.style.background = '#000';
       }
-      video.addEventListener('loadeddata', onReady);
-      video.addEventListener('playing', onReady);
+      video.addEventListener('loadeddata', checkFrame);
+      video.addEventListener('playing', checkFrame);
       video.addEventListener('error', onErr);
-      if (video.readyState >= 2) onReady();
+      camState.cancelFrameWatch?.();
+      if (video.requestVideoFrameCallback) {
+        // WHEP 연결이나 playing 이벤트만으로는 실제 화면에 첫 프레임이 나온 것을 보장하지 않는다.
+        const callback = video.requestVideoFrameCallback(() => report('playing'));
+        camState.cancelFrameWatch = () => video.cancelVideoFrameCallback(callback);
+      }
+      checkFrame();
     } catch {
       // 교차 출처 프레임은 내부 접근을 생략한다.
     }
@@ -348,7 +369,7 @@ export function mountLiveConsole(doc, {
     }
   }
 
-  function applyCardMode(camState, nextMode, currentGen = generation) {
+  function applyCardMode(camState, nextMode, currentGen = generation, retryOnTimeout = false) {
     clearCardTimers(camState);
     revokeCardBlob(camState);
     camState.mode = nextMode;
@@ -388,11 +409,18 @@ export function mountLiveConsole(doc, {
     camState.modeBadge.textContent = '스트림 확인 중';
     // 4분할 보조 영상은 일반 보기에서만 사용하고, 운영자가 선택한 원본 경로는 유지한다.
     if (suspendedGridGeneration === generation) return;
+    const attempt = {};
+    camState.streamAttempt = attempt;
     camState.iframe.src = displayPath(camState, true);
     camState.streamTimer = setTimeout(() => {
-      if (generation !== currentGen || camState.mode !== 'webrtc') return;
-      if (camState.modeBadge.textContent === '스트림 확인 중') {
-        setWebrtcBadge(camState, 'error');
+      if (generation !== currentGen || camState.streamAttempt !== attempt) return;
+      // 정상 타일은 첫 프레임에 타이머를 해제한다. 확대 복귀에서 지연된 타일만 한 번 다시 연결한다.
+      if (camState.hasFirstFrame?.()) {
+        setWebrtcBadge(camState, 'playing');
+      } else if (retryOnTimeout) {
+        applyCardMode(camState, 'webrtc', currentGen);
+      } else {
+        setWebrtcBadge(camState, 'error', false);
       }
     }, streamTimeoutMs);
   }
@@ -519,6 +547,9 @@ export function mountLiveConsole(doc, {
         raw: false,
         streamFailed: false,
         streamTimer: null,
+        streamAttempt: null,
+        hasFirstFrame: null,
+        cancelFrameWatch: null,
         previewTimer: null,
         previewExpiry: null,
         abort: null,
@@ -527,7 +558,9 @@ export function mountLiveConsole(doc, {
         lastFrameGen: null,
         lastFrameToken: null,
       };
-      iframe.addEventListener('error', () => setWebrtcBadge(camState, 'error'));
+      iframe.addEventListener('error', () => {
+        if (camState.streamAttempt) setWebrtcBadge(camState, 'error');
+      });
       iframe.addEventListener('load', () => inspectIframe(camState));
       expandBtn.addEventListener('click', () => openModalForCamera(camera.camera_id, expandBtn));
       toggleBtn.addEventListener('click', () => {

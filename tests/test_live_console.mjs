@@ -23,6 +23,7 @@ class FakeElement {
     this.attributes = {};
     this.children = [];
     this.listeners = {};
+    this.navigations = [];
     this.classList = {
       classes: new Set(),
       add: name => this.classList.classes.add(name),
@@ -33,7 +34,9 @@ class FakeElement {
   append(...items) { this.children.push(...items); }
   replaceChildren(...items) { this.children = [...items]; }
   setAttribute(k, v) { this.attributes[k] = String(v); }
-  removeAttribute(k) { delete this.attributes[k]; if (k === 'src') delete this.src; }
+  set src(value) { this._src = value; this.navigations.push(value); }
+  get src() { return this._src; }
+  removeAttribute(k) { delete this.attributes[k]; if (k === 'src') delete this._src; }
   addEventListener(name, fn) { (this.listeners[name] ??= []).push(fn); }
   dispatch(name, event = {}) { for (const fn of this.listeners[name] || []) fn(event); }
   showModal() { this.open = true; }
@@ -179,7 +182,7 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
     assert.equal(card100.children[0].children[2].hidden, false);
 
     // camera_200은 정상 video 준비 시 실시간 WebRTC로 전환되고 오프로딩 배지를 표시한다.
-    iframe200.contentDocument = {querySelector: () => ({readyState: 4, addEventListener() {}})};
+    iframe200.contentDocument = {querySelector: () => ({readyState: 4, videoWidth: 640, videoHeight: 480, addEventListener() {}})};
     iframe200.dispatch('load');
     assert.equal(card200.children[1].children[1].children[0].textContent, '탐지 영상');
     assert.match(card200.children[1].children[1].children[1].textContent, /대체 실행 \(A→B\).*추론 9\.5 FPS/);
@@ -221,5 +224,85 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
     assert.deepEqual(revokedUrls, ['blob:preview-1']);
   } finally {
     mounted.stop();
+  }
+});
+
+test('확대 종료 후 첫 프레임이 늦은 타일만 한 번 재접속하고 해제 후의 타이머와 이벤트는 무시한다', async t => {
+  const doc = buildDoc('disabled');
+  const timers = new Map();
+  let nextTimer = 0;
+  t.mock.method(globalThis, 'setTimeout', fn => { timers.set(++nextTimer, fn); return nextTimer; });
+  t.mock.method(globalThis, 'clearTimeout', id => { timers.delete(id); });
+  function advance() {
+    // 새로 예약된 타이머는 다음 시간 구간에만 실행한다.
+    for (const [id, fn] of [...timers]) {
+      if (timers.delete(id)) fn();
+    }
+  }
+  const cameras = ['a', 'b', 'c', 'd'].map(id => ({
+    camera_id: id, name: id, webrtc_path: '/webrtc/' + id + '/',
+  }));
+  const app = mountLiveConsole(doc, {
+    fetcher: async () => ({ok: true, json: async () => ({cameras})}),
+  });
+  await app.connect('test-token');
+  const cards = [...doc.getElementById('camera-preview').children];
+  const frames = cards.map(card => card.children[0].children[0]);
+  const badges = cards.map(card => card.children[1].children[1].children[0]);
+  const zoom = () => cards[3].children[0].children[3].dispatch('click');
+  const close = () => doc.getElementById('camera-modal-close').dispatch('click');
+  const starts = frame => frame.navigations.filter(url => url !== 'about:blank').length;
+  const loadVideo = (frame, presented, width = 640) => {
+    const video = new FakeElement('video');
+    video.readyState = 4;
+    video.videoWidth = width;
+    video.videoHeight = width ? 480 : 0;
+    video.getVideoPlaybackQuality = () => ({totalVideoFrames: presented, droppedVideoFrames: 0});
+    video.requestVideoFrameCallback = fn => { video.onFrame = fn; return 1; };
+    video.cancelVideoFrameCallback = () => { video.canceled = true; };
+    frame.contentDocument = {URL: frame.src, querySelector: () => video};
+    frame.dispatch('load');
+    return video;
+  };
+  try {
+    frames.forEach(frame => loadVideo(frame, 1));
+    zoom();
+    close();
+    frames[0].contentDocument = {URL: 'about:blank', querySelector: () => null};
+    frames[0].dispatch('load');
+    assert.equal(badges[0].textContent, '스트림 확인 중');
+    assert.equal(frames[0].hidden, false);
+
+    const stalled = loadVideo(frames[0], 0, 0);
+    stalled.dispatch('playing');
+    const counted = loadVideo(frames[1], 0);
+    counted.getVideoPlaybackQuality = () => ({totalVideoFrames: 5, droppedVideoFrames: 1});
+    loadVideo(frames[2], 0).onFrame();
+    loadVideo(frames[3], 1);
+    advance();
+    assert.deepEqual(frames.map(starts), [3, 2, 2, 2]);
+    assert.equal(stalled.canceled, true);
+    stalled.onFrame();
+    assert.equal(badges[0].textContent, '스트림 확인 중');
+
+    const retry = loadVideo(frames[0], 0);
+    advance();
+    assert.match(badges[0].textContent, /실패/);
+    assert.equal(frames[0].hidden, false);
+    assert.deepEqual(frames.map(starts), [3, 2, 2, 2]);
+    retry.onFrame();
+    assert.match(badges[0].textContent, /실시간 WebRTC/);
+    zoom();
+    close();
+    zoom();
+    advance();
+    assert.deepEqual(frames.map(starts), [4, 3, 3, 3]);
+    assert.ok(frames.every(frame => frame.src === undefined));
+    close();
+    app.stop();
+    advance();
+    assert.deepEqual(frames.map(starts), [5, 4, 4, 4]);
+  } finally {
+    app.stop();
   }
 });

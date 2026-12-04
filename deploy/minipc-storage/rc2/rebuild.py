@@ -55,9 +55,8 @@ def extract(archive, root):
         tar.extractall(root)
 
 
-def pack(archive, root, rows, *, console):
+def pack(archive, root, rows, *, console, stamp):
     # Git checkout/빌드 시각과 무관하게 당시 발행한 tar 헤더와 gzip 헤더를 복원한다.
-    stamp = CONSOLE_EPOCH if console else USB_EPOCH
     with archive.open("wb") as output:
         with gzip.GzipFile(archive.name, "wb", fileobj=output, mtime=stamp) as compressed:
             with tarfile.open(mode="w", fileobj=compressed) as tar:
@@ -80,6 +79,22 @@ def pack(archive, root, rows, *, console):
                             tar.addfile(info, src)
 
 
+def build_console(staging, source, kit, rows, release, epoch):
+    # 실제 설치기와 같은 파일 허용 목록·해시 생성기를 사용한다.
+    official = staging / "official.tar.gz"
+    subprocess.run([sys.executable, "-B", str(kit / "deploy_minipc_console.py"), "bundle",
+                    "--source-dir", str(source), "--output", str(official), "--release-id", release],
+                   check=True, stdout=subprocess.DEVNULL)
+    assembled = staging / "official"
+    extract(official, assembled)
+    manifest_path = assembled / "release-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["created_at_epoch"] = epoch
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    pack(kit / "console.tar.gz", assembled, rows, console=True, stamp=epoch)
+    shutil.copyfile(assembled / "SHA256SUMS", kit / "live-console.sha256")
+
+
 def rebuild(seed, output):
     if digest(seed) != SEED_SHA256:
         raise ValueError("RC1 입력 SHA-256 불일치")
@@ -100,19 +115,7 @@ def rebuild(seed, output):
         shutil.copyfile(RECIPE / "README_POC_MINIPC.ko.md", package / "README_POC_MINIPC.ko.md")
         shutil.copyfile(PRODUCT / "deploy_minipc_console.py", kit / "deploy_minipc_console.py")
 
-        # 실제 설치기와 같은 파일 허용 목록·해시 생성기를 사용한다.
-        official = staging / "official.tar.gz"
-        subprocess.run([sys.executable, "-B", str(kit / "deploy_minipc_console.py"), "bundle",
-                        "--source-dir", str(source), "--output", str(official), "--release-id", RELEASE],
-                       check=True, stdout=subprocess.DEVNULL)
-        assembled = staging / "official"
-        extract(official, assembled)
-        manifest_path = assembled / "release-manifest.json"
-        manifest = json.loads(manifest_path.read_text())
-        manifest["created_at_epoch"] = CONSOLE_EPOCH
-        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-        pack(kit / "console.tar.gz", assembled, meta["console"], console=True)
-        shutil.copyfile(assembled / "SHA256SUMS", kit / "live-console.sha256")
+        build_console(staging, source, kit, meta["console"], RELEASE, CONSOLE_EPOCH)
 
         prepare = kit / "prepare.py"
         old = 'RELEASE = "' + RELEASE.replace("rc2", "rc1") + '"'
@@ -126,7 +129,7 @@ def rebuild(seed, output):
                        and f.name != "USB_SHA256SUMS")
         write_sums(package / "USB_SHA256SUMS", names)
         archive = staging / (PACKAGE + ".tar.gz")
-        pack(archive, staging, meta["usb"], console=False)
+        pack(archive, staging, meta["usb"], console=False, stamp=USB_EPOCH)
         if digest(archive) != RESULT_SHA256:
             raise ValueError("재조립 파일이 출고 SHA-256과 다릅니다")
         # 검증 후에만 최종 파일을 생성하고 같은 이름의 기존 파일을 보존한다.
