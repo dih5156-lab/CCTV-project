@@ -296,7 +296,7 @@ def test_d_client_uses_abc_members_not_retired_or_local_endpoints(modules, tmp_p
                                       'machine_id': Path('/etc/machine-id').read_text().strip()})
     for name in ('client.json', 'ca.crt', 'client.crt', 'client.key'):
         auth.save(source / name, 'fixture')
-    auth.save(source / 'cluster.json', {'cluster_id': binding.CLUSTER_ID})
+    auth.save(source / 'cluster.json', {'cluster_id': '9876'})
     auth.save(source / 'credentials.json', {'jetson-d': 'fixture-secret'})
     original = {'user': 'jetson-d', 'endpoints': [*topology.ENDPOINTS,
                 'https://192.168.88.175:12379']}
@@ -314,6 +314,22 @@ def test_d_client_uses_abc_members_not_retired_or_local_endpoints(modules, tmp_p
     assert len(original['endpoints']) == 4
     assert calls == [(topology.ENDPOINTS[0], '/v3/auth/authenticate')]
     assert token == 'fixture-token'
+
+    assert config['cluster_id'] == '9876'
+    owner_file = directory / 'owner-etcd.json'
+    for identity in (dict(cluster_id='9877', controller_boot_id=binding.BOOT_ID),
+                     dict(cluster_id='9876', controller_boot_id='other')):
+        auth.save(owner_file, identity)
+        with pytest.raises(ValueError, match='기존 연결 클러스터'):
+            binding.binding_config(directory, source, 'jetson-d')
+        owner_file.unlink()
+    # 현장 4폴은 별도 봉인된 클러스터와 계정 사본도 일치해야 한다.
+    with monkeypatch.context() as field:
+        field.setattr(binding, 'LAYOUT', 'four-pole')
+        field.setattr(binding, 'CLUSTER_ID', '12345')
+        with pytest.raises(ValueError, match='클러스터 ID 불일치'):
+            binding.binding_config(directory, source, 'jetson-d')
+    assert len(calls) == 1
 
     missing_b = {'user': 'jetson-d', 'endpoints': [topology.ENDPOINTS[0], topology.ENDPOINTS[2]]}
     monkeypatch.setattr(binding.client, 'settings', lambda root: (missing_b, object()))

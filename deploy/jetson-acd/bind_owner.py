@@ -13,6 +13,7 @@ from prepare_auth import ROOT, private_directory, save
 from topology import (
     CURRENT,
     ENDPOINTS,
+    LAYOUT,
     NODES,
     TARGET,
     cluster_identity,
@@ -48,12 +49,22 @@ def binding_config(directory, source, node_id):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
             raise ValueError("현재 계정의 일반 클라이언트 파일 필요")
     config, context = client.settings(source)
-    if not CLUSTER_ID or not BOOT_ID or config["user"] != node_id or json.loads((source / "cluster.json").read_text())["cluster_id"] != CLUSTER_ID:
+    cluster_id = json.loads((source / "cluster.json").read_text())["cluster_id"]
+    if (not BOOT_ID or config["user"] != node_id or not isinstance(cluster_id, str)
+            or not cluster_id.isascii() or not cluster_id.isdecimal() or not 0 < int(cluster_id) < 2**64
+            or (LAYOUT == "four-pole" and cluster_id != CLUSTER_ID)):
         raise ValueError("제한 계정 또는 클러스터 ID 불일치")
+    # 재기동 때 기존 바인딩을 다른 클러스터나 제어 세대로 바꾸지 않는다.
+    owner_file = directory / "owner-etcd.json"
+    if owner_file.exists():
+        client.private(owner_file)
+        previous = json.loads(owner_file.read_text())
+        if previous.get("cluster_id") != cluster_id or previous.get("controller_boot_id") != BOOT_ID:
+            raise ValueError("기존 연결 클러스터 ID 또는 제어 세대 불일치")
     # D는 etcd 멤버가 아닌 클라이언트다. 복구된 A/B/C 3멤버 endpoint 전체가 포함된 설정만 허용한다.
     if not isinstance(config["endpoints"], list) or not all(e in config["endpoints"] for e in ENDPOINTS):
         raise ValueError("기존 클라이언트에 A/B/C endpoint 없음")
-    config = dict(config, endpoints=list(ENDPOINTS))
+    config = dict(config, endpoints=list(ENDPOINTS), cluster_id=cluster_id)
     client.private(source / "credentials.json")
     credentials = json.loads((source / "credentials.json").read_text())
     endpoint = ENDPOINTS[0]
@@ -68,19 +79,20 @@ def binding_config(directory, source, node_id):
 
 def bind(directory, source, node_id, *, refresh=False):
     config, context, token = binding_config(directory, source, node_id)
+    cluster_id = config["cluster_id"]
     staging = directory / "owner-token.pending"
     save(staging, token)
     try:
         peer = EtcdTLS(config["endpoints"], ca_file=str(source / "ca.crt"),
-                       token_file=staging, cluster_id=CLUSTER_ID, timeout=5)
+                       token_file=staging, cluster_id=cluster_id, timeout=5)
         peer.context = context
         # 공용 저장소의 기존 읽기 검증을 재사용하며 txn/initialize는 호출하지 않는다.
         from src.services.edge_shared_owner.partitioned_storage import PartitionedStore
-        store = PartitionedStore(peer, CLUSTER_ID, None, clock=time.time)
+        store = PartitionedStore(peer, cluster_id, None, clock=time.time)
         control, revision = store.read("control")
         validate_control(control)
         owner = {
-            "endpoints": config["endpoints"], "cluster_id": CLUSTER_ID,
+            "endpoints": config["endpoints"], "cluster_id": cluster_id,
             "controller_boot_id": BOOT_ID, "ca_file": str(source / "ca.crt"),
             "cert_file": str(source / "client.crt"), "key_file": str(source / "client.key"),
             "token_file": str(directory / "etcd.token"),
@@ -96,7 +108,7 @@ def bind(directory, source, node_id, *, refresh=False):
             save(destination, owner)
         os.replace(staging, directory / "etcd.token")
         print(json.dumps({"status": "ETCD_BOUND_READ_ONLY", "node_id": node_id,
-                          "cluster_id": CLUSTER_ID, "controller_boot_id": BOOT_ID,
+                          "cluster_id": cluster_id, "controller_boot_id": BOOT_ID,
                           "control_revision": revision, "runtime_ready": False}))
     finally:
         staging.unlink(missing_ok=True)

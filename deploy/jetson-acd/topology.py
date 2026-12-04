@@ -89,7 +89,8 @@ def expected_product(node, home):
 
 def cluster_identity():
     if LAYOUT != "four-pole":
-        return "17079394870511146555", "0f03050c-c839-43d0-9051-c1ee53181b46"
+        # 시험 클러스터 ID는 장비별로 배포한 제한 계정의 cluster.json에서 확인한다.
+        return None, "0f03050c-c839-43d0-9051-c1ee53181b46"
     pin = TARGET / "field-cluster.json"
     if not pin.exists():
         # 설치기의 정책 검사에서는 아직 etcd가 기동되기 전이다.
