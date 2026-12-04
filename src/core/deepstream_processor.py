@@ -1523,6 +1523,16 @@ class DeepStreamProcessor(BaseProcessor):
                 else "DS_PRIMARY_INTERVAL"
             ),
         )
+        # 공통 설정의 상대 경로 대신 이 인스턴스의 명시 엔진을 로드한다. 다른 채널의 파일은 쓰지 않는다.
+        for element, role in (
+            (nvinfer, "person_model" if self._crop_pose_enabled else "pose_model"),
+            (pose_infer, "pose_model"),
+            (helmet_infer, "helmet_model"),
+        ):
+            if element is not None:
+                model_path = self.config.models.explicit_engine_path(role)
+                if model_path is not None:
+                    element.set_property("model-engine-file", str(model_path))
 
     def _configure_tracker(self, tracker: Any) -> None:
         """nvtracker 라이브러리/설정 경로 및 공통 옵션을 적용한다."""

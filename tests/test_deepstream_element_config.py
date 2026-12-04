@@ -1,10 +1,14 @@
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from src.bootstrap.cli import apply_args_to_config, build_parser
+from src.config.config import AppConfig, ModelPaths
 from src.core._deepstream_element_config import configure_infer_elements
+from src.core.deepstream_processor import DeepStreamProcessor
 
 
 class _Element:
@@ -13,6 +17,31 @@ class _Element:
 
     def set_property(self, name, value) -> None:
         self.properties[name] = value
+
+
+@pytest.mark.parametrize("crop_pose", [False, True])
+def test_explicit_engine_overrides_are_scoped_to_correct_gie(tmp_path, crop_pose):
+    arguments = ["--device", "cuda"]
+    for role in ("pose_model", "helmet_model"):
+        path = tmp_path / (role + ".engine")
+        path.write_bytes(b"fixture")
+        arguments.extend(["--" + role.replace("_", "-"), str(path)])
+    processor = DeepStreamProcessor.__new__(DeepStreamProcessor)
+    processor.config = apply_args_to_config(build_parser().parse_args(arguments), AppConfig())
+    processor._crop_pose_enabled = crop_pose
+    processor._resolve_pphuman_infer_config = lambda: Path("unused.txt")
+    processor._set_optional_property = lambda element, name, value: element.set_property(name, value)
+    primary, helmet, pose = _Element(), _Element(), _Element() if crop_pose else None
+    processor._configure_infer_elements(primary, helmet, None, 1, pose)
+    assert helmet.properties["model-engine-file"] == str(tmp_path / "helmet_model.engine")
+    assert (pose if crop_pose else primary).properties["model-engine-file"] == str(tmp_path / "pose_model.engine")
+    if crop_pose:
+        assert "model-engine-file" not in primary.properties
+    # 같은 프로세스에서 기본 설정으로 만든 새 파이프라인에 이전 명시 경로가 남지 않아야 한다.
+    processor.config = SimpleNamespace(models=ModelPaths())
+    primary, helmet = _Element(), _Element()
+    processor._configure_infer_elements(primary, helmet, None, 1)
+    assert "model-engine-file" not in primary.properties and "model-engine-file" not in helmet.properties
 
 
 @pytest.mark.parametrize("use_budget,expected_interval", [(False, 0), (True, 1)])

@@ -196,6 +196,16 @@ class ModelPaths:
         if attr_name in {"helmet_model", "person_model", "pose_model"}:
             self._manual_overrides.add(attr_name)
 
+    def explicit_engine_path(self, attr_name: str) -> Optional[Path]:
+        """명시한 TensorRT 엔진만 선택해 기본 nvinfer 설정과 다른 형식의 모델을 보존한다."""
+        value = getattr(self, attr_name) if attr_name in self._manual_overrides else None
+        if not value or Path(value).suffix.lower() not in (".engine", ".plan"):
+            return None
+        path = Path(value).resolve(strict=True)
+        if not path.is_file():
+            raise ValueError(f"TensorRT 엔진 파일이 필요합니다: {path}")
+        return path
+
     def refresh_for_device(self, device: str = "cpu") -> None:
         """CPU에서는 .pt를 우선, CUDA에서는 .engine 우선으로 경로를 재선택한다."""
         use_cuda = str(device).lower().startswith("cuda")
