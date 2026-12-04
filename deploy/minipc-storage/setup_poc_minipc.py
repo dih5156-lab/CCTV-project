@@ -167,14 +167,22 @@ def _parse_rtsp_args(raw_list: list[str] | None, pole: str) -> dict[str, str]:
     return parsed
 
 
-def _read_camera_inputs(path: Path, pole: str) -> tuple[dict[str, str], list[str]]:
-    """장비 계정 전용 파일에서만 카메라 4대의 주소와 설치 방향을 읽는다."""
+def _read_private_json(path: Path):
+    """권한과 형식을 검사하되, 오류에는 비공개 설정값을 포함하지 않는다."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, encoding="utf-8") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError("카메라 입력은 설치 계정 소유의 비공개 일반 파일이어야 합니다 (0600)")
-        config = json.load(stream)
+        try:
+            return json.load(stream)
+        except (UnicodeError, json.JSONDecodeError):
+            raise ValueError("비공개 설정은 올바른 UTF-8 JSON이어야 합니다") from None
+
+
+def _read_camera_inputs(path: Path, pole: str) -> tuple[dict[str, str], list[str]]:
+    """장비 계정 전용 파일에서만 카메라 4대의 주소와 설치 방향을 읽는다."""
+    config = _read_private_json(path)
     if not isinstance(config, dict) or set(config) - {"sources", "grid_sources", "rotate_180"}:
         raise ValueError("카메라 입력의 키를 확인하세요: sources, grid_sources, rotate_180")
     cameras = {f"{pole}-{index}" for index in range(1, 5)}
@@ -233,12 +241,25 @@ def setup_minipc(
             raise ValueError("--camera-inputs와 --rtsp-url은 함께 사용할 수 없습니다")
         rtsp_map, rotated = _read_camera_inputs(camera_inputs, pole)
 
+    mediamtx_src = bundle_root / "mediamtx-amd64" / "mediamtx"
+    if camera_inputs is not None and not mediamtx_src.is_file():
+        raise ValueError("카메라 설치에 필요한 오프라인 MediaMTX 실행 파일이 없습니다")
+    home = Path.home()
+    live_cfg_path = home / "CCTV-Console-Secrets/live-config.json"
+    old_live = None
+    if not rtsp_map and (live_cfg_path.exists() or live_cfg_path.is_symlink()):
+        # 입력을 생략한 재설치는 운영자가 설정한 채널명·원본/4분할 경로·제어기 옵션을 유지한다.
+        old_live = _read_private_json(live_cfg_path)
+        if not isinstance(old_live, dict) or not isinstance(old_live.get("cameras"), list) or not all(
+            isinstance(row, dict) and isinstance(row.get("camera_id"), str) for row in old_live["cameras"]
+        ):
+            raise ValueError("기존 live-config.json 채널 목록을 확인하세요. 기존 설정을 보존합니다")
+
     kit_dir = bundle_root / "kit"
     if not (kit_dir / "prepare.py").is_file():
         raise ValueError(f"kit/prepare.py를 찾을 수 없습니다: {kit_dir}")
 
     os.umask(0o077)
-    home = Path.home()
     user = pwd.getpwuid(os.getuid()).pw_name
 
     # 1. 기존 무결성 검증 설치기(prepare.py)로 수신기·정리기·콘솔·토큰·경로표를 준비한다.
@@ -273,7 +294,6 @@ def setup_minipc(
     cert_created = _ensure_tls_cert(cert_file, key_file, minipc_ip)
 
     # 3. 오프라인 mediamtx(amd64) 바이너리 설치 및 설정 파일 생성.
-    mediamtx_src = bundle_root / "mediamtx-amd64" / "mediamtx"
     mediamtx_bin = storage / "bin" / "mediamtx"
     mediamtx_installed = False
     if mediamtx_src.is_file():
@@ -304,7 +324,11 @@ def setup_minipc(
         }
         for idx in range(1, 5)
     ]
-    live_cfg: dict[str, object] = {"cameras": cameras}
+    live_cfg: dict[str, object] = old_live if old_live is not None else {"cameras": cameras}
+    for camera in cameras:
+        grid_id = f"{camera['camera_id']}-grid"
+        if grid_id in rtsp_map:
+            camera["grid_webrtc_path"] = f"/webrtc/{grid_id}/"
 
     nodes_cfg_path: Path | None = None
     auto_cfg_path: Path | None = None
@@ -376,18 +400,6 @@ def setup_minipc(
             + "\n",
         )
 
-    live_cfg_path = secrets_dir / "live-config.json"
-    old_grids = set()
-    if not rtsp_map and live_cfg_path.is_file():
-        # 주소 파일을 다시 주지 않으면 기존 MediaMTX 설정을 유지하므로 관제 경로도 보존한다.
-        old_grids = {
-            row.get("grid_webrtc_path") for row in json.loads(live_cfg_path.read_text())["cameras"]
-        }
-    for camera in cameras:
-        grid_id = f"{camera['camera_id']}-grid"
-        grid_path = f"/webrtc/{grid_id}/"
-        if grid_id in rtsp_map or grid_path in old_grids:
-            camera["grid_webrtc_path"] = grid_path
     _write_private(live_cfg_path, json.dumps(live_cfg, ensure_ascii=False, indent=2) + "\n")
 
     # 5. 현장 단독 관제 console.env 생성 (개발용 .176 ARCHIVE_EDGE_GATEWAY_CONFIG 미포함).
@@ -436,9 +448,14 @@ def setup_minipc(
         f"--upstream-port {archive_port} --webrtc-upstream-host 127.0.0.1 --webrtc-upstream-port {webrtc_port}",
     )
     _write_private(unit_dir / "cctv-minipc-tls-proxy.service", proxy_unit)
+    # 과거 systemctl --user edit가 작성하는 override.conf보다 뒤에서 명시적 현장 입력을 적용한다.
+    rotation_conf = unit_dir / "cctv-minipc-tls-proxy.service.d/zz-field-cameras.conf"
+    if rotated is None and rtsp_map and rotation_conf.is_file():
+        # 이전 방식으로 상세 주소만 갱신한 경우 사라진 분할 경로만 정리한다.
+        previous = rotation_conf.read_text(encoding="utf-8")
+        rotated = sorted(set(re.findall(rf'\b{pole}-[1-4](?=[,"])', previous)))
     if rotated is not None:
         # 개별 카메라의 실제 접속 정보는 MediaMTX에만 전달하고 회전 ID만 서비스에 둔다.
-        rotation_conf = unit_dir / "cctv-minipc-tls-proxy.service.d/20-field-cameras.conf"
         _write_private(rotation_conf, '[Service]\nEnvironment="CCTV_VIEW_ROTATE_180_CAMERAS=' + ",".join(rotated) + '"\n')
 
     mediamtx_unit = (
@@ -471,12 +488,9 @@ def setup_minipc(
         if mediamtx_active_cfg.is_file() and mediamtx_installed:
             to_enable.append("cctv-minipc-mediamtx.service")
         subprocess.run(["systemctl", "--user", "enable", "--now", *to_enable], check=True)
-        if rotated is not None:
+        if rtsp_map:
             # 재설치에서도 콘솔의 채널 목록, 중계 입력 및 회전 환경을 같은 구성으로 다시 읽는다.
-            subprocess.run([
-                "systemctl", "--user", "restart", "cctv-minipc-mediamtx.service",
-                "cctv-minipc-console.service", "cctv-minipc-tls-proxy.service",
-            ], check=True)
+            subprocess.run(["systemctl", "--user", "restart", *(s for s in to_enable if s.endswith(".service"))], check=True)
         systemd_active = to_enable
         linger_probe = subprocess.run(
             ["loginctl", "show-user", user, "-p", "Linger"],

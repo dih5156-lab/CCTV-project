@@ -68,6 +68,27 @@ def test_camera_inputs_validate_before_setting_up(tmp_path):
     assert "private-value" not in str(err.value)
 
 
+def test_broken_live_config_and_missing_media_fail_before_writes(tmp_path, monkeypatch):
+    mod = _load_setup_module()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    args = dict(bundle_root=tmp_path / "bundle", pole="a", minipc_ip="192.168.0.22", jetson_ip="192.168.0.12",
+                identity_file=tmp_path / "id", known_hosts=tmp_path / "known", apply_systemd=False)
+    config = tmp_path / "CCTV-Console-Secrets/live-config.json"
+    config.parent.mkdir()
+    for data in (b"broken", b'{"cameras":[null]}', b"\xff"):
+        config.write_bytes(data)
+        config.chmod(0o600)
+        with pytest.raises(ValueError):
+            mod.setup_minipc(**args)
+        assert config.read_bytes() == data and not (tmp_path / "CCTV-Storage").exists()
+    path = tmp_path / "inputs"
+    path.write_text(json.dumps({"sources": {f"a-{i}": "rtsp://camera.invalid/s" for i in range(1, 5)}}))
+    path.chmod(0o600)
+    with pytest.raises(ValueError, match="MediaMTX"):
+        mod.setup_minipc(**args, camera_inputs=path)
+    assert not (tmp_path / "CCTV-Storage").exists()
+
+
 def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     """실제 four-pole-minipc-release-20261130 번들이 있을 때 격리 HOME에서 전체 원클릭 설치와 단독 콘솔 HTTP 200을 검증한다."""
     rel = Path(
@@ -93,6 +114,10 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
         "sources": detail, "grid_sources": {"b-4": "rtsp://test-only@ptz.invalid/grid"}, "rotate_180": ["b-4"],
     }))
     private_inputs.chmod(0o600)
+    overrides = fake_home / ".config/systemd/user/cctv-minipc-tls-proxy.service.d"
+    overrides.mkdir(parents=True)
+    legacy = overrides / "override.conf"
+    legacy.write_text('[Service]\nEnvironment="CCTV_VIEW_ROTATE_180_CAMERAS=b-2"\n')
     cmd = [
         sys.executable,
         "-B",
@@ -133,10 +158,14 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     live = json.loads((secrets / "live-config.json").read_text())["cameras"]
     assert [row.get("grid_webrtc_path") for row in live] == [None, None, None, "/webrtc/b-4-grid/"]
     assert live[-1]["webrtc_path"] == "/webrtc/b-4/"
-    dropin = fake_home / ".config/systemd/user/cctv-minipc-tls-proxy.service.d/20-field-cameras.conf"
+    dropin = overrides / "zz-field-cameras.conf"
     assert 'CCTV_VIEW_ROTATE_180_CAMERAS=b-4,b-4-grid"' in dropin.read_text()
+    assert sorted(overrides.glob("*.conf")) == [legacy, dropin] and "b-2" in legacy.read_text()
     # 장비가 이미 설정된 경우 자격 파일 없이 재설치해도 경로와 회전을 보존한다.
     retry = [arg for arg in cmd if arg not in {"--camera-inputs", str(private_inputs)}]
+    live[-1]["grid_webrtc_path"] = live[-1]["grid_webrtc_path"].rstrip("/")
+    live[-1]["raw_webrtc_path"] = "/webrtc/b-4_raw/"
+    (secrets / "live-config.json").write_text(json.dumps({"cameras": live}))
     subprocess.run(retry, env=env, capture_output=True, check=True)
     assert json.loads((secrets / "live-config.json").read_text())["cameras"] == live
     assert "test-only@" in active.read_text() and dropin.exists()
