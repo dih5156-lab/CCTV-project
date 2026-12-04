@@ -41,6 +41,21 @@ def test_default_example_loads_and_renders_site_json(tmp_path: Path) -> None:
     assert site_json["poles"][0]["cameras"][3] == {"id": "a-4", "model": "SMH-52652A1BV", "host": "192.168.0.110"}
 
 
+def test_omitting_package_paths_uses_current_usb_layout(tmp_path: Path) -> None:
+    mod = _load_field_setup()
+    env = {"HOME": str(tmp_path)}
+    keys = ("MINIPC_BUNDLE_DIR=", "JETSON_PKG_DIR=", "JETSON_INSTALL_DEST=")
+    site = tmp_path / "site.env"
+    lines = ENV_EXAMPLE.read_text().splitlines()
+    site.write_text("\n".join(line for line in lines if not line.startswith(keys)))
+
+    expected = mod.load_site_config(ENV_EXAMPLE, base_env=env)
+    actual = mod.load_site_config(site, base_env=env)
+    assert (actual.minipc_bundle_dir, actual.jetson_pkg_dir, actual.jetson_install_dest) == (
+        expected.minipc_bundle_dir, expected.jetson_pkg_dir, expected.jetson_install_dest
+    )
+
+
 def test_subnet_prefix_single_line_switch_and_individual_override(tmp_path: Path) -> None:
     mod = _load_field_setup()
     env_file = tmp_path / "site.env"
