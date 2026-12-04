@@ -1423,6 +1423,11 @@ def test_runtime_configuration_supports_primary_interval_30_10_and_rejects_inval
             "DS_PRIMARY_INTERVAL", "DS_HELMET_INTERVAL", "DS_RTSP_TCP_ONLY", "DS_DECODER_DROP_FRAME_INTERVAL"
         )] == ["0", "1", "1", str(decoder_interval)]
         assert manifest["models"] == original["models"] and direct_cameras[0]["source"] == "direct"
+        _, relay_env, _ = runtime.runtime_configuration(
+            origin, dest, original, direct_env, cameras, "relay", primary_interval=2,
+        )
+        assert "DS_DECODER_DROP_FRAME_INTERVAL" not in relay_env
+        assert relay_env["DS_RTSP_TCP_ONLY"] == "1" and relay_env["DS_PRIMARY_INTERVAL"] == "2"
     for invalid in (-1, 31, True, "invalid"):
         with pytest.raises(ValueError, match="디코더"):
             runtime.runtime_configuration(

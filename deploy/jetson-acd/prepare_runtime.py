@@ -75,6 +75,9 @@ def runtime_configuration(origin, dest, manifest_data, environment, cameras, sou
     if direct_decoder_interval is not None:
         # 영상 원본은 유지하고 GPU에 넘기는 간격을 제한한다. 0은 저속 원본의 전체 프레임을 사용한다.
         environment.update(DS_RTSP_TCP_ONLY='1', DS_DECODER_DROP_FRAME_INTERVAL=str(direct_decoder_interval))
+    else:
+        # 중계 입력은 주 모델에서만 간격을 조정한다. 기존 TCP 전송 설정은 보존한다.
+        environment.pop('DS_DECODER_DROP_FRAME_INTERVAL', None)
     return data, environment, cameras
 
 
@@ -124,8 +127,8 @@ def prepare(node, reader=None, *, site_dir=None, primary_interval=None, direct_d
         if manifest.data['camera_id'] != template or manifest.data['manifest_id'] != 'product-pose-helmet-v1':
             raise ValueError('원본 제품 manifest 불일치')
         environment = _private_json(origin / 'environment.json')
-        template_intervals = ('1', '2') if site_dir is None else ('0', '1', '2')
-        if environment.get('DS_PRIMARY_INTERVAL') not in template_intervals or environment.get('DS_HELMET_INTERVAL') != '1':
+        # 직결 템플릿의 0도 유효하며 실제 출력에는 위에서 선택한 주 모델 간격을 적용한다.
+        if environment.get('DS_PRIMARY_INTERVAL') not in ('0', '1', '2') or environment.get('DS_HELMET_INTERVAL') != '1':
             raise ValueError('기존 추론 주기 불일치')
         cameras = _private_json(origin / 'cameras.json')
         if len(cameras) != 1 or cameras[0]['id'] != template:

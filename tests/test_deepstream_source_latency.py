@@ -36,11 +36,15 @@ def test_udp_buffer_preserves_default_and_file_input(monkeypatch, uri, value, ex
     source.sync_state_with_parent.assert_called_once()
 
 
-def test_unsupported_udp_property_does_not_break_source(monkeypatch, caplog):
-    monkeypatch.setenv("DS_RTSP_UDP_BUFFER_BYTES", "4194304")
+@pytest.mark.parametrize("variable,value,property_name", [
+    ("DS_RTSP_UDP_BUFFER_BYTES", "4194304", "udp-buffer-size"),
+    ("DS_DECODER_DROP_FRAME_INTERVAL", "3", "drop-frame-interval"),
+])
+def test_unsupported_rtsp_property_does_not_break_source(monkeypatch, caplog, variable, value, property_name):
+    monkeypatch.setenv(variable, value)
     source = MagicMock()
     def set_property(name, value):
-        if name == "udp-buffer-size":
+        if name == property_name:
             raise TypeError("unsupported")
     source.set_property.side_effect = set_property
     assert attach_camera_source_to_pipeline(
@@ -49,7 +53,7 @@ def test_unsupported_udp_property_does_not_break_source(monkeypatch, caplog):
         pad_id=1, make_element=lambda *args: source, normalize_uri=lambda value: value,
         on_source_pad_added=MagicMock(), next_pad_id=lambda: 1,
     )
-    assert "udp-buffer-size property 미지원" in caplog.text
+    assert f"{property_name} property 미지원" in caplog.text
 
 
 @pytest.mark.parametrize("uri,setting,expected", [

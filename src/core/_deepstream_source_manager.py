@@ -100,7 +100,10 @@ def attach_camera_source_to_pipeline(
         # 4채널 직결에서는 디코더에서 먼저 줄여 주 모델과 헬멧 모델에 같은 프레임을 전달한다.
         decoder_interval = get_env_int("DS_DECODER_DROP_FRAME_INTERVAL", 0, minimum=0, maximum=30, logger=logger)
         if decoder_interval:
-            src.set_property("drop-frame-interval", decoder_interval)
+            try:
+                src.set_property("drop-frame-interval", decoder_interval)
+            except TypeError:
+                logger.warning("[%s] nvurisrcbin drop-frame-interval property 미지원", camera_id)
 
         def select_video_stream(_source: Any, _index: int, caps: Any) -> bool:
             return caps.get_size() > 0 and caps.get_structure(0).get_string("media") == "video"
