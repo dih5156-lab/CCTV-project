@@ -1840,7 +1840,11 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     connectBtn.disabled = true;
     setStatus("blue", edgeEnabled ? "인증 확인 및 전체 메뉴 자동 연결 중..." : "인증 확인 및 현장 단독 관제 연결 중...");
     try {
-      const verifyResp = await fetch("/api/v1/archive/events?limit=1", {
+      // 사건 조회가 느려도 라이브 관제는 같은 조회 토큰으로 먼저 연결할 수 있어야 한다.
+      const verifyUrl = doc.body.dataset.liveStreams === "enabled"
+        ? "/api/v1/live/cameras"
+        : "/api/v1/archive/events?limit=1";
+      const verifyResp = await fetch(verifyUrl, {
         method: "GET",
         headers: { Authorization: `Bearer ${token}` },
         cache: "no-store",
@@ -1851,7 +1855,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         return;
       }
       if (!verifyResp.ok) {
-        setStatus("bad", `보관 서버 확인 실패 (HTTP ${verifyResp.status})`);
+        setStatus("bad", `관제 연결 확인 실패 (HTTP ${verifyResp.status})`);
         return;
       }
 
