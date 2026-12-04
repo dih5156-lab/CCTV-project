@@ -52,6 +52,26 @@ def test_unsupported_udp_property_does_not_break_source(monkeypatch, caplog):
     assert "udp-buffer-size property 미지원" in caplog.text
 
 
+@pytest.mark.parametrize("uri,setting,expected", [
+    ("rtsp://example/live", "3", [3]), ("rtsps://example/live", "2", [2]),
+    ("rtsp://example/live", "0", []), ("rtsp://example/live", None, []),
+    ("file:///tmp/input.mp4", "3", []),
+])
+def test_decoder_interval_is_applied_only_to_configured_rtsp_sources(monkeypatch, uri, setting, expected):
+    if setting is None:
+        monkeypatch.delenv("DS_DECODER_DROP_FRAME_INTERVAL", raising=False)
+    else:
+        monkeypatch.setenv("DS_DECODER_DROP_FRAME_INTERVAL", setting)
+    source = MagicMock()
+    assert attach_camera_source_to_pipeline(
+        camera_id="camera_100", info={"source": uri}, pad_to_camera={},
+        gst_module=MagicMock(), pipeline=MagicMock(), streammux=MagicMock(),
+        pad_id=0, make_element=lambda *_: source, normalize_uri=lambda value: value,
+        on_source_pad_added=MagicMock(), next_pad_id=lambda: 0,
+    )
+    assert [c.args[1] for c in source.set_property.call_args_list if c.args[0] == "drop-frame-interval"] == expected
+
+
 @pytest.mark.parametrize('uri,enabled,active', [
     ('rtsp://example/live', 'true', True),
     ('rtsps://example/live', 'true', True),

@@ -34,10 +34,15 @@ def reader_sources(data, now):
 
 
 def runtime_configuration(origin, dest, manifest_data, environment, cameras, source, *, primary_interval=None,
-                          channel_id=None, metrics_port=None, product_main=None):
+                          channel_id=None, metrics_port=None, product_main=None, direct_decoder_interval=None):
     """검증된 모델·추론 경로는 유지하고 입력과 출력 폴더·승인된 주 모델 추론 주기만 새 시험에 고정한다."""
-    if primary_interval is not None and str(primary_interval) not in ('1', '2'):
-        raise ValueError('주 모델 추론 주기는 1(30/15) 또는 2(30/10)만 허용')
+    allowed_intervals = ('1', '2') if direct_decoder_interval is None else ('0', '1', '2')
+    if primary_interval is not None and str(primary_interval) not in allowed_intervals:
+        raise ValueError(f'주 모델 추론 주기는 {", ".join(allowed_intervals)}만 허용')
+    if direct_decoder_interval is not None and (
+        type(direct_decoder_interval) is not int or not 0 <= direct_decoder_interval <= 30
+    ):
+        raise ValueError('직결 디코더 간격은 0~30 정수만 허용')
     cameras = [dict(camera) for camera in cameras]
     cameras[0]['source'] = source
     data = dict(manifest_data)
@@ -67,6 +72,9 @@ def runtime_configuration(origin, dest, manifest_data, environment, cameras, sou
                 channel_id if item.strip() == old_id else item for item in rotated)
     if primary_interval is not None:
         environment['DS_PRIMARY_INTERVAL'] = str(primary_interval)
+    if direct_decoder_interval is not None:
+        # 영상 원본은 유지하고 GPU에 넘기는 간격을 제한한다. 0은 저속 원본의 전체 프레임을 사용한다.
+        environment.update(DS_RTSP_TCP_ONLY='1', DS_DECODER_DROP_FRAME_INTERVAL=str(direct_decoder_interval))
     return data, environment, cameras
 
 
@@ -85,13 +93,17 @@ def field_camera_file(site_dir, camera, read_private):
     return cameras
 
 
-def prepare(node, reader=None, *, site_dir=None, primary_interval='2'):
+def prepare(node, reader=None, *, site_dir=None, primary_interval=None, direct_decoder_interval=None):
     home = Path.home()
     if (home != Path('/home/sawwave') or os.geteuid() == 0
             or Path('/etc/machine-id').read_text().strip() != NODES[node]['machine_id']):
         raise ValueError('장비/사용자 불일치')
-    if str(primary_interval) not in ('1', '2'):
-        raise ValueError('주 모델 추론 주기는 1 또는 2만 허용')
+    if primary_interval is None:
+        primary_interval = '2' if site_dir is None else '0'
+    if site_dir is not None and direct_decoder_interval is None:
+        direct_decoder_interval = 3
+    if site_dir is None and direct_decoder_interval is not None:
+        raise ValueError('디코더 간격은 현장 직결 입력에서만 지정합니다')
     sys.path.insert(0, str(CURRENT / 'application'))
     from src.services.edge_service import ServiceManifest, _private_json
 
@@ -112,7 +124,8 @@ def prepare(node, reader=None, *, site_dir=None, primary_interval='2'):
         if manifest.data['camera_id'] != template or manifest.data['manifest_id'] != 'product-pose-helmet-v1':
             raise ValueError('원본 제품 manifest 불일치')
         environment = _private_json(origin / 'environment.json')
-        if environment.get('DS_PRIMARY_INTERVAL') not in ('1', '2') or environment.get('DS_HELMET_INTERVAL') != '1':
+        template_intervals = ('1', '2') if site_dir is None else ('0', '1', '2')
+        if environment.get('DS_PRIMARY_INTERVAL') not in template_intervals or environment.get('DS_HELMET_INTERVAL') != '1':
             raise ValueError('기존 추론 주기 불일치')
         cameras = _private_json(origin / 'cameras.json')
         if len(cameras) != 1 or cameras[0]['id'] != template:
@@ -121,7 +134,7 @@ def prepare(node, reader=None, *, site_dir=None, primary_interval='2'):
         source = site_cameras[0]['source'] if site_cameras is not None else sources[camera]
         data, environment, cameras = runtime_configuration(
             origin, dest, manifest.data, environment, cameras, source,
-            primary_interval=str(primary_interval),
+            primary_interval=str(primary_interval), direct_decoder_interval=direct_decoder_interval,
             channel_id=camera if LAYOUT == 'four-pole' else None, metrics_port=18770 + index,
             product_main=CURRENT / 'application/main.py' if LAYOUT == 'four-pole' else None,
         )
@@ -140,6 +153,7 @@ def prepare(node, reader=None, *, site_dir=None, primary_interval='2'):
     print(json.dumps({'status': ('FOUR_POLE_RUNTIMES_PREPARED_NOT_RUNNING' if LAYOUT == 'four-pole'
                                  else 'FOUR_RUNTIMES_PREPARED_NOT_RUNNING'), 'node': node,
                       'cameras': list(CAMERAS), 'primary_interval': str(primary_interval),
+                      'direct_decoder_interval': direct_decoder_interval,
                       'gpu_started': False}))
 
 
@@ -149,8 +163,11 @@ if __name__ == '__main__':
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument('--reader', type=Path)
     inputs.add_argument('--site-dir', type=Path, help='configure_site.py가 만든 16채널 비공개 폴더')
-    parser.add_argument('--primary-interval', choices=('1', '2'), default='2',
-                        help='30FPS 실시간 입력 대비 주 모델 추론 주기 (1=15FPS, 2=10FPS)')
+    parser.add_argument('--primary-interval', choices=('0', '1', '2'),
+                        help='디코더 출력 중 주 모델이 건너뛸 수. 기본 직결 0, 중계 2')
+    parser.add_argument('--decoder-drop-frame-interval', type=int, metavar='0..30',
+                        help='직결 디코더가 원본 N개당 1개 전달. 기본 3, 0은 생략 없음')
     args = parser.parse_args()
     os.umask(0o077)
-    prepare(args.node, args.reader, site_dir=args.site_dir, primary_interval=args.primary_interval)
+    prepare(args.node, args.reader, site_dir=args.site_dir, primary_interval=args.primary_interval,
+            direct_decoder_interval=args.decoder_drop_frame_interval)

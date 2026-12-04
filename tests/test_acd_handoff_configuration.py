@@ -1409,6 +1409,22 @@ def test_runtime_configuration_supports_primary_interval_30_10_and_rejects_inval
     )
     assert env_10hz["DS_PRIMARY_INTERVAL"] == "2"
     assert env_10hz["DS_HELMET_INTERVAL"] == "1"
+    assert "DS_DECODER_DROP_FRAME_INTERVAL" not in env_10hz and "DS_RTSP_TCP_ONLY" not in env_10hz
+    for decoder_interval in (0, 3, 30):
+        manifest, direct_env, direct_cameras = runtime.runtime_configuration(
+            origin, dest, original, environment, cameras, "direct",
+            primary_interval=0, direct_decoder_interval=decoder_interval,
+        )
+        assert [direct_env[k] for k in (
+            "DS_PRIMARY_INTERVAL", "DS_HELMET_INTERVAL", "DS_RTSP_TCP_ONLY", "DS_DECODER_DROP_FRAME_INTERVAL"
+        )] == ["0", "1", "1", str(decoder_interval)]
+        assert manifest["models"] == original["models"] and direct_cameras[0]["source"] == "direct"
+    for invalid in (-1, 31, True, "invalid"):
+        with pytest.raises(ValueError, match="디코더"):
+            runtime.runtime_configuration(
+                origin, dest, original, environment, cameras, "direct",
+                primary_interval=0, direct_decoder_interval=invalid,
+            )
     assert environment["DS_PRIMARY_INTERVAL"] == "1"
     for bad in ("0", "3", "ten"):
         with pytest.raises(ValueError):

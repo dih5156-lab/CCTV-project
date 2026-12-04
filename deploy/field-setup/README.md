@@ -25,6 +25,8 @@ python3 -B ~/four-pole-current/kit/vendor/node.py probe --node "jetson-$pole" > 
 
 상시 서비스는 `--continuous`와 그 노드에서 생성한 `poc-site-<폴>-01/minipc-storage.json`을 사용한다. 카메라별 모델 엔진은 원래 장비에 두고 현장용 manifest의 입력과 실행 코드만 검증한 설치본으로 연결한다. 16채널 런타임 준비는 실제 추론 기동과 별개다.
 
+현장 직결 기본값은 30 FPS 원본에서 RTSP/TCP로 수신하고, 디코더가 3프레임당 1개를 전달하며, 주 모델은 전달된 매 프레임을 추론한다. 카메라의 원본 해상도와 헬멧 모델은 유지된다. 현장 원본이 15 FPS이면 위 `prepare_runtime.py` 명령에 `--decoder-drop-frame-interval 2`를 추가해 이론상 7.5 FPS로 시작할 수 있다. `0`은 디코더의 프레임 생략을 끈다. 최종값은 실제 4채널 동시 부하에서 각 채널의 10초당 주 모델 추론 증가량이 60회 이상인지 확인해 결정한다.
+
 ## 새 사이트의 제어 인증과 etcd
 
 다음은 **신규 원장** 설치 절차다. 기존 원장의 IP 변경·데이터 이관은 별도 정비 작업이다. 준비 Jetson의 소유자 전용 `~/field-probes`에 A/B/C/D가 각각 출력한 `jetson-a.json`부터 `jetson-d.json`까지 모은다. 새 비공개 출력 폴더를 사용한다. A/B/C 각 장비에서 현장 IP로 포트 12379·12380을 바인딩할 수 있어야 한다.
