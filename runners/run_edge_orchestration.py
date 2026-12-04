@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import logging
 import os
@@ -89,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     controller.add_argument("--stale-after", type=float, default=10)
     controller.add_argument("--allow-service-status", action="store_true")
     controller.add_argument("--enable-ownership", action="store_true")
+    controller.add_argument("--failback-source-root", type=Path, help="정상 복귀를 확인할 로컬 카메라 원장 마운트")
     controller.add_argument("--owner-etcd", type=Path, help="공용 담당권 저장소 설정(소유자 전용 JSON)")
     controller.add_argument(
         "--preview-config",
@@ -193,6 +195,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def reconcile_cutovers(root, store, stop):
+    """중앙 전환 응답 유실 시 로컬 접수 경계를 복구한다."""
+    import sqlite3
+
+    from src.services.edge_orchestrator import RegistryError
+    from src.services.edge_result_context import reconcile_failback_capture
+
+    while not stop.is_set():
+        for gate in root.glob("service-*/results-context.capture-lock"):
+            try:
+                reconcile_failback_capture(gate, store)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error, RegistryError, http.client.HTTPException) as error:
+                print(f"failback recovery pending {gate.parent.name} {type(error).__name__}", flush=True)
+        stop.wait(1)
+
+
 def run_controller(args, stop: threading.Event) -> None:
     # Python 3.8 Agent가 사용하지 않는 기존 제어기/공통 API 모듈을 불러오지 않는다.
     from src.services.edge_orchestrator import NodeRegistry, create_registry_server
@@ -228,6 +246,8 @@ def run_controller(args, stop: threading.Event) -> None:
     )
     ownership = None
     collector = None
+    recovery = None
+    recovery_stop = threading.Event()
     try:
         options = dict(host=args.bind, port=args.port, tls_context=context)
         if args.enable_ownership:
@@ -243,10 +263,12 @@ def run_controller(args, stop: threading.Event) -> None:
                 ownership = SharedOwnerStore.from_file(
                     args.owner_etcd, registry, args.state_dir / "rejected-results"
                 )
+                ownership.store.failback_source_root = getattr(args, "failback_source_root", None)
             else:
                 ownership = EdgeOwnershipStore(
                     args.state_dir / "ownership", registry, stale_after=args.stale_after
                 )
+                ownership.failback_source_root = getattr(args, "failback_source_root", None)
             preview = None
             if getattr(args, "preview_config", None):
                 from src.services.edge_preview import EdgePreviewRelay
@@ -286,6 +308,10 @@ def run_controller(args, stop: threading.Event) -> None:
         with server:
             if collector is not None:
                 collector.start()
+            if getattr(args, "owner_etcd", None) and getattr(args, "failback_source_root", None):
+                recovery = threading.Thread(target=reconcile_cutovers, args=(
+                    args.failback_source_root, ownership.store, recovery_stop), daemon=True)
+                recovery.start()
             server.timeout = 0.2
             server.daemon_threads = False
             endpoint = {"controller": f"https://{args.bind}:{server.server_port}"}
@@ -297,6 +323,9 @@ def run_controller(args, stop: threading.Event) -> None:
                 if args.result_dds:
                     collector.check()
     finally:
+        recovery_stop.set()
+        if recovery is not None:
+            recovery.join()
         try:
             if collector is not None:
                 collector.close()
@@ -387,14 +416,15 @@ def run_service(args, stop):
                     raise RuntimeError("miniPC sender exited; pending data retained")
                 if args.result_sidecar and (
                     time.monotonic() >= next_observation
-                    # 첫 준비 판정 직후 한 번만 즉시 생성해 인계 대기를 줄이고 평시 1초 주기·etcd 쓰기량은 유지한다.
+                    # 첫 준비 판정은 평시 DDS 관측의 대기 제한을 건너뛴다.
                     or getattr(supervisor, "observe_now", False)
                 ):
                     # DDS 통신은 별도 Python에서 실행하되 실제 AI 표본 생성은 감독자가 맡는다.
+                    immediate = supervisor.observe_now
                     supervisor.observe_now = False
                     next_observation = time.monotonic() + 1
                     try:
-                        supervisor.capture_observation()
+                        supervisor.capture_observation(defer_pending=not immediate)
                     except Exception as error:
                         logging.getLogger(__name__).warning(
                             "준비 표본 생성 대기: %s", type(error).__name__

@@ -9,7 +9,7 @@ from src.services.edge_auto_handoff import validate_policy
 from src.services.edge_shared_owner.owner_http_store import SharedOwnerStore
 from tests.test_edge_auto_handoff import automatic as automatic  # noqa: F401
 from tests.test_edge_auto_handoff import warmup
-from tests.test_edge_handoff import Peer, Steps
+from tests.test_edge_handoff import Peer, Steps, source_ledger
 from tests.test_edge_handoff import handoff_lab as handoff_lab  # noqa: F401
 from tests.test_edge_ownership import activate, prepare
 from tests.test_edge_ownership import lab as lab  # noqa: F401
@@ -151,6 +151,9 @@ def test_four_node_failback_only_uses_preferred(fleet, state, reason):
     task = env.make_auto()
     warmup(env, task)
     assert task.step(Steps())["status"] == "complete"
+    # 실제 정상 복귀처럼 이전 담당의 촬영 경계를 증명해야 후보 선택 결과까지 확인할 수 있다.
+    owner = env.lab.store.camera("camera_1")["active"]
+    source_ledger(env.lab.store.failback_source_root, owner, lambda: env.lab.clock.now).close()
     env.resources["jetson-a"] = dict(cpu_percent=40, gpu_percent=40, memory_percent=40)
     env.resources["jetson-c"] = dict(cpu_percent=1, gpu_percent=1, memory_percent=1)
     if state == "stale":

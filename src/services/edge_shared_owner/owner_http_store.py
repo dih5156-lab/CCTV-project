@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import ssl
 import stat
 import time
 from http.client import HTTPException
@@ -50,7 +51,15 @@ class SharedOwnerStore:
         # 거부 원문 감사만 로컬에 보관한다. 이 객체의 prepare/receive는 호출하지 않는다.
         audit = EdgeOwnershipStore(audit_directory, registry)
         try:
-            return cls(store, config["controller_boot_id"], audit)
+            # 최초 담당권 읽기에서 연결이 끊기면 전송기가 선택한 다음 멤버로 이어간다.
+            for attempt in range(len(config["endpoints"])):
+                try:
+                    return cls(store, config["controller_boot_id"], audit)
+                except RegistryError as error:
+                    cause = error.__cause__
+                    if (not isinstance(cause, OSError) or isinstance(cause, ssl.SSLError)
+                            or attempt + 1 == len(config["endpoints"])):
+                        raise
         except BaseException:
             peer.close()
             audit.close()

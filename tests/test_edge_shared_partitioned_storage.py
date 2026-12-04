@@ -2,6 +2,7 @@
 
 import base64
 import json
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -508,3 +509,82 @@ def test_compact_observation_preserves_first_sample_72h_recovery_and_mixed_recei
     reader_store.peer.data[forged_key] = (encode(json.dumps(forged_saved)), rev)
     with pytest.raises(ValueError, match='incomplete_observation_receipt'):
         reader_store.receipt('jetson-b', obs7['event']['event_id'])
+
+
+@pytest.mark.parametrize("legacy_marker", [False, True])
+@pytest.mark.parametrize("committed_before_disconnect", [False, True])
+@pytest.mark.parametrize("control_plane_only", [False, True])
+def test_failback_unknown_commit_fences_late_activation_before_resuming_capture(
+    store, lab, tmp_path, monkeypatch, committed_before_disconnect, legacy_marker, control_plane_only
+):
+    from threading import Event
+
+    from src.services.edge_result_context import reconcile_failback_capture
+    from tests.test_edge_handoff import source_ledger
+
+    store.control_plane_only = control_plane_only
+    old = active(store, lab)
+    camera = old["camera_id"]
+    ledger = source_ledger(tmp_path, old, store.clock)
+    store.failback_source_root = tmp_path
+    target = "jetson-a"
+    body = dict(payload(lab), node_id=target, expected_assignment_id=old["assignment_id"],
+                expected_epoch=old["epoch"], supervisor_boot_id=lab.nodes[target]["report"]["service"]["supervisor_boot_id"])
+    candidate = execute(store, lab, "prepare", camera, body)["response"]
+    service = observed(lab, candidate)
+    sample = result(lab, candidate, 1, kind="observation", activation=False)
+    execute(store, lab, "receive", target, sample)
+    activation = dict(request_id=str(uuid.uuid4()), controller_boot_id=lab.store.boot_id,
+                      session_id=service["session_id"], activation_id=candidate["activation_id"],
+                      sequence_floor=1, drain_assignment_id=old["assignment_id"])
+    pending = []
+    commit = store._commit
+
+    def disconnect(versions, writes):
+        pending.append((versions, writes))
+        if committed_before_disconnect:
+            commit(versions, writes)
+        raise CommitUnknown("응답 유실")
+
+    gate = ledger.path.with_suffix(".capture-lock")
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_commit", disconnect)
+            with pytest.raises(CommitUnknown):
+                execute(store, lab, "activate", candidate["assignment_id"], activation)
+        assert gate.read_bytes() == b"?" + old["session_id"].encode()
+        if legacy_marker:
+            gate.write_bytes(b"1")
+        started = Event()
+
+        def capture():
+            started.set()
+            return ledger.capture(old["session_id"])
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(capture)
+            try:
+                assert started.wait(1) and not future.done()
+                for _ in range(100):
+                    reconcile_failback_capture(gate, store)
+                    if gate.read_bytes() not in (b"1", b"?" + old["session_id"].encode()):
+                        break
+                    time.sleep(0.01)
+                assert gate.read_bytes() == (b"!" + old["session_id"].encode() if committed_before_disconnect else b"")
+            finally:
+                # 실패한 시험도 모형 생산자를 계속 대기시키지 않는다.
+                if gate.read_bytes() in (b"1", b"?" + old["session_id"].encode()):
+                    gate.write_bytes(b"")
+            stamp = future.result(timeout=2)
+            if committed_before_disconnect:
+                assert stamp is None
+            else:
+                assert stamp["edge"]["event_sequence"] == 2
+        assert commit(*pending[0]) is None
+        current = store.progress(camera)["active"]["assignment_id"]
+        assert current == (candidate["assignment_id"] if committed_before_disconnect else old["assignment_id"])
+        if committed_before_disconnect:
+            replay = execute(store, lab, "activate", candidate["assignment_id"], activation)
+            assert replay["response"]["assignment_id"] == current
+    finally:
+        ledger.close()

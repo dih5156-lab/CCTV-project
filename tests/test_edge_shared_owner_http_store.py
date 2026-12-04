@@ -94,7 +94,7 @@ def test_storage_full_preserves_uncertainty_and_same_request_recovery(shared, st
     def full(*args):
         raise EtcdNoSpace('etcd storage full')
     def reject(method, path, body):
-        if path.endswith('/txn'):
+        if path.endswith('/txn') and any('request_put' in op for op in body['success']):
             full()
         return request(method, path, body)
     if committed:
@@ -293,7 +293,7 @@ def test_runner_selects_explicit_backend_and_closes_same_collector_store(tmp_pat
     backend.close.assert_called_once()
 
 
-@pytest.mark.parametrize("failure", [None, "public-key", "symlink-key", "uninitialized"])
+@pytest.mark.parametrize("failure", [None, "public-key", "symlink-key", "uninitialized", "first-down"])
 def test_configuration_mtls_private_key_and_initialization(tmp_path, store, lab, monkeypatch, failure):
     from src.services.edge_shared_owner import owner_http_store as module
     paths = {}
@@ -311,7 +311,11 @@ def test_configuration_mtls_private_key_and_initialization(tmp_path, store, lab,
     elif failure == "uninitialized":
         store.peer.data.clear()
     config = tmp_path / "owner.json"
-    config.write_text(json.dumps(dict(endpoints=["https://127.0.0.1:12379"], cluster_id="123",
+    endpoints = ["https://127.0.0.1:12379", "https://127.0.0.2:12379"]
+    if failure == "first-down":
+        control = store.read("control")
+        monkeypatch.setattr(store, "read", MagicMock(side_effect=[ConnectionRefusedError(), control]))
+    config.write_text(json.dumps(dict(endpoints=endpoints, cluster_id="123",
                                      controller_boot_id=lab.store.boot_id, **paths)))
     config.chmod(0o600)
     peer = MagicMock()
@@ -319,7 +323,7 @@ def test_configuration_mtls_private_key_and_initialization(tmp_path, store, lab,
     monkeypatch.setattr(module, "PartitionedStore", MagicMock(return_value=store))
     audit = MagicMock()
     monkeypatch.setattr(module, "EdgeOwnershipStore", MagicMock(return_value=audit))
-    if failure:
+    if failure and failure != "first-down":
         expected_error = RegistryError if failure == "uninitialized" else ValueError
         with pytest.raises(expected_error):
             SharedOwnerStore.from_file(config, lab.registry, tmp_path / "audit")
@@ -329,6 +333,8 @@ def test_configuration_mtls_private_key_and_initialization(tmp_path, store, lab,
             module.EtcdTLS.assert_not_called()
     else:
         owner = SharedOwnerStore.from_file(config, lab.registry, tmp_path / "audit")
+        if failure == "first-down":
+            assert store.read.call_count == 2
         peer.context.load_cert_chain.assert_called_once_with(paths["cert_file"], paths["key_file"])
         owner.close()
         audit.close.assert_called_once()

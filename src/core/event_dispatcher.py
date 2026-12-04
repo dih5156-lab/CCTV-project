@@ -28,6 +28,8 @@ class EventDispatcher:
         if self._video_ingest is not None:
             try:
                 event_data = self._video_ingest.accept(event_data, camera_id)
+                if event_data is None:
+                    return False
             except Exception:
                 self._increment_stat("events_failed")
                 raise

@@ -14,6 +14,23 @@ from tests.test_edge_ownership import activate, prepare, result
 from tests.test_edge_ownership import lab as lab
 
 
+def source_ledger(root, owner, clock):
+    from src.services.edge_result_context import EdgeResultContext
+
+    folder = root / ("service-" + owner["camera_id"])
+    folder.mkdir(mode=0o700, exist_ok=True)
+    ledger = EdgeResultContext(folder / "results-context.sqlite3", create=True, clock=clock)
+    ledger.begin({k: owner[k] for k in (
+        "session_id", "node_id", "camera_id", "assignment_id", "epoch", "supervisor_boot_id"
+    )})
+    ledger.register_capture_writer(owner["session_id"])
+    for _ in range(owner["sequence_floor"]):
+        ledger.capture(owner["session_id"])
+    ledger.activate(owner["session_id"], dict(command_id="start", expected_activation_id=None,
+                                              activation_id=owner["activation_id"]))
+    return ledger
+
+
 class Steps:
     """대기 시간을 늘리지 않고 정해진 상태 전이 뒤 중단을 재현한다."""
 
@@ -751,3 +768,29 @@ def test_handoff_configuration_keeps_private_credentials_and_tls_boundary(
     with pytest.raises(ValueError):
         EdgeHandoff.from_file(config, tmp_path / "state")
     assert not (tmp_path / "state").exists()
+
+def test_normal_return_timeout_keeps_source_and_cleans_only_candidate(handoff_lab, tmp_path, monkeypatch):
+    env = handoff_lab
+    store = env.lab.store
+    store.failback_source_root = tmp_path
+    owner = env.first
+    ledger = source_ledger(tmp_path, owner, store.clock)
+    expected = dict(controller_boot_id=store.boot_id, assignment_id=owner["assignment_id"],
+                    epoch=owner["epoch"], decided_at=store.clock(), expires_at=store.clock() + 10)
+    task = env.make()
+    try:
+        unresolved = ledger.capture(owner["session_id"])
+        # 이전 원본 영수증을 기다리는 단계에서만 시험 시간을 만료시킨다.
+        monkeypatch.setattr("src.services.edge_handoff.time.monotonic", lambda:
+            5.0 if task.state and task.state["last_error"] == "source_receipt_pending" else 0.0)
+        outcome = task.run(owner["camera_id"], "jetson-b", "lab-v1", expected_owner=expected,
+                           drain_previous=True, timeout=1, stop=Steps())
+        assert outcome["status"] == "aborted" and outcome["candidate_stop"] == "stopped"
+        assert outcome["last_error"] == "source_receipt_timeout"
+        assert store.camera(owner["camera_id"])["active"] == owner
+        assert store.camera(owner["camera_id"])["pending"] is None
+        ledger.check_capture(unresolved)
+        assert ledger.capture(owner["session_id"])["edge"]["event_sequence"] > unresolved["edge"]["event_sequence"]
+    finally:
+        task.close()
+        ledger.close()

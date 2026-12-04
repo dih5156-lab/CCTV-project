@@ -36,7 +36,7 @@ class VideoEventIngest:
         if edge_context is not None:
             if backend != "deepstream" or not session_id:
                 raise ValueError("edge results require a supervised DeepStream session")
-            edge_context.snapshot(session_id)
+            edge_context.register_capture_writer(session_id)
         self._live_receipts = set()
         self._lock = threading.RLock()
         self._next_recovery = 0.0
@@ -89,6 +89,8 @@ class VideoEventIngest:
                 self.session_id,
                 event_id=None if is_detection else queue_item.get("event_id"),
             )
+            if stamp is None:
+                return False
         self.edge_context.check_capture(stamp)
         if (
             stamp["edge"]["session_id"] != self.session_id
@@ -107,7 +109,8 @@ class VideoEventIngest:
             queue_item["metadata"] = metadata
 
     def accept(self, queue_item, camera_name):
-        self.stamp(queue_item, camera_name)
+        if self.stamp(queue_item, camera_name) is False:
+            return None
         is_detection = isinstance(queue_item, DetectionEvent)
         # 정규화 전에 원본과 최초 접수 담당 정보를 함께 저장한다.
         payload = (

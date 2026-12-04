@@ -386,6 +386,31 @@ class EdgeAutoHandoff:
         except RegistryError:
             return False
 
+    def _restarted_previous_stopped(self, service, previous):
+        """새 감독자의 빈 상태와 인증된 이전 작업자 종료 근거가 같은 세대인지 확인한다."""
+        boot = service.get("supervisor_boot_id")
+        if (not boot or boot == previous.get("supervisor_boot_id")
+                or service.get("camera_id") != previous["camera_id"] or service.get("manifest_id") != previous["manifest_id"]
+                or service.get("status") != "stopped" or service.get("ready") is not False
+                or service.get("session_id") is not None or service.get("assignment_id") is not None
+                or service.get("epoch") != 0):
+            return False
+        peer = self.nodes[previous["node_id"]]
+        if "cameras" in peer:
+            peer = peer["cameras"].get(previous["camera_id"])
+        if not peer:
+            return False
+        try:
+            code, proof = peer["reader"].request("GET", "/v1/node/retired-executions/" + previous["assignment_id"])
+        except (OSError, ValueError, http.client.HTTPException, RegistryError):
+            return False
+        if code != 200 or not isinstance(proof, dict) or proof.get("boot_id") != boot:
+            return False
+        execution = proof.get("execution")
+        fields = ("node_id", "camera_id", "supervisor_boot_id", "assignment_id", "epoch")
+        return (isinstance(execution, dict) and bool(execution.get("session_id")) and bool(execution.get("activation_id"))
+                and all(execution.get(key) == previous[key] for key in fields))
+
     def _wait(self, reason):
         self.window = None
         return None, reason
@@ -555,7 +580,8 @@ class EdgeAutoHandoff:
                 and service.get("assignment_id") is None
                 and service.get("supervisor_boot_id") != previous["supervisor_boot_id"]
             )
-            if not stopped and not replaced_here and not recovered_here and not evacuated_here:
+            if not (stopped or replaced_here or recovered_here or evacuated_here
+                    or self._restarted_previous_stopped(service, previous)):
                 return self._wait("previous_execution_not_stopped")
         rejected = {name: usable(name) for name in sorted(names) if name != source}
         candidates = [name for name, reason in rejected.items() if reason is None]
@@ -801,7 +827,8 @@ class EdgeAutoHandoff:
                     and prev_service.get("assignment_id") is None
                     and prev_service.get("supervisor_boot_id") != previous["supervisor_boot_id"]
                 )
-                if not stopped and not replaced_here and not recovered_here and not evacuated_here:
+                if not (stopped or replaced_here or recovered_here or evacuated_here
+                        or self._restarted_previous_stopped(prev_service, previous)):
                     # 이전 실행 정지가 불명확한 채널은 고정하고 증거가 있는 다른 채널만 평가한다.
                     continue
             confirmed.append(cam)
@@ -1084,6 +1111,7 @@ class EdgeAutoHandoff:
                 decision["target_node"],
                 decision["manifest_id"],
                 expected_owner=decision["expected_owner"],
+                drain_previous="preferred_node_recovered" in decision["reasons"],
                 automatic_revision=decision.get("automatic_revision"),
                 timeout=self.policy["handoff_timeout_seconds"],
                 stop=stop,

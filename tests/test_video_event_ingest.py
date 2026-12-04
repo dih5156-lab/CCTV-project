@@ -535,3 +535,12 @@ def test_real_process_exit_preserves_event_without_replaying_outputs(
     assert (output.read_text() if output.exists() else None) == before
     if was_sent:
         assert before == rows(store, "canonical_records")[0]["source_record_id"]
+
+def test_closed_session_never_enqueues_an_empty_event(tmp_path):
+    ingest = ingestor(tmp_path)
+    ingest.edge_context = SimpleNamespace(capture=lambda *args, **kwargs: None)
+    ingest.session_id = "closed"
+    queue = Queue()
+    assert not enqueue(ingest, queue, detection())
+    assert queue.empty()
+    assert rows(ingest.store, "ingest_receipts") == []

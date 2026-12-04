@@ -34,7 +34,7 @@ def reader_sources(data, now):
 
 
 def runtime_configuration(origin, dest, manifest_data, environment, cameras, source, *, primary_interval=None,
-                          channel_id=None, metrics_port=None):
+                          channel_id=None, metrics_port=None, product_main=None):
     """검증된 모델·추론 경로는 유지하고 입력과 출력 폴더·승인된 주 모델 추론 주기만 새 시험에 고정한다."""
     if primary_interval is not None and str(primary_interval) not in ('1', '2'):
         raise ValueError('주 모델 추론 주기는 1(30/15) 또는 2(30/10)만 허용')
@@ -42,6 +42,11 @@ def runtime_configuration(origin, dest, manifest_data, environment, cameras, sou
     cameras[0]['source'] = source
     data = dict(manifest_data)
     data['argv'] = list(data['argv'])
+    if product_main is not None:
+        # 4폴의 모든 채널은 현장 모델을 유지하면서 같은 출고 코드로 기동한다.
+        if data['argv'][1:3] != ['-B', str(origin / 'application/main.py')] or not product_main.is_file():
+            raise ValueError(f'{channel_id}: 제품 실행 스크립트 경로 불일치')
+        data['argv'][2] = str(product_main)
     pos = data['argv'].index('--cameras') + 1
     if data['argv'][pos] != str(origin / 'cameras.json'):
         raise ValueError('원본 카메라 인자 불일치')
@@ -118,14 +123,9 @@ def prepare(node, reader=None, *, site_dir=None, primary_interval='2'):
             origin, dest, manifest.data, environment, cameras, source,
             primary_interval=str(primary_interval),
             channel_id=camera if LAYOUT == 'four-pole' else None, metrics_port=18770 + index,
+            product_main=CURRENT / 'application/main.py' if LAYOUT == 'four-pole' else None,
         )
         if site_cameras is not None:
-            # 모델 엔진은 장비 사본을 쓰고 추론 코드는 검증한 설치 묶음에서 불러온다.
-            main_file = CURRENT / 'application' / 'main.py'
-            script = str(origin / 'application' / 'main.py')
-            if data['argv'].count(script) != 1 or not main_file.is_file():
-                raise ValueError(f'{camera}: 제품 실행 스크립트 경로 불일치')
-            data['argv'][data['argv'].index(script)] = str(main_file)
             cameras = site_cameras
         prepared.append((dest, data, environment, cameras))
     output.mkdir(mode=0o700)

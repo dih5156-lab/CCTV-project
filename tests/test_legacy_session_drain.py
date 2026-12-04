@@ -33,10 +33,13 @@ def _session_folder(
     unsent=1,
     pending_rows=0,
     tamper_ack_sha=False,
+    recovery_enabled=True,
 ):
     folder = home / name
     service = folder / "service-camera_100"
     (service / "minipc-state" / "s1").mkdir(parents=True)
+    if recovery_enabled:
+        (folder / "minipc-recovery-enabled").touch(mode=0o600)
     (service / "minipc-storage.json").write_text("{}")
     db = sqlite3.connect(service / "results-context.sqlite3")
     db.execute("CREATE TABLE node_outbox (event_id TEXT, sha256 TEXT, state TEXT, body TEXT, receipt TEXT)")
@@ -72,6 +75,7 @@ def test_new_stack_continues_ended_sessions_until_idle(monkeypatch, tmp_path):
     current = tmp_path / "product-acd-jetson-a-now"
     current.mkdir()
     pending = _session_folder(tmp_path, "product-acd-jetson-a-old1")
+    _session_folder(tmp_path, "product-acd-jetson-a-unmarked", recovery_enabled=False)
     _session_folder(tmp_path, "product-acd-jetson-a-sealed", sealed=True)
     _session_folder(tmp_path, "product-acd-jetson-a-done", drained=True)
     _session_folder(tmp_path, "product-acd-jetson-a-open", closed=False)

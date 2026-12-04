@@ -24,6 +24,8 @@ def enqueue_queue_item(
     if video_ingest is not None:
         try:
             queue_item = video_ingest.accept(queue_item, camera_name)
+            if queue_item is None:
+                return False
         except Exception:
             increment_stat("events_failed")
             raise

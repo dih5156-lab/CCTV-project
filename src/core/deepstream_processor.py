@@ -2085,8 +2085,8 @@ class DeepStreamProcessor(BaseProcessor):
 
         # 비동기 aux 대기 중 담당자가 바뀌어도 최초 접수의 실행·sequence를 보존한다.
         video_ingest = getattr(self, "_video_ingest", None)
-        if video_ingest is not None:
-            video_ingest.stamp(event, camera_name)
+        if video_ingest is not None and video_ingest.stamp(event, camera_name) is False:
+            return False
         metadata = dict(event.metadata or {})
         metadata["falldata_aux_publish_pending"] = True
         event.metadata = metadata

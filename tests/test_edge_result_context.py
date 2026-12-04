@@ -7,7 +7,8 @@ import uuid
 import pytest
 
 from src.services.edge_orchestrator import RegistryError
-from src.services.edge_result_context import EdgeResultContext
+from src.services.edge_result_context import EdgeResultContext, guard_failback_capture
+from tests.test_edge_handoff import source_ledger
 
 
 @pytest.fixture
@@ -406,3 +407,142 @@ def test_retain_unaccepted_marks_held_preserving_original_and_rejecting_active_o
     assert tuple(after)[1:] == tuple(before)
     assert store.pending() == []
     assert store.pending_receipts() == []
+
+
+@pytest.fixture
+def failback_source(tmp_path, context):
+    _, identity = context
+    owner = dict(identity, activation_id=str(uuid.uuid4()), activated_at=100.0, sequence_floor=1)
+    ledger = source_ledger(tmp_path, owner, lambda: 120.0)
+    try:
+        yield tmp_path, owner, ledger
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("reason", ["current_owner", "direct_owner_storage"])
+def test_failback_checks_each_capture_and_serializes_final_cutover(failback_source, reason):
+    root, owner, ledger = failback_source
+    first = result_payload(ledger, owner)
+    second = ledger.enqueue(result_payload(ledger, owner))
+    ledger.confirm(dict(second, stored=True, decision="accepted", reason=reason))
+    for enqueue in (False, True):
+        if enqueue:
+            ack = ledger.enqueue(first)
+        with pytest.raises(RegistryError, match="source_receipt_pending"), guard_failback_capture(root, owner):
+            pytest.fail("앞 순번이 미승인인 동안 전환됨")
+    ledger.confirm(dict(ack, stored=True, decision="accepted", reason=reason))
+    attempted, finished = threading.Event(), threading.Event()
+
+    def incoming():
+        another = EdgeResultContext(ledger.path)
+        try:
+            attempted.set()
+            another.capture(owner["session_id"])
+            finished.set()
+        finally:
+            another.close()
+
+    with guard_failback_capture(root, owner, committed=lambda: False) as last:
+        assert last == 3
+        thread = threading.Thread(target=incoming)
+        thread.start()
+        assert attempted.wait(2) and not finished.wait(0.05)
+    thread.join(2)
+    assert finished.is_set()
+    with pytest.raises(RegistryError, match="source_receipt_pending"), guard_failback_capture(root, owner):
+        pytest.fail("전환 취소 후 새로 접수된 사건 누락")
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("expired", "source_event_expired"), ("not_current_owner", "source_event_rejected"),
+    ("sha", "source_receipt_mismatch"), ("body", "source_receipt_mismatch"),
+    ("capture_gap", "source_capture_gap"), ("wrong_session", "source_execution_changed"),
+])
+def test_failback_refuses_unproven_source_events(failback_source, case, expected):
+    root, owner, ledger = failback_source
+    queued = ledger.enqueue(result_payload(ledger, owner))
+    receipt = dict(queued, stored=True, decision="accepted", reason="current_owner",
+                   received_at="1970-01-01T00:02:00+00:00")
+    if case in ("expired", "not_current_owner"):
+        receipt.update(decision="rejected", reason=case)
+    ledger.confirm(receipt)
+    with ledger.db:
+        if case == "sha":
+            ledger.db.execute("UPDATE node_outbox SET sha256=?", ("0"*64,))
+        if case == "body":
+            ledger.db.execute("UPDATE node_outbox SET body=json_set(body,'$.event.type','changed')")
+        if case == "capture_gap":
+            ledger.db.execute("DELETE FROM captures WHERE event_id=?", (queued["event_id"],))
+    if case == "wrong_session":
+        owner = dict(owner, session_id=str(uuid.uuid4()))
+    with pytest.raises(RegistryError, match=expected), guard_failback_capture(root, owner):
+        pytest.fail("미확인 원본을 전환 완료로 처리함")
+
+
+def test_capture_between_scan_and_exclusive_lock_blocks_switch(failback_source, monkeypatch):
+    import fcntl
+
+    root, owner, ledger = failback_source
+    queued = ledger.enqueue(result_payload(ledger, owner))
+    ledger.confirm(dict(queued, stored=True, decision="accepted", reason="current_owner"))
+    flock = fcntl.flock
+
+    def interleave(fd, mode):
+        if mode == fcntl.LOCK_EX:
+            ledger.capture(owner["session_id"])
+        return flock(fd, mode)
+
+    monkeypatch.setattr(fcntl, "flock", interleave)
+    with pytest.raises(RegistryError, match="source_receipt_pending"), guard_failback_capture(root, owner):
+        pytest.fail("마지막 조회 직후에 도착한 사건 누락")
+
+
+def test_old_capture_writer_blocks_only_normal_return(failback_source):
+    root, owner, ledger = failback_source
+    with ledger.db:
+        ledger.db.execute("DELETE FROM commands WHERE command_id=?", ("capture-writer:" + owner["session_id"],))
+    with pytest.raises(RegistryError, match="source_capture_writer_unverified"), guard_failback_capture(root, owner):
+        pytest.fail("혼합 버전으로 전환함")
+    assert ledger.capture(owner["session_id"])["edge"]["event_sequence"] == 2
+
+def test_committed_source_receipt_stays_immutable_on_retry(failback_source):
+    root, owner, ledger = failback_source
+    queued = ledger.enqueue(result_payload(ledger, owner))
+    accepted = dict(queued, stored=True, decision="accepted", reason="current_owner")
+    ledger.confirm(accepted)
+    ledger.confirm(accepted)
+    with pytest.raises(RegistryError, match="central_receipt_conflict"):
+        ledger.confirm(dict(accepted, decision="rejected", reason="not_current_owner"))
+    with guard_failback_capture(root, owner) as last:
+        assert last == 2
+
+def test_closed_writer_replays_stamped_event_and_next_session_can_issue(failback_source, monkeypatch):
+    root, owner, ledger = failback_source
+    payload = result_payload(ledger, owner)
+    ack = ledger.enqueue(payload)
+    ledger.confirm(dict(ack, stored=True, decision="accepted", reason="current_owner"))
+    session = owner["session_id"]
+    # 운영 컨테이너는 SQLite·WAL·SHM을 읽기 전용으로, 잠금 파일만 쓰기 가능하게 연결한다.
+    import sqlite3
+
+    connect = sqlite3.connect
+
+    def controller_read_only(path, *args, **kwargs):
+        assert path.endswith("?mode=ro")
+        return connect(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", controller_read_only)
+        with guard_failback_capture(root, owner, durable=True) as last:
+            assert last == 2
+    assert ledger.path.with_suffix(".capture-lock").read_bytes() == b"!" + session.encode()
+    assert ledger.capture(session) is None
+    assert ledger.capture(session, event_id="late") is None
+    assert ledger.capture(session, event_id=ack["event_id"])["edge"] == payload["edge"]
+    assert ledger.db.execute("SELECT next_sequence FROM sessions WHERE session_id=?", (session,)).fetchone()[0] == last
+    ledger.end(session)
+    ident = {key: owner[key] for key in ("node_id", "camera_id", "epoch", "assignment_id", "supervisor_boot_id")}
+    ident.update(epoch=owner["epoch"] + 1, session_id=str(uuid.uuid4()), assignment_id=str(uuid.uuid4()))
+    ledger.begin(ident)
+    assert ledger.capture(ident["session_id"])["edge"]["event_sequence"] == 1

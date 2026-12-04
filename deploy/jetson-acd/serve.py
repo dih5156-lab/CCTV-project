@@ -309,6 +309,9 @@ class Session:
                 raise ValueError("네 채널 시험 manifest 불일치")
             if Path(manifest.data["argv"][0]).resolve(strict=True) != self.python.resolve(strict=True):
                 raise ValueError("제품 전용 Python 불일치")
+            # 준비 후 구형 채널 사본으로 경로가 되돌아간 경우 제품 기동 전에 중단한다.
+            if LAYOUT == "four-pole" and manifest.data["argv"][1:3] != ["-B", str(self.application / "main.py")]:
+                raise ValueError(f"{camera}: 공통 제품 실행 스크립트 불일치")
             metrics_ports.append(manifest.port)
         if len(set(metrics_ports)) != len(metrics_ports):
             raise ValueError("카메라별 metrics 포트 중복")
@@ -322,6 +325,8 @@ class Session:
         self.lock = (self.home / ".product-ab-launch.lock").open("a")
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.root = Path(tempfile.mkdtemp(prefix="product-acd-" + self.node + "-", dir=self.home))
+        # 새로 기동한 세션만 자동 복구해 과거 현장 시험 자료의 재송신을 막는다.
+        (self.root / "minipc-recovery-enabled").touch(mode=0o600, exist_ok=False)
         print("로그 위치:", self.root, flush=True)
         for name in ("controller", *["service-" + camera for camera in self.services]):
             (self.root / name).mkdir(mode=0o700)
@@ -381,6 +386,14 @@ class Session:
                   (self.root / "fastdds.xml", "ro")]
         if role == "controller":
             mounts += [(self.root / "controller", "rw")]
+            # 원장 3개 파일은 조회만 허용하고, 미확정 전환 표지 한 파일만 쓰도록 한다.
+            for camera in self.services:
+                folder = self.root / ("service-" + camera)
+                mounts.extend((folder / name, "ro") for name in (
+                    "results-context.sqlite3", "results-context.sqlite3-wal",
+                    "results-context.sqlite3-shm",
+                ))
+                mounts.append((folder / "results-context.capture-lock", "rw"))
             # 기존 제한 계정 비밀번호는 컨테이너에 전달하지 않는다.
             owner = json.loads((self.auth / "owner-etcd.json").read_text())
             mounts += [(Path(owner[k]), "ro") for k in ("ca_file", "cert_file", "key_file")]
@@ -450,6 +463,8 @@ class Session:
         found = []
         for folder in sorted(self.home.glob("product-acd-" + self.node + "-*")):
             if folder == self.root or not (folder / "cleanup.json").is_file():
+                continue
+            if not (folder / "minipc-recovery-enabled").is_file():
                 continue
             # 사용자가 시험 자료로 보존·마감한 세션은 재전송하지 않는다(seal_legacy_backlog.py).
             if (folder / "minipc-sealed.json").is_file():
@@ -548,11 +563,6 @@ class Session:
         self.refresh_thread.start()
         if getattr(self, "minipc_template", None) is not None:
             threading.Thread(target=self.legacy_drain_loop, daemon=True).start()
-        self.start_ros("controller", ["controller", "--bind", self.ip, "--port", "18443",
-            "--state-dir", self.root / "controller", "--credentials", a / "controller-roles.json",
-            "--cert", a / "server.crt", "--key", a / "server.key", "--enable-ownership",
-            "--owner-etcd", a / "owner-etcd.json", "--result-dds", a / "result-dds.json"])
-        self.wait_ready("controller")
         for camera, port in self.services.items():
             role = "service-" + camera
             service_args = ["service", "--node-id", self.node, "--bind", self.ip,
@@ -573,6 +583,13 @@ class Session:
             database = self.root / role / "results-context.sqlite3"
             if not database.is_file():
                 raise RuntimeError("감독자 결과 DB 미생성")
+        self.start_ros("controller", ["controller", "--bind", self.ip, "--port", "18443",
+            "--state-dir", self.root / "controller", "--credentials", a / "controller-roles.json",
+            "--cert", a / "server.crt", "--key", a / "server.key", "--enable-ownership",
+            "--failback-source-root", self.root, "--owner-etcd", a / "owner-etcd.json", "--result-dds", a / "result-dds.json"])
+        self.wait_ready("controller")
+        for camera in self.services:
+            database = self.root / ("service-" + camera) / "results-context.sqlite3"
             self.start_ros("relay-" + camera, ["dds-relay", "--config", a / "relay.json", "--context-db", database, "--node-id", self.node])
         # 노드 보고는 제어기 메모리/로컬 DB만 갱신(etcd 쓰기 없음)하므로 0.5초 주기로 인계·장애 감지 대기를 줄인다.
         self.start_host("agent", ["agent", "--node-id", self.node, "--node-ip", self.ip, "--interval", "0.5",

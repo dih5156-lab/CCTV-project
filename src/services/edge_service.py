@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -627,6 +628,50 @@ class EdgeServiceSupervisor:
                 self._stop()
                 self.status, self.last_error = "error", "readiness_timeout"
 
+    def retired_execution(self, assignment_id):
+        """이전 배정 원장과 작업자가 상속한 잠금의 해제를 확인한다."""
+        from src.services.edge_result_context import (
+            _APPLICATION_ID as result_context_id,
+        )
+
+        camera = self.manifest.data["camera_id"]
+        prefix = "product-acd-" + self.node_id + "-"
+        if self.root.name != "service-" + camera or not self.root.parent.name.startswith(prefix):
+            raise RegistryError(404, "retired_execution_unconfirmed")
+        # 운영 실행별 폴더는 새로 생성된다. 최근 폴더부터 찾아 다른 카메라 DB는 열지 않는다.
+        runs = [run for run in self.root.parent.parent.glob(prefix + "*")
+                if run != self.root.parent and run.is_dir() and not run.is_symlink()]
+        for run in sorted(runs, key=lambda path: path.stat().st_mtime_ns, reverse=True):
+            folder = run / self.root.name
+            database = folder / "results-context.sqlite3"
+            if folder.is_symlink() or database.is_symlink() or not database.is_file():
+                continue
+            for directory in (run, folder):
+                info = directory.stat()
+                if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise RegistryError(409, "retired_execution_unconfirmed")
+            with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("PRAGMA application_id").fetchone()[0] != result_context_id:
+                    continue
+                row = db.execute(
+                    "SELECT identity,activation_id FROM sessions WHERE json_extract(identity,'$.assignment_id')=? "
+                    "AND activation_id IS NOT NULL ORDER BY rowid DESC LIMIT 1", (assignment_id,)
+                ).fetchone()
+            if not row:
+                continue
+            identity = json.loads(row[0])
+            if (identity.get("node_id") != self.node_id or identity.get("camera_id") != camera
+                    or identity.get("supervisor_boot_id") == self.boot_id):
+                raise RegistryError(409, "retired_execution_unconfirmed")
+            # 감독자가 먼저 종료돼도 살아 있는 영상 자식이 같은 열린 파일의 잠금을 유지한다.
+            try:
+                with os.fdopen(os.open(folder / "service.lock", os.O_RDONLY | os.O_NOFOLLOW), "rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return {"boot_id": self.boot_id, "execution": dict(identity, activation_id=row[1])}
+            except OSError as error:
+                raise RegistryError(409, "retired_execution_unconfirmed") from error
+        raise RegistryError(404, "retired_execution_unconfirmed")
+
     def snapshot(self):
         with self.mutex:
             now = self.clock()
@@ -681,19 +726,35 @@ class EdgeServiceSupervisor:
                 )
             return response
 
-    def capture_observation(self):
+    def capture_observation(self, *, defer_pending=False):
         with self.mutex:
-            if self.result_context is None or not self.snapshot()["service"]["ready"]:
+            if self.result_context is None:
+                return
+            service = self.snapshot()["service"]
+            if not service["ready"]:
                 return
             primary = next(
                 i
                 for i, model in enumerate(self.manifest.data["models"])
                 if not model["allow_empty"]
             )
-            observed = (self.session_id, self.counters[primary])
-            if self.result_observation == observed:
-                return
+            activation = service["activation"]
+            boundary = (self.session_id, activation and activation["activation_id"])
+            frames = self.counters[primary]
+            now = self.clock()
+            if self.result_observation is not None:
+                prior_boundary, prior_frames, event_id, sampled_at = self.result_observation
+                if boundary == prior_boundary:
+                    if frames == prior_frames:
+                        return
+                    # 활성 DDS의 직전 관측이 밀릴 때만 새 순번 생성 전 양보한다. 준비·실행 전환은 즉시 표본을 남긴다.
+                    if (defer_pending and activation
+                            and now - sampled_at < min(3, self.manifest.data["stale_after_seconds"] / 2)
+                            and self.result_context.is_pending(event_id)):
+                        return
             stamp = self.result_context.capture(self.session_id)
+            if stamp is None:
+                return
             self.result_context.enqueue(
                 {
                     "kind": "observation",
@@ -701,11 +762,11 @@ class EdgeServiceSupervisor:
                     "event": {
                         "event_id": stamp["event_id"],
                         "camera_id": self.manifest.data["camera_id"],
-                        "frames_inferred": observed[1],
+                        "frames_inferred": frames,
                     },
                 }
             )
-            self.result_observation = observed
+            self.result_observation = (boundary, frames, stamp["event_id"], now)
 
     def activate_results(self, camera_id, payload):
         _fields(
@@ -766,6 +827,11 @@ class EdgeServiceHandler(EdgeRegistryHandler):
             if method == "GET" and self.path == "/v1/node/status":
                 self._authorize()
                 result = self.server.supervisor.snapshot()
+            elif method == "GET" and (match := re.fullmatch(
+                r"/v1/node/retired-executions/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", self.path
+            )):
+                self._authorize()
+                result = self.server.supervisor.retired_execution(match[1])
             elif method == "PUT" and (
                 match := re.fullmatch(r"/v1/assignments/([A-Za-z0-9_.-]+)", self.path)
             ):

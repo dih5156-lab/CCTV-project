@@ -25,6 +25,7 @@ _APPLICATION_ID = 1162102608
 _TERMINAL = {"complete", "rolled_back", "aborted", "failed", "superseded"}
 _WAIT_ERRORS = {
     "owner_snapshot_busy",
+    "source_receipt_pending",
     "node_not_observed",
     "node_observation_stale",
     "observation_predates_controller",
@@ -745,7 +746,8 @@ class EdgeHandoff:
         if target.get("activation") != barrier:
             self._status("waiting_for_activation_report")
             return False
-        self._status("activating_controller")
+        drain = state.get("drain_previous") and not state.get("rollback")
+        self._status("waiting_for_source_receipts" if drain else "activating_controller")
         self._send(
             "activate_controller",
             "controller",
@@ -755,6 +757,7 @@ class EdgeHandoff:
                 "controller_boot_id": state["controller_boot_id"],
                 "session_id": target["session_id"],
                 **barrier,
+                **({"drain_assignment_id": state["previous"]["assignment_id"]} if drain else {}),
             },
         )
         return False
@@ -769,6 +772,7 @@ class EdgeHandoff:
         stop=None,
         expected_owner=None,
         automatic_revision=None,
+        drain_previous=False,
         allow_down_previous=False,
         allow_restarted_previous=False,
         down_after_seconds=3.0,
@@ -785,7 +789,9 @@ class EdgeHandoff:
         ):
             raise ValueError("configured target and timeout within (0,600] required")
         if (
-            type(allow_down_previous) is not bool
+            type(drain_previous) is not bool
+            or (drain_previous and (expected_owner is None or allow_down_previous or allow_restarted_previous))
+            or type(allow_down_previous) is not bool
             or type(allow_restarted_previous) is not bool
             or type(down_after_seconds) not in (int, float)
             or not 1 <= down_after_seconds <= 60
@@ -824,6 +830,7 @@ class EdgeHandoff:
                 "expected_owner": expected_owner,
                 "automatic_revision": automatic_revision,
                 # 노드 장애 대피·감독자 재기동 복구 허용 여부도 journal에 고정해 재시작 후 다른 정책으로 이어가지 않는다.
+                "drain_previous": drain_previous,
                 "allow_down_previous": allow_down_previous,
                 "allow_restarted_previous": allow_restarted_previous,
                 "status": "initializing",
@@ -839,17 +846,26 @@ class EdgeHandoff:
                 "started_at": self.clock(),
             }
             self._save()
-        elif (
+        # 구버전 작업도 동일 요청인지 먼저 확인한다. 이미 보낸 활성화의 원문은 바꾸지 않는다.
+        legacy_drain = "drain_previous" not in self.state and drain_previous
+        if (
             self.state["intent"] != intent
             or self.state["config_id"] != self.config_id
             or self.state.get("expected_owner") != expected_owner
             or self.state.get("automatic_revision") != automatic_revision
+            or (not legacy_drain and bool(self.state.get("drain_previous")) != drain_previous)
             or bool(self.state.get("allow_down_previous")) != allow_down_previous
             or bool(self.state.get("allow_restarted_previous")) != allow_restarted_previous
         ):
             raise ValueError(
                 "handoff journal belongs to another request or configuration"
             )
+        if legacy_drain:
+            if "activate_controller" in self.state["requests"] and self.state["status"] not in _TERMINAL:
+                # 미확정 구버전 명령은 재발행하지 않는다. 이미 넘어갔으면 기존 담당 조회로 이어간다.
+                self.state["abort_reason"] = self.state["abort_reason"] or "legacy_activation_unconfirmed"
+            self.state["drain_previous"] = True
+            self._save()
         if self.storage_failed:
             raise RuntimeError("handoff journal storage unavailable")
         stop = stop or threading.Event()
@@ -885,7 +901,10 @@ class EdgeHandoff:
                     break
                 if cleanup_deadline is None and self.state["proof"] is None:
                     self.state["abort_reason"] = (
-                        self.state["abort_reason"] or "handoff_timeout"
+                        self.state["abort_reason"] or (
+                            "source_receipt_timeout" if self.state["last_error"] == "source_receipt_pending"
+                            else "handoff_timeout"
+                        )
                     )
                     self._save()
                     cleanup_deadline = time.monotonic() + 10

@@ -8,7 +8,7 @@ import pytest
 
 from src.services.edge_auto_handoff import EdgeAutoHandoff, validate_policy
 from src.services.edge_orchestrator import RegistryError, _utc
-from tests.test_edge_handoff import Steps
+from tests.test_edge_handoff import Steps, source_ledger
 from tests.test_edge_handoff import handoff_lab as handoff_lab
 from tests.test_edge_ownership import activate, prepare
 from tests.test_edge_ownership import lab as lab
@@ -17,6 +17,7 @@ from tests.test_edge_ownership import lab as lab
 @pytest.fixture
 def automatic(handoff_lab, tmp_path):
     env = handoff_lab
+    env.lab.store.failback_source_root = tmp_path
     env.monotonic = 0.0
     env.policy = {
         "camera_id": "camera_1",
@@ -409,6 +410,8 @@ def enable_failback(env):
     task = env.make_auto()
     warmup(env, task)
     assert task.step(Steps())["status"] == "complete"
+    owner = env.lab.store.camera("camera_1")["active"]
+    source_ledger(env.lab.store.failback_source_root, owner, lambda: env.lab.clock.now).close()
     env.resources["jetson-a"]["cpu_percent"] = 10
     env.refresh(61)
     return task

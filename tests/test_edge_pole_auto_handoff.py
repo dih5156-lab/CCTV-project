@@ -12,7 +12,7 @@ from src.services.edge_orchestrator import RegistryError, _utc
 from src.services.edge_ownership import EdgeOwnershipStore
 from src.services.edge_shared_owner.owner_http_store import SharedOwnerStore
 from src.services.edge_shared_owner.partitioned_storage import PartitionedStore
-from tests.test_edge_handoff import Steps
+from tests.test_edge_handoff import Steps, source_ledger
 from tests.test_edge_shared_etcd_owner_cas import Gateway
 from tests.test_edge_shared_prepare_policy import (
     no_external as no_external,  # noqa: F401
@@ -46,11 +46,18 @@ class PolePeer:
                     return 200, shared.prepare(cam, payload)
                 if path.endswith("/activate"):
                     aid = path.split("/")[-2]
+                    if "drain_assignment_id" in payload:
+                        source = env.ledgers[payload["drain_assignment_id"]]
+                        shared.store.failback_source_root = source.path.parent.parent
                     active = shared.activate(aid, payload)
-                    shared.receive(
-                        active["node_id"],
-                        env.make_result(active, 2, kind="event", activation=True),
-                    )
+                    root = env.ledger_root / aid
+                    root.mkdir()
+                    ledger = env.ledgers[aid] = source_ledger(root, active, shared.clock)
+                    stamp = ledger.capture(active["session_id"])
+                    event = dict(kind="event", edge=stamp["edge"], event=dict(
+                        camera_id=active["camera_id"], event_id=stamp["event_id"], type="person"))
+                    ledger.enqueue(event)
+                    ledger.confirm(shared.receive(active["node_id"], event))
                     return 200, active
                 if path.endswith("/abort"):
                     aid = path.split("/")[-2]
@@ -289,6 +296,8 @@ def pole_lab(tmp_path, request):
 
     env = SimpleNamespace(
         clock=clock,
+        ledger_root=tmp_path,
+        ledgers={},
         nodes=nodes,
         resources=resources,
         camera_load=camera_load,
@@ -340,6 +349,8 @@ def pole_lab(tmp_path, request):
     finally:
         for task in env.created:
             task.close()
+        for ledger in env.ledgers.values():
+            ledger.close()
         local_store.close()
 
 
@@ -596,6 +607,17 @@ def test_pole_offload_then_automatic_failback_when_home_pole_recovers(pole_lab):
     env.refresh(3.0)
     assert guest_runner.step(Steps())["reason"] == "collecting_recovery_samples"
     env.refresh(3.0)
+    owner = env.shared.camera("camera_200")["active"]
+    ledger = env.ledgers[owner["assignment_id"]]
+    stamp = ledger.capture(owner["session_id"])
+    pending = dict(kind="event", edge=stamp["edge"],
+                   event=dict(camera_id="camera_200", event_id=stamp["event_id"], type="person"))
+    ledger.enqueue(pending)
+    guest_runner.step(Steps(12))
+    assert env.shared.camera("camera_200")["active"]["assignment_id"] == owner["assignment_id"]
+    ack = env.shared.receive(owner["node_id"], pending)
+    assert ack["decision"] == "accepted"
+    ledger.confirm(ack)
     outcome = guest_runner.step(Steps())
     assert outcome["status"] == "complete"
     assert guest_runner.decision["camera_id"] == "camera_200"
@@ -608,6 +630,60 @@ def test_pole_offload_then_automatic_failback_when_home_pole_recovers(pole_lab):
         ("jetson-a", "camera_200"),
         ("jetson-c", "camera_200"),
     ]
+
+
+def test_guest_d_returns_to_restarted_a_only_after_proof_and_event_ack(pole_lab, monkeypatch):
+    """분리된 세대에서 이전 A 실행 증거와 D 사건 영수증을 모두 확인한 뒤 자동 복귀한다."""
+    env = pole_lab
+    cam = "camera_100"
+    env.policy["failback"] = {"camera_origins": dict.fromkeys(POLE_CAMERAS, "jetson-a"), "sustain_seconds": 6}
+    env.resources["jetson-d"] = dict.fromkeys(env.resources["jetson-d"], 5)
+    env.camera_load[cam] = {"frames": 15.0, "object_frames": 18.0, "elapsed": 2.0}
+    prior = env.shared.camera(cam)["active"]
+    home = env.make_auto(local_node="jetson-a")
+    guest = env.make_auto("guest-d", local_node="jetson-d")
+    for delay in (2, 31, 3, 3):
+        env.refresh(delay)
+        home.step(Steps())
+    owner = env.shared.camera(cam)["active"]
+    assert owner["node_id"] == "jetson-d" and owner["epoch"] == prior["epoch"] + 1
+
+    env.resources["jetson-a"] = dict.fromkeys(env.resources["jetson-a"], 30)
+    svc = env.nodes["jetson-a"]["report"]["services"][cam]
+    svc.update(supervisor_boot_id=str(uuid.uuid4()), epoch=0, assignment_id=None, session_id=None,
+               activation=None, ready=False, status="stopped")
+    env.refresh(1)
+    guest.step(Steps())
+    env.refresh(31)
+    assert guest.step(Steps())["reason"] == "previous_execution_not_stopped"
+
+    peer = env.peer_nodes["jetson-a"]["cameras"][cam]["reader"]
+    status_request = peer.request
+
+    def read(method, path, payload=None):
+        if method == "GET" and path == "/v1/node/retired-executions/" + prior["assignment_id"]:
+            return 200, {"boot_id": svc["supervisor_boot_id"], "execution": prior}
+        return status_request(method, path, payload)
+
+    monkeypatch.setattr(peer, "request", read)
+    for delay in (1, 3):
+        env.refresh(delay)
+        assert guest.step(Steps())["reason"] == "collecting_recovery_samples"
+    ledger = env.ledgers[owner["assignment_id"]]
+    stamp = ledger.capture(owner["session_id"])
+    event = dict(kind="event", edge=stamp["edge"], event=dict(camera_id=cam, event_id=stamp["event_id"], type="person"))
+    ledger.enqueue(event)
+    env.refresh(3)
+    guest.step(Steps(12))
+    assert env.shared.camera(cam)["active"]["assignment_id"] == owner["assignment_id"]
+    ack = env.shared.receive("jetson-d", event)
+    assert ack["decision"] == "accepted" and ack["event_id"] == stamp["event_id"]
+    ledger.confirm(ack)
+    assert guest.step(Steps())["status"] == "complete"
+    returned = env.shared.camera(cam)["active"]
+    assert returned["node_id"] == "jetson-a" and returned["epoch"] == owner["epoch"] + 1
+    assert returned["supervisor_boot_id"] == svc["supervisor_boot_id"]
+    assert guest.decision["reasons"] == ["preferred_node_recovered"]
 
 
 def test_pole_policy_validation_guards(pole_lab, tmp_path):

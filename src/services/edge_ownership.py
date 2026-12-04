@@ -11,6 +11,7 @@ import stat
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 from src.services.edge_orchestrator import (
@@ -115,6 +116,7 @@ class EdgeOwnershipStore:
             raise ValueError("stale_after must be positive")
         self.registry = registry
         self.clock = clock
+        self.failback_source_root = None
         self.stale_after = stale_after
         self.boot_id = str(uuid.uuid4())
         self.started_at = clock()
@@ -466,12 +468,13 @@ class EdgeOwnershipStore:
 
     def activate(self, assignment_id, payload):
         _uuid(assignment_id)
-        with self.lock, self.db:
+        drain = isinstance(payload, dict) and "drain_assignment_id" in payload
+        with self.lock, ExitStack() as guards, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             encoded, duplicate = self._command(
                 "activate:" + assignment_id,
                 payload,
-                {"session_id", "activation_id", "sequence_floor"},
+                {"session_id", "activation_id", "sequence_floor"} | ({"drain_assignment_id"} if drain else set()),
             )
             if duplicate is not None:
                 return duplicate
@@ -509,6 +512,13 @@ class EdgeOwnershipStore:
                 raise RegistryError(409, "central_sample_required")
             current = self.camera(assignment["camera_id"])
             old = current["active"]
+            if drain:
+                from src.services.edge_result_context import guard_failback_capture
+
+                if (not old or old["assignment_id"] != _uuid(payload["drain_assignment_id"])
+                        or assignment["expected_id"] != old["assignment_id"] or assignment["state"] != "preparing"):
+                    raise RegistryError(409, "source_execution_changed")
+                guards.enter_context(guard_failback_capture(self.failback_source_root, old))
             if assignment["state"] == "preparing":
                 if (
                     not current["pending"]

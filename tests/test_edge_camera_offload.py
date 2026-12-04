@@ -105,6 +105,10 @@ def test_automatic_move_uses_selected_camera_in_multi_service_report(automatic, 
     env.resources["jetson-a"]["cpu_percent"] = 10
     env.refresh(61)
     if failback:
+        from tests.test_edge_handoff import source_ledger
+
+        owner = env.lab.store.camera("camera_1")["active"]
+        source_ledger(env.lab.store.failback_source_root, owner, lambda: env.lab.clock.now).close()
         # 다중 보고에서도 기존 지속 회복·cooldown 뒤 선택 카메라만 돌아와야 한다.
         assert task.step(Steps())["reason"] == "collecting_recovery_samples"
         for _ in range(5):

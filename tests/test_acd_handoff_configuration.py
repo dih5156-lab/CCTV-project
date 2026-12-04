@@ -45,6 +45,22 @@ def test_four_pole_kit_uses_one_layout_for_every_processing_node(modules, tmp_pa
     assert cameras == [{"id": "d-4", "source": urls["d-4"]}]
     assert copied["camera_id"] == "d-4" and copied["metrics_url"].endswith(":18785/metrics")
     assert env["DS_ROTATE_180_CAMERAS"] == "d-4"
+    product_main = tmp_path / "product/application/main.py"
+    product_main.parent.mkdir(parents=True)
+    product_main.touch()
+    for i, camera in enumerate(origins):
+        template = runtime.MODEL_TEMPLATES[i % len(runtime.MODEL_TEMPLATES)]
+        origin = tmp_path / template
+        old_argv = ["/venv/python", "-B", str(origin / "application/main.py"), "--cameras", str(origin / "cameras.json")]
+        data, _, _ = runtime.runtime_configuration(
+            origin, tmp_path / camera, {"argv": old_argv}, {}, [{"id": template}], urls[camera],
+            channel_id=camera, metrics_port=18770 + i, product_main=product_main)
+        assert data["argv"][:3] == ["/venv/python", "-B", str(product_main)]
+        assert old_argv[2] == str(origin / "application/main.py")
+    old_argv[2] = "/old/unrelated/main.py"
+    with pytest.raises(ValueError, match="제품 실행 스크립트"):
+        runtime.runtime_configuration(origin, tmp_path / camera, {"argv": old_argv}, {}, [{"id": template}],
+                                      urls[camera], product_main=product_main)
     progress = {cam: {"active": {"node_id": origin}} for cam, origin in origins.items()}
     entries = [{"node_id": n, "freshness": "online" if n != "jetson-d" else "stale"} for n in topology.NODES]
     class DownReader:
@@ -126,6 +142,63 @@ def test_four_pole_daemon_check_uses_installed_product_root(modules, tmp_path, m
     seal_product()
     with pytest.raises(ValueError, match="camera_ids requires"):
         auto.check_daemon_policy("jetson-b", policy_file=policy_file)
+
+
+def test_package_install_never_updates_source_through_symlink(tmp_path, monkeypatch):
+    from hashlib import sha256
+
+    path = Path(__file__).resolve().parents[1] / "deploy/jetson-four-pole-package/install.py"
+    spec = importlib.util.spec_from_file_location("jetson_install", path)
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    package, source, external = (tmp_path / name for name in ("package", "source", "external"))
+    package.mkdir()
+    source.mkdir()
+    file = external / "src/services/edge_auto_handoff.py"
+    file.parent.mkdir(parents=True)
+    file.write_bytes(b"original")
+    (source / "application").symlink_to(external, target_is_directory=True)
+    name = installer.JUDGE
+    overlay = package / "overlay" / name
+    overlay.parent.mkdir(parents=True)
+    overlay.write_bytes(b"candidate")
+    (source / "SHA256SUMS").write_text(f"{sha256(file.read_bytes()).hexdigest()}  {name}\n")
+    (package / "PACKAGE_SHA256SUMS").write_text(f"{sha256(overlay.read_bytes()).hexdigest()}  overlay/{name}\n")
+    monkeypatch.setattr(installer, "HERE", package)
+    monkeypatch.setattr(installer, "OVERLAYS", (name,))
+    with pytest.raises(ValueError, match="쓰기 경로"):
+        installer.install("jetson-a", source, tmp_path / "installed")
+    assert file.read_bytes() == b"original"
+    assert not (tmp_path / "installed.partial").exists()
+
+
+def test_package_runtime_seal_covers_all_product_python(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "deploy/jetson-four-pole-package/install.py"
+    spec = importlib.util.spec_from_file_location("jetson_install", path)
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    app, manifest = tmp_path / "app", tmp_path / "runtime.sha256"
+    app.mkdir()
+    main = app / "main.py"
+    main.write_bytes(b"known")
+    manifest.write_text(f"{installer.sha256(main)}  main.py\n")
+    (app / "venv").mkdir()
+    (app / "venv" / "helper.py").touch()
+    assert installer.verify_runtime_python(app, manifest) == 1
+    main.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="main.py"):
+        installer.verify_runtime_python(app, manifest)
+    main.unlink()
+    with pytest.raises(ValueError, match="main.py"):
+        installer.verify_runtime_python(app, manifest)
+    main.symlink_to(manifest)
+    with pytest.raises(ValueError, match="심볼릭 링크"):
+        installer.verify_runtime_python(app, manifest)
+    main.unlink()
+    main.write_bytes(b"known")
+    (app / "unexpected.py").touch()
+    with pytest.raises(ValueError, match="unexpected.py"):
+        installer.verify_runtime_python(app, manifest)
 
 
 def test_dds_discovery_covers_controller_and_four_relays(modules):
@@ -302,8 +375,12 @@ def test_stack_starts_every_supervisor_and_relay_before_agent(modules, tmp_path,
         (folder / 'results-context.sqlite3').touch()
     session.start()
     session.refresh_thread.join()
-    assert [role for role, _ in calls] == ['controller', *[
-        role for c in topology.CAMERAS for role in ('service-' + c, 'relay-' + c)], 'agent']
+    # 감독자가 WAL과 전환 표지를 준비한 뒤 제어기를 시작해야 bind mount가 성공한다.
+    assert [role for role, _ in calls] == [
+        *('service-' + c for c in topology.CAMERAS), 'controller',
+        *('relay-' + c for c in topology.CAMERAS), 'agent']
+    controller = dict(calls)['controller']
+    assert controller[controller.index('--failback-source-root') + 1] == session.root
     assert all('handoff' not in args for _, args in calls)
     for camera in topology.CAMERAS:
         args = dict(calls)['service-' + camera]
@@ -1738,6 +1815,12 @@ def test_serve_continuous_mode_and_systemd_template(modules, monkeypatch, tmp_pa
     (session.auth / "owner-etcd.json").write_text(json.dumps(owner_cfg), encoding="utf-8")
 
     cmd = session.docker_command("controller", ["controller", "--port", "18443"])
+    for camera in session.services:
+        folder = session.root / ("service-" + camera)
+        for name, readonly in (("results-context.sqlite3", True), ("results-context.sqlite3-wal", True),
+                               ("results-context.sqlite3-shm", True), ("results-context.capture-lock", False)):
+            path = folder / name
+            assert f"type=bind,src={path},dst={path}" + (",readonly" if readonly else "") in cmd
     assert cmd[0] == "docker"
     assert "sudo" not in cmd
     assert "timeout" not in cmd

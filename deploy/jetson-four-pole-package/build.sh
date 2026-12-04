@@ -12,19 +12,30 @@ mkdir -p \
   "$P/overlay/application/src/services/edge_shared_owner" \
   "$P/overlay/application/src/core" \
   "$P/overlay/application/scripts/ops" \
+  "$P/overlay/application/runners" \
   "$P/overlay/integration" \
   "$P/ops-tools"
 rsync -a --exclude __pycache__ --exclude .ruff_cache "$W/deploy/jetson-acd/" "$P/kit/"
 # 16채널+창수정 판단기, 감독자 재기동 자가복구(edge_handoff), DDS 영수증 조회 분리+72h 차단, 사람 중복 병합, etcd 축약 관측 영수증, 64세션 완료 건너뛰기
 cp "$W/src/services/edge_auto_handoff.py" \
+   "$W/src/services/edge_ownership.py" \
+   "$W/src/services/edge_result_context.py" \
+   "$W/src/services/edge_service.py" \
    "$W/src/services/edge_handoff.py" \
    "$W/src/services/edge_orchestrator.py" \
    "$W/src/services/edge_result_dds.py" \
    "$W/src/services/edge_result_delivery.py" \
    "$P/overlay/application/src/services/"
 cp "$W/src/services/edge_shared_owner/partitioned_storage.py" \
+   "$W/src/services/edge_shared_owner/owner_http_store.py" \
    "$P/overlay/application/src/services/edge_shared_owner/"
-cp "$W/src/core/_deepstream_event_factory.py" \
+# 복귀 요청과 로컬 원장 마감·재시도 코드는 같은 버전으로 설치한다.
+cp "$W/runners/run_edge_orchestration.py" "$P/overlay/application/runners/"
+cp "$W/src/core/_deepstream_source_manager.py" \
+   "$W/src/core/_deepstream_event_factory.py" \
+   "$W/src/core/_deepstream_event_queue.py" \
+   "$W/src/core/event_dispatcher.py" \
+   "$W/src/core/video_event_ingest.py" \
    "$W/deploy/jetson-four-pole-package/live-overlays/application/src/core/deepstream_processor.py" \
    "$P/overlay/application/src/core/"
 cp "$W/scripts/ops/sync_minipc_storage.py" \
@@ -55,6 +66,21 @@ Path(sys.argv[1]).write_text(json.dumps({
 }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 ' "$P/VERSION.json" "$VERSION" "$NAME" "$GIT_COMMIT" "$BUILT_AT"
 (cd "$P/kit" && sha256sum -c --quiet SHA256SUMS)
+# 검증한 현장 제품 전체 소스에 이번 오버레이를 적용한 뒤의 해시를 출고 기준으로 봉인한다.
+python3 - "$W/deploy/jetson-four-pole-package/runtime-base.sha256" "$P" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+baseline, package = map(Path, sys.argv[1:])
+expected = {name: digest for digest, name in (line.split("  ", 1) for line in baseline.read_text().splitlines())}
+overlay = package / "overlay/application"
+for file in overlay.rglob("*.py"):
+    expected[file.relative_to(overlay).as_posix()] = hashlib.sha256(file.read_bytes()).hexdigest()
+(package / "RUNTIME_PY_SHA256SUMS").write_text("".join(
+    f"{digest}  {name}\n" for name, digest in sorted(expected.items())
+))
+PY
 (cd "$P" && find . -type f ! -name PACKAGE_SHA256SUMS | sed 's|^\./||' | sort | xargs sha256sum > PACKAGE_SHA256SUMS)
 tar -C "$OUT" -czf "$OUT/$NAME.tar.gz" "$NAME"
 sha256sum "$OUT/$NAME.tar.gz"

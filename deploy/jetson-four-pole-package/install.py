@@ -1,6 +1,6 @@
 """4폴 현장 Jetson 패키지 설치기.
 
-기존 제품 사본을 새 폴더로 복사해 16채널 대응 판단기만 교체하고, 상주 데몬 기동 경로(`auto_pole.py --daemon`)에서
+기존 제품 사본을 새 폴더로 복사해 판단기·실행기·결과 원장을 함께 교체하고, 상주 데몬 기동 경로(`auto_pole.py --daemon`)에서
 4폴 정책을 실제 판단기로 읽는지 점검한다. 운영 중인 제품 사본·서비스·인증·상태 폴더는 변경하지 않는다.
 """
 
@@ -18,13 +18,22 @@ HERE = Path(__file__).resolve().parent
 JUDGE = "application/src/services/edge_auto_handoff.py"
 OVERLAYS = (
     JUDGE,
+    "application/runners/run_edge_orchestration.py",
+    "application/src/services/edge_ownership.py",
+    "application/src/services/edge_result_context.py",
+    "application/src/services/edge_service.py",
     "application/src/services/edge_handoff.py",
     "application/src/services/edge_orchestrator.py",
     "application/src/services/edge_result_dds.py",
     "application/src/services/edge_result_delivery.py",
+    "application/src/core/_deepstream_source_manager.py",
     "application/src/core/_deepstream_event_factory.py",
+    "application/src/core/_deepstream_event_queue.py",
+    "application/src/core/event_dispatcher.py",
+    "application/src/core/video_event_ingest.py",
     "application/src/core/deepstream_processor.py",
     "application/src/services/edge_shared_owner/partitioned_storage.py",
+    "application/src/services/edge_shared_owner/owner_http_store.py",
     "application/scripts/ops/sync_minipc_storage.py",
 )
 # A/B 제품 사본에는 integration/partitioned_storage.py도 공존하므로 목록에 있을 때 함께 교체한다.
@@ -32,6 +41,34 @@ OPTIONAL_OVERLAYS = (
     "integration/partitioned_storage.py",
 )
 NODES = ("jetson-a", "jetson-b", "jetson-c", "jetson-d")
+
+
+def verify_runtime_python(application, manifest):
+    """모델·가상환경을 제외한 설치 제품의 파이썬 파일 목록과 내용을 출고본과 대조한다."""
+    excluded = {"test", "tests", "venv", "env", "site-packages", "dist-packages", "__pycache__", "models",
+                "model", "datasets", "dataset", "data", "output", "outputdata", "outputs", "archive", "archives",
+                "build", "dist", "credentials", "auth", "secrets", "logs", "node_modules", "third_party"}
+    expected = {name: digest for digest, name in (row.split("  ", 1) for row in manifest.read_text().splitlines())}
+    actual = {}
+
+    def walk_error(error):
+        raise error
+
+    for parent, dirs, files in os.walk(application, onerror=walk_error):
+        folder = Path(parent)
+        dirs[:] = [name for name in dirs if name.lower() not in excluded and not name.startswith(".")
+                   and not (folder / name / "pyvenv.cfg").is_file()]
+        sources = [name for name in files if name.endswith(".py")]
+        for name in dirs + sources:
+            if (folder / name).is_symlink():
+                raise ValueError(f"공통 실행 소스에 심볼릭 링크가 있습니다: {folder / name}")
+        for name in sources:
+            path = folder / name
+            actual[path.relative_to(application).as_posix()] = sha256(path)
+    if actual != expected:
+        bad = sorted(name for name in actual.keys() | expected.keys() if actual.get(name) != expected.get(name))
+        raise ValueError(f"공통 실행 소스 불일치 {len(bad)}건: {bad[:5]}")
+    return len(actual)
 
 
 def sha256(path):
@@ -98,11 +135,28 @@ def install(node, source, dest, fleet_layout=None, node_ips=None, *, control_pla
     # 원본 무결성 목록에 캐시 파일이 포함된 사본도 있으므로 목록 그대로 복사하고 바이트코드만 제외한다.
     shutil.copytree(source, product, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
     applied_overlays = list(OVERLAYS) + [rel for rel in OPTIONAL_OVERLAYS if rel in product_names]
+    cfg_rel = "application/config/control_plane_only.json"
+    # 복사한 심볼릭 링크가 가리키는 기존 운영 제품에는 쓰지 않는다.
+    write_targets = [*applied_overlays, "SHA256SUMS"]
+    if control_plane_only:
+        write_targets.append(cfg_rel)
+    try:
+        for rel in write_targets:
+            (product / rel).resolve().relative_to(product.resolve())
+    except (ValueError, RuntimeError, OSError) as error:
+        shutil.rmtree(partial)
+        raise ValueError(f"설치 폴더를 벗어나거나 해석할 수 없는 쓰기 경로: {rel}") from error
     for rel in applied_overlays:
         shutil.copy2(HERE / "overlay" / rel, product / rel)
+    runtime_manifest = partial / "RUNTIME_PY_SHA256SUMS"
+    shutil.copyfile(HERE / runtime_manifest.name, runtime_manifest)
+    try:
+        runtime_count = verify_runtime_python(product / "application", runtime_manifest)
+    except (ValueError, OSError):
+        shutil.rmtree(partial)
+        raise
     # 제어 평면 전용 etcd + 미니PC 직송 저장 모드를 켤 때는 설정 파일을 생성하고 무결성 목록에도 함께 봉인한다.
     if control_plane_only:
-        cfg_rel = "application/config/control_plane_only.json"
         cfg_path = product / cfg_rel
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         cfg_path.write_text(
@@ -157,6 +211,8 @@ def install(node, source, dest, fleet_layout=None, node_ips=None, *, control_pla
         "source_product": str(source),
         "judge_sha256": overlay_hashes[JUDGE],
         "overlays_sha256": overlay_hashes,
+        "runtime_python_files": runtime_count,
+        "runtime_python_manifest_sha256": sha256(dest / runtime_manifest.name),
         "check_returncode": check.returncode,
         "check": json.loads(check.stdout.strip().splitlines()[-1]) if check.returncode == 0 else None,
         "check_stderr_tail": check.stderr[-2000:],

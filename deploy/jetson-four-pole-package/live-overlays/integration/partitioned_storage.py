@@ -559,7 +559,15 @@ class PartitionedStore:
                 assignments={**state['assignments'], **extra_assignments},
                 results=subset,
             )
-            planned, response = plan_runtime(projected, operation, identity, payload,
+            runtime_payload = payload
+            if operation == 'activate' and 'drain_assignment_id' in payload:
+                runtime_payload = dict(payload)
+                source_id = _uuid(runtime_payload.pop('drain_assignment_id'))
+                candidate = state['assignments'].get(identity)
+                if (not candidate or candidate['expected_id'] != source_id
+                        or state['cameras'][candidate['camera_id']]['active_id'] != source_id):
+                    raise RegistryError(409, 'source_execution_changed')
+            planned, response = plan_runtime(projected, operation, identity, runtime_payload,
                                              self.registry, clock=self.clock,
                                              started_at=control['started_at'])
             for aid, arch_row in extra_assignments.items():
@@ -631,7 +639,22 @@ class PartitionedStore:
         writes[request_key] = (dict(command_sha256=hashlib.sha256(_encode(signature).encode()).hexdigest(),
                                    response=response) if operation == 'receive'
                                else dict(command=signature, response=response))
-        committed = self._commit(versions, writes)
+        if operation == 'activate' and 'drain_assignment_id' in payload:
+            from src.services.edge_result_context import guard_failback_capture
+
+            source = state['assignments'][source_id]
+            # DB 위치는 실행기 설정에서만 가져온다. 영수증 대기 중에는 기존 담당이 계속 접수한다.
+            committed = None
+            with guard_failback_capture(self.failback_source_root, source, durable=True,
+                                        committed=lambda: committed is not None) as last:
+                activated = self.clock()
+                response['activated_at'] = activated
+                writes['control']['state']['assignments'][identity]['activated_at'] = activated
+                writes[request_key]['source_close'] = dict(assignment_id=source_id, session_id=source['session_id'],
+                                                          last_sequence=last)
+                committed = self._commit(versions, writes)
+        else:
+            committed = self._commit(versions, writes)
         if committed is None:
             return dict(status='CONFLICT', current_execution='UNKNOWN')
         return dict(status='RECORDED', response=response, revision=committed,
