@@ -74,7 +74,7 @@ def _webrtc_path(value: object) -> str | None:
 def _validate_camera_entry(entry: object) -> dict[str, str | None]:
     if not isinstance(entry, dict):
         raise ValueError("camera entry must be object")
-    allowed = {"camera_id", "name", "origin_node", "webrtc_path", "grid_webrtc_path"}
+    allowed = {"camera_id", "name", "origin_node", "webrtc_path", "grid_webrtc_path", "raw_webrtc_path"}
     if not {"camera_id", "name"}.issubset(entry) or not set(entry).issubset(allowed):
         raise ValueError("invalid camera configuration keys")
     camera_id = identifier(entry["camera_id"])
@@ -96,6 +96,12 @@ def _validate_camera_entry(entry: object) -> dict[str, str | None]:
         if result["webrtc_path"] is None:
             raise ValueError("grid path requires a live camera")
         result["grid_webrtc_path"] = grid_path
+    raw_path = _webrtc_path(entry.get("raw_webrtc_path"))
+    if raw_path is not None:
+        # 현장 원본 전환은 같은 카메라의 전용 경로에만 허용한다.
+        if not result["webrtc_path"] or raw_path != f"/webrtc/{camera_id}_raw/" or raw_path == result["webrtc_path"]:
+            raise ValueError("same-camera raw WebRTC path required")
+        result["raw_webrtc_path"] = raw_path
     return result
 
 

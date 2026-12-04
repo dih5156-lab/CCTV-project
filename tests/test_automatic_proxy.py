@@ -51,8 +51,12 @@ class ProxyTests(unittest.TestCase):
         body = b"".join(self.app(env, lambda status, headers: captured.append((int(status.split()[0]), dict(headers)))))
         return captured[0][0], json.loads(body)
 
-    def test_reader_cannot_control_and_operator_cannot_read_archive(self):
-        self.assertEqual(self.request(token="r" * 32)[0], 401)
+    def test_reader_can_read_state_but_cannot_control_and_operator_cannot_read_archive(self):
+        # 운영 관제에서는 조회 계정으로 상태를 보되 모드 변경은 운영자에게만 허용한다.
+        self.assertEqual(self.request(token="r" * 32)[0], 200)
+        self.https.assert_called_once()
+        self.https.reset_mock()
+        self.assertEqual(self.request("POST", token="r" * 32, data={})[0], 401)
         self.assertEqual(self.request(PATH_INFO=api.PREFIX)[0], 401)
         self.https.assert_not_called()
 

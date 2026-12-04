@@ -29,7 +29,12 @@ const MODEL_SWITCH_DEFS = [
   { key: "use_face", label: "얼굴인식 (작업중)", wip: true },
   { key: "use_appearance", label: "외형분석 (작업중)", wip: true },
 ];
-const WIP_MODEL_KEYS = new Set(MODEL_SWITCH_DEFS.filter((m) => m.wip).map((m) => m.key));
+function verifiedModelFlags(body) {
+  // 카메라 설정 API는 전체 플래그를 덮어쓴다. 모든 모델을 확인한 응답에서만 변경을 허용한다.
+  if (body?.managed_by === "orchestration") return null;
+  const flags = body?.model_settings;
+  return MODEL_SWITCH_DEFS.every(({key}) => typeof flags?.[key] === "boolean") ? flags : undefined;
+}
 
 export function mountEdgeConsole(doc = document, win = globalThis) {
   const mainEl = doc.querySelector(".main");
@@ -54,10 +59,6 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     <label for="unified-reader-token">통합 인증
       <input id="unified-reader-token" data-unified-token-input type="password" autocomplete="off" spellcheck="false" placeholder="조회 토큰 1회 입력 (전체 탭·보관함·시스템 자동 연결)">
     </label>
-    <details>
-      <summary>운영자 토큰(자동모드 변경용)</summary>
-      <input id="unified-operator-token" data-unified-operator-input type="password" autocomplete="off" spellcheck="false" placeholder="선택 입력">
-    </details>
     <button type="submit" class="primary" data-unified-connect>통합 연결</button>
     <button type="button" data-unified-disconnect hidden>연결 해제</button>
     <span class="badge warn" data-unified-status aria-live="polite">미연결 — 토큰을 한 번 입력하면 라이브·보관함·시스템이 모두 자동 연결됩니다</span>
@@ -79,7 +80,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     </div>
     <div class="live-alert-actions">
       <button type="button" class="primary" data-alert-open hidden>상세 확인</button>
-      <button type="button" data-alert-dismiss hidden>확인</button>
+      <button type="button" data-alert-dismiss hidden>이 경고 확인</button>
       <button type="button" data-alert-sound aria-pressed="true">알림음 켜짐</button>
     </div>
   `;
@@ -92,51 +93,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     mainEl.prepend(bar);
   }
 
-  // 2. 라이브 화면 상단 실시간 AI 모델 ON/OFF 토글 스위치 바 (엣지 게이트웨이 활성 시)
-  const liveBody = doc.querySelector("#tab-live .live-stage > .panel-body");
-  const cameraPreviewEl = doc.getElementById("camera-preview");
-  let modelBar = null;
-  let modelChannelSelect = null;
-  let modelStatusBadge = null;
-  const modelButtons = new Map();
-  let currentModelFlags = {
-    use_helmet: true,
-    use_pose: true,
-    use_person: true,
-    use_face: false,
-    use_appearance: false,
-  };
-  let modelManaged = false;
-
-  if (edgeEnabled && liveBody && cameraPreviewEl) {
-    modelBar = doc.createElement("div");
-    modelBar.id = "live-model-bar";
-    modelBar.className = "live-model-bar";
-    modelBar.innerHTML = `
-      <strong style="font-size:12px">실시간 AI 모델 ON/OFF</strong>
-      <select data-live-model-camera aria-label="모델 제어 대상 채널">
-        <option value="__all__" selected>전체 채널 일괄 제어</option>
-      </select>
-      ${MODEL_SWITCH_DEFS.map(
-        (m) => `
-        <button type="button" class="pill-switch${m.wip ? " wip" : ""}" role="switch" aria-checked="false"${m.wip ? ' data-wip="true" aria-disabled="true" title="개발 작업중"' : ""} data-live-model-key="${m.key}" disabled>
-          <span class="pill-switch-dot" aria-hidden="true"></span>
-          <span>${m.label}</span>
-        </button>`
-      ).join("")}
-      <span class="badge" data-live-model-status>인증 후 활성화</span>
-    `;
-    liveBody.insertBefore(modelBar, cameraPreviewEl);
-    modelChannelSelect = modelBar.querySelector("[data-live-model-camera]");
-    modelStatusBadge = modelBar.querySelector("[data-live-model-status]");
-    for (const def of MODEL_SWITCH_DEFS) {
-      const btn = modelBar.querySelector(`[data-live-model-key="${def.key}"]`);
-      if (btn) modelButtons.set(def.key, btn);
-    }
-  }
-
   const tokenInput = bar.querySelector("[data-unified-token-input]");
-  const operatorInput = bar.querySelector("[data-unified-operator-input]");
   const connectBtn = bar.querySelector("[data-unified-connect]");
   const disconnectBtn = bar.querySelector("[data-unified-disconnect]");
   const statusEl = bar.querySelector("[data-unified-status]");
@@ -147,12 +104,15 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   let alertPollTimer = null;
   let archiveSynced = false;
   let latestSummary = null;
+  let summaryRequest = 0;
+  let summaryApplied = 0;
+  let connectionRevision = 0;
   let latestStorageHealth = null;
   let hourlyMode = "all";
   let alertInitialized = false;
   const seenAlertIds = new Set();
-  let activeAlertRecord = null;
-  let unreadAlertCount = 0;
+  // 현재 경고는 확인할 때까지 고정하고, 폴링으로 새로 온 경고는 뒤에 이어 붙인다.
+  const unreadAlerts = new Map();
   let soundEnabled = true;
 
   const alertBadgeEl = alertBanner.querySelector("[data-alert-badge]");
@@ -174,24 +134,6 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     return Array.from(ids);
   }
 
-  function syncModelChannelOptions() {
-    if (!modelChannelSelect) return;
-    const prev = modelChannelSelect.value || "__all__";
-    const opts = [doc.createElement("option")];
-    opts[0].value = "__all__";
-    opts[0].textContent = `전체 ${overviewCameras.length || ""}채널 일괄 제어`;
-    for (const cam of overviewCameras) {
-      const id = cam.camera_id || cam.id;
-      if (!id) continue;
-      const opt = doc.createElement("option");
-      opt.value = id;
-      opt.textContent = cam.name ? `${cam.name} (${id})` : id;
-      opts.push(opt);
-    }
-    modelChannelSelect.replaceChildren(...opts);
-    if (opts.some((o) => o.value === prev)) modelChannelSelect.value = prev;
-  }
-
   function syncArchiveCameras() {
     if (!archiveFrame?.contentWindow || !win.location?.origin) return;
     const cameras = getKnownCameraIds();
@@ -210,6 +152,9 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     if (archiveFrame?.contentWindow && win.location?.origin) {
       try {
         archiveFrame.contentWindow.postMessage({ type: "open-record", record_id: recordId }, win.location.origin);
+        // 같은 기록을 다른 화면에서 먼저 확인했더라도 다음 폴링에서 다시 울리지 않게 한다.
+        seenAlertIds.add(recordId);
+        if (unreadAlerts.delete(recordId)) renderAlertBanner();
       } catch {
         // iframe 로드 지연 시 무시
       }
@@ -243,17 +188,15 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   }
 
   function renderAlertBanner() {
-    if (!activeToken) {
-      alertBanner.hidden = true;
-      return;
-    }
-    alertBanner.hidden = false;
+    alertBanner.hidden = !activeToken;
+    const activeAlertRecord = unreadAlerts.values().next().value;
     if (activeAlertRecord) {
+      alertBanner.dataset.recordId = activeAlertRecord.record_id;
       const meta = ARCHIVE_EVENT_META[activeAlertRecord.event_type] || { label: activeAlertRecord.event_type, tone: "warn" };
       alertBanner.dataset.alertActive = "true";
       alertBanner.dataset.alertTone = meta.tone === "bad" ? "bad" : "warn";
       alertBadgeEl.className = `badge ${meta.tone}`;
-      alertBadgeEl.textContent = unreadAlertCount > 1 ? `${meta.label} +${unreadAlertCount - 1}` : meta.label;
+      alertBadgeEl.textContent = unreadAlerts.size > 1 ? `${meta.label} +${unreadAlerts.size - 1}` : meta.label;
       alertTextEl.textContent = `[긴급 알림] ${activeAlertRecord.camera_id}에서 ${meta.label} 사건이 감지되었습니다.`;
       alertMetaEl.textContent = hooks.fmtTime ? hooks.fmtTime(activeAlertRecord.stored_at) : (activeAlertRecord.stored_at || "");
       alertOpenBtn.hidden = false;
@@ -261,11 +204,12 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     } else {
       alertBanner.dataset.alertActive = "false";
       delete alertBanner.dataset.alertTone;
+      delete alertBanner.dataset.recordId;
       const todayCrit = Number(latestSummary?.today_critical || 0);
       alertBadgeEl.className = todayCrit > 0 ? "badge warn" : "badge good";
       alertBadgeEl.textContent = todayCrit > 0 ? `오늘 위험 ${todayCrit}건` : "위험 감시 정상";
       alertTextEl.textContent = todayCrit > 0
-        ? "신규 위험 경보는 모두 확인했습니다. 보관 사건 탭에서 이전 기록을 조회할 수 있습니다."
+        ? "현재 확인할 신규 위험 경보가 없습니다. 이전 기록은 보관 사건에서 확인할 수 있습니다."
         : "실시간 낙상·안전모 미착용 위험 사건을 감시하고 있습니다.";
       alertMetaEl.textContent = latestSummary?.latest_stored_at
         ? `최근 보관 ${hooks.fmtTime ? hooks.fmtTime(latestSummary.latest_stored_at) : latestSummary.latest_stored_at}`
@@ -281,129 +225,15 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     alertSoundBtn.textContent = soundEnabled ? "알림음 켜짐" : "알림음 음소거";
   });
   alertOpenBtn?.addEventListener("click", () => {
-    const targetId = activeAlertRecord?.record_id;
-    activeAlertRecord = null;
-    unreadAlertCount = 0;
-    renderAlertBanner();
-    if (targetId) jumpToArchiveRecord(targetId);
+    jumpToArchiveRecord(alertBanner.dataset.recordId);
   });
   alertDismissBtn?.addEventListener("click", () => {
-    activeAlertRecord = null;
-    unreadAlertCount = 0;
-    renderAlertBanner();
+    if (unreadAlerts.delete(alertBanner.dataset.recordId)) renderAlertBanner();
   });
 
   function setStatus(tone, text) {
     statusEl.className = `badge ${tone}`;
     statusEl.textContent = text;
-  }
-
-  function renderModelSwitches() {
-    for (const [key, btn] of modelButtons.entries()) {
-      // 개발 작업중(얼굴인식·외형분석) 모델은 항상 비활성으로 표시하고 클릭을 막는다.
-      if (WIP_MODEL_KEYS.has(key)) {
-        btn.setAttribute("aria-checked", "false");
-        btn.setAttribute("aria-disabled", "true");
-        btn.disabled = true;
-        continue;
-      }
-      const on = Boolean(currentModelFlags[key]) && modelManaged;
-      btn.setAttribute("aria-checked", on ? "true" : "false");
-      btn.disabled = !activeToken || !modelManaged;
-    }
-  }
-
-  async function loadLiveModelSettings() {
-    if (!edgeEnabled || !activeToken || !modelChannelSelect || !modelStatusBadge) return;
-    const known = getKnownCameraIds();
-    const rawSelection = modelChannelSelect.value || "__all__";
-    const camId = rawSelection === "__all__" ? (known[0] || "") : rawSelection;
-    if (!camId) {
-      modelManaged = false;
-      renderModelSwitches();
-      modelStatusBadge.className = "badge";
-      modelStatusBadge.textContent = "연결된 카메라 없음";
-      return;
-    }
-    modelStatusBadge.className = "badge blue";
-    modelStatusBadge.textContent = "모델 상태 확인 중...";
-    try {
-      const resp = await fetch(`/model-api/cameras/${encodeURIComponent(camId)}/models`, {
-        headers: { Authorization: `Bearer ${activeToken}` },
-        cache: "no-store",
-      });
-      if (!resp.ok) throw new Error(String(resp.status));
-      const body = await resp.json();
-      if (body.managed_by === "orchestration") {
-        modelManaged = false;
-        renderModelSwitches();
-        modelStatusBadge.className = "badge warn";
-        modelStatusBadge.textContent = "현재 원본 스트림 전용 (AI 엔진 미배정 채널)";
-        return;
-      }
-      currentModelFlags = { ...currentModelFlags, ...(body.model_settings || {}) };
-      modelManaged = true;
-      renderModelSwitches();
-      modelStatusBadge.className = "badge good";
-      modelStatusBadge.textContent = rawSelection === "__all__"
-        ? `${known.length}채널 AI 탐지 활성 (클릭 시 전체 채널 즉시 ON/OFF)`
-        : "실시간 AI 탐지 활성 (클릭 시 즉시 ON/OFF)";
-    } catch {
-      modelManaged = false;
-      renderModelSwitches();
-      modelStatusBadge.className = "badge bad";
-      modelStatusBadge.textContent = "모델 API 연결 확인 필요";
-    }
-  }
-
-  async function toggleLiveModelFlag(flagKey) {
-    if (!edgeEnabled || WIP_MODEL_KEYS.has(flagKey)) return;
-    if (!activeToken || !modelManaged || !modelChannelSelect || !modelStatusBadge) return;
-    const known = getKnownCameraIds();
-    const rawSelection = modelChannelSelect.value || "__all__";
-    const targetIds = rawSelection === "__all__" ? known : [rawSelection];
-    if (!targetIds.length) return;
-    const nextFlags = {
-      ...currentModelFlags,
-      [flagKey]: !currentModelFlags[flagKey],
-      use_face: false,
-      use_appearance: false,
-    };
-    for (const btn of modelButtons.values()) btn.disabled = true;
-    modelStatusBadge.className = "badge blue";
-    modelStatusBadge.textContent = "모델 설정 반영 중...";
-    try {
-      const results = await Promise.all(
-        targetIds.map(async (camId) => {
-          const resp = await fetch(`/model-api/cameras/${encodeURIComponent(camId)}/models`, {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${activeToken}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(nextFlags),
-          });
-          if (!resp.ok) throw new Error(String(resp.status));
-          return resp.json();
-        })
-      );
-      const firstBody = results[0] || {};
-      currentModelFlags = { ...nextFlags, ...(firstBody.model_settings || {}) };
-      renderModelSwitches();
-      if (results.some((r) => r && r.pipeline_restarting)) {
-        modelStatusBadge.className = "badge warn";
-        modelStatusBadge.textContent = "새 모델 활성화로 파이프라인 재시작 중 (~25초)";
-      } else {
-        modelStatusBadge.className = "badge good";
-        modelStatusBadge.textContent = targetIds.length > 1
-          ? "전체 4채널 라이브 화면에 즉시 반영됨"
-          : "라이브 화면에 즉시 반영됨";
-      }
-    } catch {
-      renderModelSwitches();
-      modelStatusBadge.className = "badge bad";
-      modelStatusBadge.textContent = "모델 설정 변경 실패";
-    }
   }
 
   // 2-b. 개요 탭 연결 카메라 현황(읽기 전용 요약) + 좌측 4채널별 실시간 이벤트 스택 + 전용 설정 탭
@@ -430,7 +260,9 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   }
   let overviewCameras = [];
   let hardwareSpecs = {};
-  let cameraModelMap = new Map();
+  const cameraModelMap = new Map();
+  const modelWrites = new Map();
+  let settingsRequest = 0;
   let cameraOnlineMap = new Map();
 
 
@@ -457,7 +289,6 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     }
     if (added) {
       overviewCameras.sort((a, b) => String(a.camera_id || a.id || "").localeCompare(String(b.camera_id || b.id || "")));
-      syncModelChannelOptions();
       syncArchiveCameras();
     }
     return added;
@@ -526,7 +357,8 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       nameEl.textContent = cam.name || camId;
       const locEl = doc.createElement("span");
       locEl.className = "camera-title-location";
-      locEl.textContent = cam.location || "상세 위치 미설정";
+      locEl.textContent = cam.location || "";
+      locEl.hidden = !cam.location;
       titleBox.append(nameEl, locEl);
 
       card.dataset.flowCamera = String(camId);
@@ -541,7 +373,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     hooks.renderCameraInflows?.();
   }
 
-  // 전용 설정 탭: 카메라별 이름(16px)·상세위치(12px)·제원값(IP/해상도/FPS/메모) 및 개별 AI 모델 스위치 관리
+  // 카메라 제원 저장과 채널별 모델의 즉시 반영은 서로 독립적으로 처리한다.
   function renderSettingsCameras() {
     if (!settingsCamGrid) return;
     settingsCamGrid.replaceChildren?.();
@@ -568,7 +400,8 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       namePreview.textContent = cam.name || camId;
       const locPreview = doc.createElement("span");
       locPreview.className = "camera-title-location";
-      locPreview.textContent = cam.location || "상세 위치 미설정 (예: 야탑교 1번 스마트폴)";
+      locPreview.textContent = cam.location || "";
+      locPreview.hidden = !cam.location;
       titleBox.append(namePreview, locPreview);
       const idBadge = doc.createElement("span");
       idBadge.className = "badge good";
@@ -582,6 +415,9 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         const wrap = doc.createElement("div");
         wrap.className = full ? "field full" : "field";
         const lbl = doc.createElement("label");
+        // 같은 항목이 여러 카드에 반복되므로 장비별로 라벨과 입력칸을 연결한다.
+        inputEl.id = `settings:camera:${encodeURIComponent(camId)}:${encodeURIComponent(labelText)}`;
+        lbl.htmlFor = inputEl.id;
         lbl.textContent = labelText;
         wrap.append(lbl, inputEl);
         return wrap;
@@ -597,7 +433,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       locInput.type = "text";
       locInput.maxLength = 96;
       locInput.value = cam.location || "";
-      locInput.placeholder = "예: 현장 1번 스마트폴";
+      locInput.setAttribute("aria-describedby", "camera-location-help");
 
       const ipInput = doc.createElement("input");
       ipInput.type = "text";
@@ -639,8 +475,8 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       foot.append(saveStatus, saveBtn);
 
       form.append(
-        mkField("카메라 이름 (16px)", nameInput),
-        mkField("상세 위치 (12px)", locInput),
+        mkField("카메라 이름", nameInput),
+        mkField("상세 위치", locInput),
         mkField("카메라 IP / 스트림", ipInput),
         mkField("해상도", resSelect),
         mkField("목표 FPS", fpsInput),
@@ -675,7 +511,8 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
           if (!resp.ok) throw new Error(String(resp.status));
           Object.assign(cam, payload);
           namePreview.textContent = payload.name;
-          locPreview.textContent = payload.location || "상세 위치 미설정 (예: 야탑교 1번 스마트폴)";
+          locPreview.textContent = payload.location;
+          locPreview.hidden = !payload.location;
           saveStatus.className = "badge good";
           saveStatus.textContent = "저장 완료";
           renderOverviewCameras();
@@ -692,60 +529,91 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       if (edgeEnabled) {
         const modelRow = doc.createElement("div");
         modelRow.className = "settings-model-row";
-        const flags = cameraModelMap.get(camId) || { ...currentModelFlags };
-        for (const def of MODEL_SWITCH_DEFS) {
-          const btn = doc.createElement("button");
-          btn.type = "button";
-          btn.className = `pill-switch${def.wip ? " wip" : ""}`;
-          btn.setAttribute("role", "switch");
-          const checked = !def.wip && Boolean(flags[def.key]);
-          btn.setAttribute("aria-checked", checked ? "true" : "false");
-          if (def.wip) {
-            btn.setAttribute("aria-disabled", "true");
-            btn.disabled = true;
-            btn.title = "개발 작업중";
-          } else {
-            btn.disabled = !activeToken;
-            btn.addEventListener("click", async () => {
-              if (!activeToken) return;
-              const cur = cameraModelMap.get(camId) || { ...currentModelFlags };
-              const next = { ...cur, [def.key]: !cur[def.key], use_face: false, use_appearance: false };
-              btn.disabled = true;
-              try {
-                const resp = await fetch(`/model-api/cameras/${encodeURIComponent(camId)}/models`, {
-                  method: "POST",
-                  headers: { Authorization: `Bearer ${activeToken}`, "Content-Type": "application/json" },
-                  body: JSON.stringify(next),
-                });
-                if (!resp.ok) throw new Error(String(resp.status));
-                const body = await resp.json();
-                const updated = { ...next, ...(body.model_settings || {}) };
-                cameraModelMap.set(camId, updated);
-                btn.setAttribute("aria-checked", updated[def.key] ? "true" : "false");
-                saveStatus.className = "badge good";
-                saveStatus.textContent = `${def.label} ${updated[def.key] ? "ON" : "OFF"} 반영`;
-                loadLiveModelSettings();
-              } catch {
-                saveStatus.className = "badge bad";
-                saveStatus.textContent = "모델 변경 실패";
-              } finally {
-                btn.disabled = false;
-              }
-            });
-          }
-          const dot = doc.createElement("span");
-          dot.className = "pill-switch-dot";
-          dot.setAttribute("aria-hidden", "true");
-          const labelSpan = doc.createElement("span");
-          labelSpan.textContent = def.label;
-          btn.append(dot, labelSpan);
-          modelRow.append(btn);
-        }
+        renderCameraModels(modelRow, camId);
         card.append(head, form, modelRow);
       } else {
         card.append(head, form);
       }
       settingsCamGrid.append?.(card);
+    }
+  }
+
+  function renderCameraModels(row, cameraId, message = "") {
+    row.replaceChildren();
+    const heading = doc.createElement("strong");
+    heading.className = "settings-model-title";
+    heading.textContent = "탐지 모델";
+    row.append(heading);
+    const flags = cameraModelMap.get(cameraId);
+    if (flags) {
+      for (const def of MODEL_SWITCH_DEFS) {
+        const button = doc.createElement("button");
+        button.type = "button";
+        button.className = def.wip ? "pill-switch wip" : "pill-switch";
+        button.setAttribute("role", "switch");
+        button.setAttribute("aria-checked", String(flags[def.key]));
+        button.disabled = def.wip || modelWrites.has(cameraId) || !activeToken;
+        if (!def.wip) button.addEventListener("click", () => saveCameraModel(cameraId, def.key, !flags[def.key]));
+        const dot = doc.createElement("span");
+        dot.className = "pill-switch-dot";
+        dot.setAttribute("aria-hidden", "true");
+        const label = doc.createElement("span");
+        label.textContent = def.label;
+        button.append(dot, label);
+        row.append(button);
+      }
+    }
+    const status = doc.createElement("span");
+    status.className = "settings-model-status";
+    status.setAttribute("role", "status");
+    status.textContent = message || (flags === null ? "오케스트레이션에서 관리" : !flags ? "모델 상태 미확인" : "");
+    if (status.textContent) row.append(status);
+  }
+
+  async function saveCameraModel(cameraId, key, enabled) {
+    if (!activeToken || modelWrites.has(cameraId) || !cameraModelMap.get(cameraId)) return;
+    const revision = connectionRevision;
+    const token = activeToken;
+    const path = `/model-api/cameras/${encodeURIComponent(cameraId)}/models`;
+    const auth = { Authorization: `Bearer ${token}` };
+    const repaint = message => {
+      const card = Array.from(settingsCamGrid.querySelectorAll("[data-settings-camera]"))
+        .find(el => el.dataset.settingsCamera === cameraId);
+      if (card) renderCameraModels(card.querySelector(".settings-model-row"), cameraId, message);
+    };
+    const write = Symbol();
+    modelWrites.set(cameraId, write);
+    repaint("변경 중…");
+    let message;
+    try {
+      // 다른 모델의 최근 변경을 보존하고 이 카메라에서 선택한 플래그만 바꾼다.
+      const read = await fetch(path, {headers:auth, cache:"no-store", mode:"same-origin", redirect:"error"});
+      if (!read.ok) throw new Error();
+      const current = verifiedModelFlags(await read.json());
+      if (revision !== connectionRevision) return;
+      if (!current) {
+        cameraModelMap.set(cameraId, current);
+        return;
+      }
+      const response = await fetch(path, {method:"POST", headers:{...auth, "Content-Type":"application/json"},
+        mode:"same-origin", redirect:"error", body:JSON.stringify({...current, [key]:enabled})});
+      if (!response.ok) throw new Error();
+      const body = await response.json();
+      if (revision !== connectionRevision) return;
+      const applied = verifiedModelFlags(body);
+      if (!applied || applied[key] !== enabled) throw new Error();
+      cameraModelMap.set(cameraId, applied);
+      message = body.pipeline_restarting ? "설정 반영 · 파이프라인 재시작 중" : "모델 설정 반영";
+    } catch {
+      if (revision === connectionRevision) {
+        cameraModelMap.delete(cameraId);
+        message = "모델 상태 확인 실패 · 새로고침해 주세요.";
+      }
+    } finally {
+      if (modelWrites.get(cameraId) === write) {
+        modelWrites.delete(cameraId);
+        if (activeToken) repaint(message);
+      }
     }
   }
 
@@ -765,7 +633,6 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     } catch {
       overviewCameras = [];
     }
-    syncModelChannelOptions();
     syncArchiveCameras();
     renderOverviewCameras();
   }
@@ -817,6 +684,9 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         const wrap = doc.createElement("div");
         wrap.className = full ? "field full" : "field";
         const lbl = doc.createElement("label");
+        // 같은 항목이 여러 카드에 반복되므로 장비별로 라벨과 입력칸을 연결한다.
+        inputEl.id = `settings:device:${encodeURIComponent(item.device_id)}:${encodeURIComponent(labelText)}`;
+        lbl.htmlFor = inputEl.id;
         lbl.textContent = labelText;
         wrap.append(lbl, inputEl);
         return wrap;
@@ -1510,15 +1380,36 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
 
   async function loadArchiveSummary({ checkAlerts = true } = {}) {
     if (!activeToken) return null;
+    // 수동 갱신과 5초 폴링이 겹쳐도 이전 응답이 새 집계나 새 인증 세션을 덮지 않게 한다.
+    const token = activeToken;
+    const requestId = ++summaryRequest;
+    const isCurrent = () => token === activeToken && requestId > summaryApplied;
+    let body;
     try {
       const resp = await fetch("/api/v1/archive/summary", {
-        headers: { Authorization: `Bearer ${activeToken}` },
-        cache: "no-store",
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store", mode: "same-origin", redirect: "error",
       });
-      if (!resp.ok) return null;
-      const body = await resp.json();
-      if (!body || body.success !== true) return null;
-      latestSummary = body;
+      if (!isCurrent()) return null;
+      if (resp.status === 401 || resp.status === 403) {
+        hooks.archiveAuthFailed();
+        return null;
+      }
+      if (!resp.ok) throw new Error();
+      body = await resp.json();
+      if (!isCurrent()) return null;
+      if (body?.success !== true) throw new Error();
+    } catch {
+      if (isCurrent()) {
+        summaryApplied = requestId;
+        hooks.setArchiveInflow?.(null);
+      }
+      return null;
+    }
+    summaryApplied = requestId;
+    latestSummary = body;
+    hooks.setArchiveInflow?.(body.recent_inflow);
+    try {
       if (checkAlerts && Array.isArray(body.recent_alerts)) {
         if (!alertInitialized) {
           for (const item of body.recent_alerts) {
@@ -1528,9 +1419,10 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         } else {
           const fresh = body.recent_alerts.filter((item) => item?.record_id && !seenAlertIds.has(item.record_id));
           if (fresh.length) {
-            for (const item of fresh) seenAlertIds.add(item.record_id);
-            activeAlertRecord = fresh[0];
-            unreadAlertCount += fresh.length;
+            for (const item of fresh) {
+              seenAlertIds.add(item.record_id);
+              unreadAlerts.set(item.record_id, item);
+            }
             playAlertChime(fresh.some((item) => item.event_type === "fall_detected"));
           }
         }
@@ -1580,23 +1472,35 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
 
   async function loadSettingsCameras() {
     if (!activeToken || !settingsCamGrid) return;
+    const revision = connectionRevision;
+    const request = ++settingsRequest;
     await Promise.allSettled([loadSettingsHardware(), loadOverviewCameras()]);
+    if (request !== settingsRequest || revision !== connectionRevision) return;
     if (edgeEnabled) {
       await Promise.allSettled(
         overviewCameras.map(async (cam) => {
           const camId = cam.camera_id || cam.id;
-          if (!camId) return;
-          const resp = await fetch(`/model-api/cameras/${encodeURIComponent(camId)}/models`, {
-            headers: { Authorization: `Bearer ${activeToken}` },
-            cache: "no-store",
-          });
-          if (!resp.ok) return;
-          const body = await resp.json();
-          if (body.model_settings) cameraModelMap.set(camId, body.model_settings);
+          if (!camId || modelWrites.has(camId)) return;
+          const previous = cameraModelMap.get(camId);
+          let flags;
+          try {
+            const resp = await fetch(`/model-api/cameras/${encodeURIComponent(camId)}/models`, {
+              headers: { Authorization: `Bearer ${activeToken}` },
+              cache: "no-store", mode: "same-origin", redirect: "error",
+            });
+            if (resp.ok) flags = verifiedModelFlags(await resp.json());
+          } catch {
+            // 조회 실패는 모델 OFF가 아닌 미확인으로 표시한다.
+          }
+          // 갱신 중에도 기존 버튼은 동작하고, 늦은 조회는 그 사이 저장한 설정을 덮지 않는다.
+          if (request === settingsRequest && revision === connectionRevision &&
+              !modelWrites.has(camId) && cameraModelMap.get(camId) === previous) {
+            cameraModelMap.set(camId, flags);
+          }
         })
       );
     }
-    renderSettingsCameras();
+    if (request === settingsRequest && revision === connectionRevision) renderSettingsCameras();
   }
 
   const overviewNavBtn = doc.querySelector('#nav button[data-tab="overview"]');
@@ -1615,7 +1519,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       if (activeToken) {
         loadStorageHealth();
         if (!win.__cctvNodeController?.isConnected?.()) {
-          connectNodeModule(activeToken, "");
+          connectNodeModule(activeToken);
         }
       }
     });
@@ -1658,17 +1562,6 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   if (settingsRefreshBtn) {
     settingsRefreshBtn.addEventListener("click", () => {
       if (activeToken) loadSettingsCameras();
-    });
-  }
-
-  if (modelChannelSelect) {
-    modelChannelSelect.addEventListener("change", () => {
-      loadLiveModelSettings();
-    });
-  }
-  for (const [key, btn] of modelButtons.entries()) {
-    btn.addEventListener("click", () => {
-      toggleLiveModelFlag(key);
     });
   }
 
@@ -1744,7 +1637,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     }
   }
 
-  function connectNodeModule(token, operatorToken, retries = 25) {
+  function connectNodeModule(token, retries = 25) {
     // node-status.mjs 컨트롤러가 준비됐으면 직접 연결하고, 아직 로드 전이면 form 제출 후 컨트롤러 로드를 기다려 보강 연결한다.
     if (win.__cctvNodeController && typeof win.__cctvNodeController.connect === "function") {
       if (!win.__cctvNodeController.isConnected?.()) {
@@ -1762,44 +1655,35 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       }
       if (retries > 0) {
         setTimeout(() => {
-          if (activeToken === token) connectNodeModule(token, "", retries - 1);
+          if (activeToken === token) connectNodeModule(token, retries - 1);
         }, 80);
       }
     }
 
-    if (operatorToken) {
-      const opInput = doc.getElementById("automatic-operator-token");
-      const opConnect = doc.getElementById("automatic-connect");
-      if (opInput && opConnect) {
-        opInput.value = operatorToken;
-        opConnect.click();
-      }
-    }
   }
 
   function disconnectAll(reasonText = "연결 해제됨 — 메모리에서 인증 토큰을 비웠습니다") {
     activeToken = "";
-    modelManaged = false;
+    connectionRevision++;
+    summaryApplied = ++summaryRequest;
+    if (doc.body.dataset.automaticMode === "enabled") {
+      import('./automatic-console.mjs').then(mode => { if (!activeToken) mode.setReaderToken(''); });
+    }
     overviewCameras = [];
     cameraModelMap.clear();
+    modelWrites.clear();
     latestSummary = null;
     latestStorageHealth = null;
     hourlyMode = "all";
     alertInitialized = false;
     seenAlertIds.clear();
-    activeAlertRecord = null;
-    unreadAlertCount = 0;
+    unreadAlerts.clear();
     const flowEl = doc.getElementById("event-flow");
     if (flowEl) flowEl.textContent = "사건 조회 대기";
     renderAlertBanner();
     renderStorageHealth(null);
     renderOverviewCameras();
     renderSettingsCameras();
-    renderModelSwitches();
-    if (modelStatusBadge) {
-      modelStatusBadge.className = "badge";
-      modelStatusBadge.textContent = "인증 후 활성화";
-    }
     if (refreshTimer) {
       clearInterval(refreshTimer);
       refreshTimer = null;
@@ -1809,7 +1693,6 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       alertPollTimer = null;
     }
     tokenInput.value = "";
-    operatorInput.value = "";
     hooks.setToken("");
     hooks.clearAuthViews();
     doc.body.classList.remove("console-unified-connected");
@@ -1830,13 +1713,13 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
   async function connectAll(event) {
     if (event) event.preventDefault();
     const token = tokenInput.value.trim();
-    const operatorToken = operatorInput.value.trim();
     if (!token) {
       setStatus("bad", "조회 토큰을 입력하세요");
       tokenInput.focus();
       return;
     }
 
+    const revision = ++connectionRevision;
     connectBtn.disabled = true;
     setStatus("blue", edgeEnabled ? "인증 확인 및 전체 메뉴 자동 연결 중..." : "인증 확인 및 현장 단독 관제 연결 중...");
     try {
@@ -1849,6 +1732,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         headers: { Authorization: `Bearer ${token}` },
         cache: "no-store",
       });
+      if (revision !== connectionRevision) return;
       if (verifyResp.status === 401 || verifyResp.status === 403) {
         disconnectAll("인증 실패 (HTTP 401) — 조회 토큰을 확인하세요");
         setStatus("bad", "인증 실패 (HTTP 401) — 조회 토큰을 확인하세요");
@@ -1859,9 +1743,11 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         return;
       }
 
+      summaryApplied = ++summaryRequest;
+      cameraModelMap.clear();
+      modelWrites.clear();
       activeToken = token;
       tokenInput.value = "";
-      operatorInput.value = "";
       hooks.setToken(token);
       doc.body.classList.add("console-unified-connected");
       disconnectBtn.hidden = false;
@@ -1873,14 +1759,18 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       );
 
       if (doc.body.dataset.liveStreams === "enabled") connectLiveModule(token);
-      if (doc.body.dataset.nodeStatus === "enabled" || doc.body.dataset.automaticMode === "enabled") {
-        connectNodeModule(token, operatorToken);
+      if (doc.body.dataset.nodeStatus === "enabled") {
+        connectNodeModule(token);
+      }
+      if (doc.body.dataset.automaticMode === "enabled") {
+        const mode = await import('./automatic-console.mjs');
+        if (activeToken === token) mode.setReaderToken(token);
       }
       syncArchiveFrame(token);
       if (edgeEnabled) {
         await Promise.allSettled([
           hooks.refreshOverview({ silent: true }),
-          loadOverviewCameras().then(() => loadLiveModelSettings()),
+          loadOverviewCameras(),
           loadArchiveSummary({ checkAlerts: true }),
           loadStorageHealth(),
         ]);
@@ -1888,6 +1778,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         await refreshStandaloneData();
       }
 
+      if (revision !== connectionRevision) return;
       const activeNav = doc.querySelector("#nav button.active");
       if (edgeEnabled && activeNav && activeNav.dataset.tab && activeNav.dataset.tab !== "live" && activeNav.dataset.tab !== "archive") {
         hooks.switchTab(activeNav.dataset.tab);
@@ -1934,50 +1825,72 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
     aside.className = "live-event-log";
     aside.setAttribute("aria-label", "실시간 경고 기록");
     aside.innerHTML = `
-      <header><strong>경고 기록</strong><span class="badge" data-log-count>-</span></header>
-      <div class="log-filters">
+      <header><strong>경고 기록</strong><span class="badge" data-log-count>-</span>
+        <button type="button" data-log-toggle aria-expanded="false" aria-controls="live-log-filters live-log-list">전체 보기</button></header>
+      <ol data-log-preview aria-label="가장 최근 경고"><li class="log-empty">연결 후 최근 경고를 표시합니다.</li></ol>
+      <div id="live-log-filters" class="log-filters">
         <button type="button" data-log-filter="all" aria-pressed="true">전체</button>
         <button type="button" data-log-filter="위험" aria-pressed="false">위험</button>
         <button type="button" data-log-filter="주의" aria-pressed="false">주의</button>
         <button type="button" data-log-filter="일반" aria-pressed="false">일반</button>
         <button type="button" data-log-filter="미확인" aria-pressed="false">미확인</button>
       </div>
-      <ol data-log-list><li class="log-empty">연결 후 최근 사건을 표시합니다.</li></ol>
+      <ol id="live-log-list" data-log-list><li class="log-empty">연결 후 최근 사건을 표시합니다.</li></ol>
     `;
     layout.insertBefore(aside, layout.firstChild);
     logList = aside.querySelector("[data-log-list]");
     const countEl = aside.querySelector("[data-log-count]");
+    const preview = aside.querySelector("[data-log-preview]");
+    const toggle = aside.querySelector("[data-log-toggle]");
+    toggle.addEventListener("click", () => {
+      const open = aside.classList.toggle("log-expanded");
+      toggle.setAttribute("aria-expanded", String(open));
+      toggle.textContent = open ? "접기" : "전체 보기";
+    });
+    const makeRow = (it) => {
+      const li = doc.createElement("li");
+      li.title = it.recordId ? "클릭하여 보관 사건 상세 확인" : "클릭하여 이벤트 탭에서 상세 확인";
+      const badge = doc.createElement("span");
+      badge.className = `badge ${it.tone}`.trim();
+      badge.textContent = it.level;
+      const title = doc.createElement("button");
+      title.type = "button";
+      title.className = "log-record-link";
+      title.textContent = `${it.label} · ${it.camera}`;
+      const meta = doc.createElement("small");
+      meta.textContent = it.time;
+      li.append(badge, title, meta);
+      li.addEventListener("click", () => {
+        if (it.recordId) {
+          jumpToArchiveRecord(it.recordId);
+        } else {
+          hooks.switchTab?.("events");
+        }
+      });
+      return li;
+    };
     const renderLog = () => {
-      const rows = logItems.filter((it) => logFilter === "all" || it.level === logFilter);
-      countEl.textContent = `${rows.length}건`;
+      const rows = (logItems || []).filter((it) => logFilter === "all" || it.level === logFilter);
+      // 모바일 요약은 목록 필터와 무관하게 수신 순서상 마지막 위험·주의 기록을 유지한다.
+      const latestWarning = logItems?.find((it) => it.level === "위험" || it.level === "주의");
+      if (latestWarning) {
+        preview.replaceChildren(makeRow(latestWarning));
+      } else {
+        const empty = doc.createElement("li");
+        empty.className = "log-empty";
+        empty.textContent = !logItems ? "경고 기록 조회 실패" : activeToken ? "최근 조회 기록에 경고가 없습니다." : "연결 후 최근 경고를 표시합니다.";
+        preview.replaceChildren(empty);
+      }
+      countEl.textContent = logItems ? `${rows.length}건` : "미확인";
       logList.replaceChildren();
       if (!rows.length) {
         const li = doc.createElement("li");
         li.className = "log-empty";
-        li.textContent = activeToken ? "해당 단계 기록이 없습니다." : "연결 후 최근 사건을 표시합니다.";
+        li.textContent = !logItems ? "경고 기록을 불러오지 못했습니다." : activeToken ? "해당 단계 기록이 없습니다." : "연결 후 최근 사건을 표시합니다.";
         logList.append(li);
         return;
       }
-      for (const it of rows.slice(0, 60)) {
-        const li = doc.createElement("li");
-        li.title = it.recordId ? "클릭하여 보관 사건 상세 확인" : "클릭하여 이벤트 탭에서 상세 확인";
-        const badge = doc.createElement("span");
-        badge.className = `badge ${it.tone}`.trim();
-        badge.textContent = it.level;
-        const title = doc.createElement("span");
-        title.textContent = `${it.label} · ${it.camera}`;
-        const meta = doc.createElement("small");
-        meta.textContent = it.time;
-        li.append(badge, title, meta);
-        li.addEventListener("click", () => {
-          if (it.recordId) {
-            jumpToArchiveRecord(it.recordId);
-          } else {
-            hooks.switchTab?.("events");
-          }
-        });
-        logList.append(li);
-      }
+      for (const it of rows.slice(0, 60)) logList.append(makeRow(it));
     };
     aside.querySelectorAll("[data-log-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2019,7 +1932,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
           });
         }
       } catch {
-        logItems = [];
+        logItems = null;
       }
       renderLog();
     };
@@ -2059,10 +1972,10 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       bar.querySelector("details")?.removeAttribute("hidden");
       connectBtn.hidden = false;
     },
-    loadLiveModelSettings,
-    toggleLiveModelFlag,
     tryAutoSession,
   };
+  // 보관 요약과 상세 조회의 권한이 만료되면 열려 있는 목록과 메모리 인증을 함께 회수한다.
+  hooks.archiveAuthFailed = () => api.disconnectAll("보관 조회 인증이 만료되었습니다. 다시 연결해 주세요.");
   bar.removeEventListener?.("submit", connectAll);
   bar.addEventListener("submit", api.connectAll);
   disconnectBtn.removeEventListener?.("click", disconnectAll);

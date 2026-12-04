@@ -19,25 +19,36 @@ class Element {
     };
   }
   setAttribute(name, value) { this.attributes[name] = value; }
+  closest(selector) { assert.equal(selector, '.nav-group'); return this.group; }
   addEventListener(name, callback) { this.events[name] = callback; }
 }
 
 function setup(nodesEnabled = false, extraDataset = {}) {
   const elements = new Map([...html.matchAll(/id="([^"]+)"/g)].map(match => [match[1], new Element(match[1])]));
   const nav = [...html.matchAll(/data-tab="([^"]+)"/g)].map(match => new Element('', [], match[1]));
+  const group = new Element('test-nav');
+  group.dataset.group = 'test-nav';
+  group.querySelector = selector => { assert.equal(selector, 'summary'); return {textContent: '관제'}; };
+  nav.forEach(button => { button.group = group; });
   const tabs = [...elements.values()].filter(element => element.id.startsWith('tab-'));
   const forbidden = () => { throw Error('운영 요청·브라우저 저장·타이머 금지'); };
   const context = {
     document: {
       body: new Element('body', ['archive-only']),
       getElementById: id => { assert(elements.has(id), 'missing ID: ' + id); return elements.get(id); },
+      querySelector: selector => {
+        if (selector === '#nav button.active') return nav.find(el => el.classList.contains('active'));
+        throw Error('unexpected query: ' + selector);
+      },
       querySelectorAll: selector => {
+        if (selector === '#nav .nav-group') return [group];
         if (selector === '.tab') return tabs;
         if (selector === '#nav button' || selector === '.nav button') return nav;
         throw Error('unexpected query: ' + selector);
       },
     },
-    window: {}, fetch: forbidden, setInterval: forbidden, setTimeout: forbidden,
+    window: {history: {state: {}, replaceState(state) { this.state = state; }}},
+    fetch: forbidden, setInterval: forbidden, setTimeout: forbidden,
     localStorage: new Proxy({}, {get: forbidden}), sessionStorage: new Proxy({}, {get: forbidden}),
   };
   context.document.body.dataset.nodeStatus = nodesEnabled ? 'enabled' : undefined;
@@ -57,7 +68,7 @@ test('기존 화면의 보관 메뉴만 활성화하고 iframe에 비밀 없는 
   assert.equal(elements.get('archive-frame').src, '/archive');
   assert.equal(elements.get('page-title').textContent, '보관 사건');
   assert.equal(elements.get('side-status').textContent, '보관 조회 전용');
-  assert.match(elements.get('page-desc').textContent, /아직 연결하지/);
+  assert.match(elements.get('page-desc').textContent, /미니PC에 보관된 사건/);
   assert.deepEqual(tabs.filter(tab => tab.classList.contains('active')).map(tab => tab.id), ['tab-archive']);
   for (const button of nav) {
     assert.equal(button.disabled, button.dataset.tab !== 'archive');

@@ -227,17 +227,7 @@
       font-weight: 800;
       letter-spacing: 0;
     }
-    .brand-mark {
-      width: 34px;
-      height: 34px;
-      border-radius: var(--radius);
-      display: grid;
-      place-items: center;
-      background: var(--sidebar);
-      color: var(--video-text);
-      font-weight: 900;
-      box-shadow: inset 0 0 0 1px var(--overlay-2);
-    }
+
     .nav {
       display: grid;
       gap: var(--space-8);
@@ -481,10 +471,6 @@
       margin-bottom: var(--space-14);
     }
     .overview-focus .ops-summary,
-    .overview-focus .priority-event {
-      margin: 0;
-      min-height: 142px;
-    }
     #tab-overview .grid.stats {
       grid-template-columns: repeat(6, minmax(0, 1fr));
       gap: var(--space-10);
@@ -619,46 +605,6 @@
       display: flex;
       flex-wrap: wrap;
       gap: var(--space-6);
-    }
-    .priority-event {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: var(--space-12);
-      align-items: center;
-      margin-top: var(--space-14);
-      padding: var(--space-16);
-      border: 1px solid var(--overlay-25);
-      border-left: 0;
-      border-radius: var(--radius);
-      background: var(--surface-2);
-      box-shadow: inset 0 0 0 1px var(--overlay-26), inset 0 4px 0 var(--blue);
-    }
-    .priority-event.critical {
-      border-color: var(--overlay-27);
-      background: var(--overlay-28);
-      box-shadow: inset 0 0 0 1px var(--overlay-29), inset 0 4px 0 var(--bad);
-    }
-    .priority-event.warning {
-      border-color: var(--overlay-30);
-      background: var(--overlay-31);
-      box-shadow: inset 0 0 0 1px var(--overlay-32), inset 0 4px 0 var(--warn);
-    }
-    .priority-copy {
-      min-width: 0;
-      display: grid;
-      gap: var(--space-6);
-    }
-    .priority-title {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: var(--space-8);
-      font-size: 20px;
-      font-weight: 900;
-    }
-    .priority-meta {
-      color: var(--muted);
-      line-height: 1.45;
     }
     .sort-hint {
       grid-column: 1 / -1;
@@ -1198,7 +1144,6 @@
       .panel-head .toolbar { width: 100%; }
       .panel-body { padding: var(--space-12); }
       .ops-summary { grid-template-columns: minmax(0, 1fr); }
-      .priority-event { grid-template-columns: minmax(0, 1fr); }
       #tab-overview .grid.stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .ops-actions { justify-content: flex-start; }
       .ops-actions button { flex: 1 1 120px; }
@@ -1233,7 +1178,7 @@
       th, td { padding: var(--space-8); }
     }
     @media (max-width: 460px) {
-      .brand-mark { width: 30px; height: 30px; }
+
       .grid { gap: var(--space-10); }
       .panel { border-radius: 7px; }
       table { min-width: 640px; }
@@ -1242,8 +1187,8 @@
     .app-shell { grid-template-columns: 232px minmax(0, 1fr); }
     .sidebar { background: var(--sidebar); color: var(--sidebar-text); border: 0; padding: var(--space-28) var(--space-16); }
     .brand { gap: var(--space-12); margin: 0 var(--space-8) var(--space-28); }
-    .brand-mark { width: 38px; height: 38px; background: var(--sidebar-line); color: var(--selection); box-shadow: none; }
-    .legacy-brand { font-size: 15px; letter-spacing: 0; }
+
+
     .brand .muted { color: var(--sidebar-muted); font-size: 11px; margin-top: var(--space-4); letter-spacing: 0; font-weight: 400; }
     .nav { gap: var(--space-4); }
     .nav-label { color: var(--sidebar-muted); font-size: 11px; font-weight: 600; letter-spacing: 0; padding: var(--space-18) var(--space-12) var(--space-6); }
@@ -1304,7 +1249,6 @@
     .main { padding: 0 var(--space-28) var(--space-32); }
     .topbar { background: var(--surface); border: 0; border-bottom: 1px solid var(--line); border-radius: 0; box-shadow: none; margin: 0 var(--space-n28) var(--space-20); padding: var(--space-14) var(--space-28); min-height: 82px; }
     .title h1 { font-size: 22px; font-weight: 700; line-height: 1.3; letter-spacing: -.035em; }
-    .title h1::before { display: none; color: var(--purple); font-size: 12px; font-weight: 500; }
     .title p { font-size: 12px; line-height: 1.7; }
     button, input, select { min-height: 40px; border-radius: 7px; font-size: 13px; }
     button { background: var(--surface); font-weight: 600; }
@@ -1329,8 +1273,7 @@
     .overview-focus { gap: var(--space-20); margin-bottom: var(--space-20); }
     .ops-summary, .ops-summary.good, .ops-summary.bad { box-shadow: none; border-top-width: 3px; }
     .ops-copy strong { font-size: 17px; letter-spacing: -.025em; }
-    .ops-copy span, .priority-meta { line-height: 1.8; }
-    .priority-event { padding: var(--space-20); box-shadow: none; }
+    .ops-copy span { line-height: 1.8; }
     #tab-overview .grid.stats { gap: var(--space-12); margin: 0 0 var(--space-20); }
     #tab-overview .stat { padding: var(--space-18); background: var(--surface); }
     #tab-overview .stat-value { font-size: 27px; letter-spacing: -.04em; line-height: 1.4; }
@@ -1377,17 +1320,16 @@
     /* hidden 속성이 지정된 요소는 display:block/grid/flex 규칙에 덮어써지지 않도록 강제 숨김 처리한다. */
     [hidden] { display: none !important; }
     body:not(.archive-only) [data-tab="archive"] { display: none; }
-    .archive-brand { display: none; }
-    .archive-only .legacy-brand { display: none; }
-    .archive-only .archive-brand { display: block; color: var(--bg); font-size: 15px; letter-spacing: 0; }
-    .archive-brand small { display: block; font-size: 11px; color: var(--sidebar-muted); font-weight: 400; margin-top: var(--space-4); letter-spacing: 0; }
+
+
+
+
     .archive-only .connection-panel, .archive-only .topbar > .toolbar, .archive-only:not([data-edge-gateway="enabled"]) .nav-label { display: none; }
     .archive-only .tab:not(#tab-archive) { display: none; }
     .archive-only[data-live-streams="enabled"] #tab-live.active { display: block; padding: var(--space-14) var(--space-22); }
     .archive-only[data-live-streams="enabled"] #tab-live .monitoring-layout { grid-template-columns: minmax(0, 1fr); align-items: start; }
     .archive-only[data-edge-gateway="enabled"] #tab-live .monitoring-layout { grid-template-columns: 280px minmax(0, 1fr); gap: var(--space-14); align-items: stretch; }
     .archive-only[data-live-streams="enabled"] #tab-live .monitoring-aside { display: none; }
-    .archive-only[data-live-streams="enabled"] #tab-live .live-stage > .panel-head { padding: 0 0 var(--space-10); }
     .archive-only[data-live-streams="enabled"] #tab-live #camera-preview.camera-grid { display: grid; width: 100%; max-width: none; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-10); }
     /* 채널 카드 너비와 영상(16:9) 크기를 100% 일치시켜 우측·하단 검은 여백을 없앤다. */
     .archive-only[data-live-streams="enabled"] #tab-live .camera-viewport { position: relative; width: 100%; aspect-ratio: 16 / 9; height: auto; min-height: 0; max-height: none; background: #000; overflow: hidden; }
@@ -1443,44 +1385,11 @@
     .overview-cam-edit { display: grid; gap: var(--space-6); padding-top: var(--space-8); border-top: 1px solid var(--line-soft); }
     .overview-cam-edit input { min-height: 30px; font-size: 12px; }
     .overview-cam-edit .edit-btns { display: flex; gap: var(--space-6); }
-    /* 개요 좌측 4채널(1×4) 세로 실시간 이벤트 스택 및 설정 탭 제원 카드: .priority-event의 align-items:center 상속으로 인한 좌우 여백을 막기 위해 stretch를 명시한다. */
-    .overview-workspace { align-items: stretch; }
-    .overview-workspace .priority-event.priority-camera-stack { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-8); padding: var(--space-10); margin: 0; border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius); }
-    .priority-cam-row { width: 100%; flex: 1 1 0; display: flex; justify-content: space-between; align-items: center; gap: var(--space-10); padding: var(--space-10) var(--space-12); border: 1px solid var(--line-soft); border-left: 4px solid var(--line); border-radius: var(--radius); background: var(--surface); }
-    .priority-cam-row.bad { border-left-color: var(--bad); background: var(--bad-bg); }
-    .priority-cam-row.warn { border-left-color: var(--warn); background: var(--warn-bg); }
-    .priority-cam-row.blue { border-left-color: var(--accent); }
-    .priority-cam-info { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-    .priority-cam-meta { font-size: 12px; color: var(--muted); }
-    .priority-cam-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 2px; }
-    #tab-overview .overview-workspace > .panel { display: flex; flex-direction: column; height: 100%; }
-    #tab-overview .overview-workspace > .panel > .scroll { flex: 1 1 auto; min-height: 0; max-height: 440px; overflow-y: auto; }
     #tab-overview .scroll thead th { position: sticky; top: 0; z-index: 2; background: var(--surface-2); }
-    .trend-svg { width: 100%; height: 170px; display: block; }
-    .trend-legend { display: flex; flex-wrap: wrap; gap: 8px 14px; padding: 8px 16px 4px; font-size: 12px; color: var(--text); }
-    /* 구형 .trend-legend span::before 장식선이 새 범례 아이콘(.trend-legend-swatch)과 겹치지 않도록 비활성화한다. */
-    .trend-legend .trend-legend-item::before, .trend-legend .trend-legend-swatch::before { content: none; display: none; }
-    .trend-legend-item { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
-    .trend-legend-swatch { width: 10px; height: 10px; flex-shrink: 0; border-radius: 2px; display: inline-block; }
-    /* 설정 탭 세부 분류(미니PC · Jetson · CCTV) 하위 탭 전환 스타일 */
-    .settings-subbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-10); padding: var(--space-12) var(--space-16); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
-    .settings-subnav { display: flex; flex-wrap: wrap; gap: var(--space-8); }
-    .settings-subnav button { min-height: 36px; padding: 0 var(--space-16); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-2); color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; }
-    .settings-subnav button[aria-selected="true"] { border-color: var(--accent); background: var(--accent); color: #fff; }
-    .settings-pane { display: none; }
-    .settings-pane.active { display: block; }
-    .settings-cameras-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: var(--space-16); }
-    .settings-cam-card { display: flex; flex-direction: column; gap: var(--space-12); padding: var(--space-16); border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--surface); }
-    .settings-cam-head { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-8); padding-bottom: var(--space-10); border-bottom: 1px solid var(--line-soft); }
-    .settings-spec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-8); }
-    .settings-spec-grid .field.full { grid-column: 1 / -1; }
-    .settings-model-row { display: flex; flex-wrap: wrap; gap: var(--space-6); padding-top: var(--space-8); border-top: 1px solid var(--line-soft); }
-    .settings-card-foot { display: flex; justify-content: space-between; align-items: center; gap: var(--space-8); }
-    /* 사이드바 개발 작업중 메뉴(외형검색·얼굴인식) 비활성 및 맨 하단 설정 메뉴 구분 */
+    /* 사이드바 개발 작업중 메뉴(외형검색·얼굴인식) 비활성 */
     .nav button[data-wip="true"] { opacity: .55; cursor: not-allowed; }
     .nav button[data-wip="true"] .nav-wip-badge { margin-left: auto; font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px; background: rgba(255,255,255,.12); color: #cbd5e1; }
     .archive-only .nav button[data-wip="true"]:disabled::after { content: none; }
-    .nav button[data-tab="settings"] { margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,.12); }
     .node-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: var(--space-14); }
     .live-inference-preview { width: 100%; height: 100%; object-fit: contain; display: block; background: var(--video); }
     .node-card[data-freshness="stale"], .node-card[data-freshness="pending"] { opacity: .65; }
@@ -1490,7 +1399,6 @@
     .archive-only .main { padding: 0; }
     .archive-only .topbar { min-height: 74px; margin: 0; padding: var(--space-16) var(--space-28); }
     .archive-only .title h1 { font-size: 15px; }
-    .archive-only .title h1::before { content: '관제 /'; display: inline; font-size: 12px; letter-spacing: 0; margin-right: var(--space-8); }
     .archive-only .title p { display: none; }
     #archive-frame { display: block; width: 100%; height: calc(100vh - 75px); min-height: 760px; border: 0; }
     @media (max-width: 1360px) {
@@ -1587,8 +1495,6 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
 #tab-overview .stat::before { display: none; }
 #tab-overview .stat-value { font-size: 27px; line-height: 1.4; }
 .overview-workspace { display: grid; grid-template-columns: minmax(280px, .9fr) minmax(0, 1.6fr); gap: var(--space-20); align-items: stretch; }
-.overview-workspace .priority-event { display: grid; gap: var(--space-20); margin: 0; border-color: var(--line); background: var(--surface); }
-.overview-workspace .priority-event.priority-camera-stack { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-8); padding: var(--space-10); }
 .ops-summary { margin: 0; }
 .tool-menu { position: relative; }
 .tool-menu > summary { padding: var(--space-8) var(--space-12); border: 1px solid var(--line); border-radius: 7px; cursor: pointer; }
@@ -1643,11 +1549,35 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
 .node-card dd { font-size: 20px; margin: 0; }
 .node-card meter { width: 100%; }
 .node-card .node-note, .node-card > .panel-body > p { grid-column: 4; margin: 0; padding: 0; border: 0; }
-.automatic-auth { display: grid; gap: var(--space-12); }
-#automatic-mode-panel fieldset { border: 1px solid var(--line); border-radius: var(--radius); padding: var(--space-16); margin: var(--space-4) 0 0; display: flex; flex-wrap: wrap; gap: var(--space-10); align-items: center; background: var(--surface-3); }
-#automatic-mode-panel legend { font-weight: 700; padding: 0 var(--space-6); color: var(--text); }
-#automatic-mode-panel p { flex-basis: 100%; margin: 0; font-size: 12px; color: var(--muted); }
-#automatic-mode-panel [data-mode-status] { color: var(--text); font-weight: 650; }
+/* 사이드바 자체를 로고 배경으로 쓰고 실제 도안 위아래의 여백을 맞춘다. */
+.app-shell > .sidebar { padding-block-start: 0; }
+#brand-home { display: grid; width: min(100%, 190px); min-height: 44px; margin: 0; padding: 14px 0; border: 0; background: transparent; box-shadow: none; }
+#brand-home:focus-visible { outline: 2px solid white; outline-offset: -2px; }
+#brand-home .company-ci { grid-area: 1 / 1; display: block; width: 100%; height: auto; aspect-ratio: 630 / 150; object-fit: cover; object-position: center 46%; }
+/* 원본 CI에서 심볼과 글자 사이의 빈 공간이 가로 28% 지점이다. */
+#brand-home .ci-symbol { clip-path: inset(0 72% 0 0); }
+#brand-home .ci-wordmark { clip-path: inset(0 0 0 28%); filter: brightness(0) invert(1); }
+.sidebar #nav > .nav-label:first-child { padding-block-start: 0; }
+/* 접힌 헤더에도 현재 상태를 한 번만 표시한다. */
+#automatic-mode-disclosure > summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; color: var(--text); font-size: 1rem; font-weight: 700; list-style: none; }
+#automatic-mode-disclosure > summary::-webkit-details-marker { display: none; }
+#automatic-mode-disclosure > summary::after { content: ""; width: 8px; height: 8px; border: solid currentColor; border-width: 0 2px 2px 0; transform: rotate(45deg); margin-inline-start: auto; }
+#automatic-mode-disclosure[open] > summary::after { transform: rotate(225deg); }
+#automatic-mode-disclosure > .disclosure-body { padding: 12px 20px; }
+#automatic-mode-panel .mode-toolbar, #automatic-mode-panel .mode-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+#automatic-mode-panel .mode-toolbar { justify-content: space-between; gap: 12px; }
+#automatic-mode-panel p { margin: 0; font-size: .875rem; color: var(--muted); }
+#automatic-mode-panel [hidden] { display: none; }
+#automatic-credentials { margin-top: 10px; }
+#automatic-credentials > summary { width: fit-content; color: var(--accent); cursor: pointer; font-weight: 650; }
+#automatic-credentials .filter-row { margin-top: 8px; max-width: 34rem; }
+#automatic-mode-disclosure .mode-badge { display: inline-block; flex: 0 1 auto; margin-inline-start: 6px; padding: 4px 12px; border-radius: 6px; font-size: 1rem; font-weight: 800; color: #334155; background: #e2e8f0; }
+#automatic-mode-disclosure .mode-on { color: #07573c; background: #d1fae5; }
+#automatic-mode-disclosure .mode-off { color: #912520; background: #fee2e2; }
+[data-operator-auto="enabled"] #automatic-credentials { display: none; }
+#automatic-mode-panel button[data-mode-on]:enabled { background: #126447; color: white; }
+#automatic-mode-panel button[data-mode-off]:enabled { background: #9b302b; color: white; }
+@media (max-width: 720px) { #brand-home { width: 140px; padding-block: 10px; } }
 #automatic-mode-panel [data-mode-error]:not(:empty) { color: var(--bad); font-weight: 600; }
 #automatic-mode-panel [data-mode-error]:empty { display: none; }
 .diagnostic-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); padding: var(--space-20); }
@@ -1665,12 +1595,12 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
   .topbar > .toolbar { flex-wrap: wrap; }
 }
 
-.main:has(#tab-archive.active) > .topbar .title { display: none; }
+.main:has(#tab-archive.active) > .topbar .toolbar { display: none; }
 .main:has(#tab-archive.active) > .topbar { min-height: 48px; }
 
 .event-list tr:has(button[aria-pressed="true"]) td { background: var(--selection); }
 .event-list button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
-.archive-only .main:has(#tab-archive.active) > .topbar { display: none; }
+
 
 /* 좁은 목록에서도 상세 진입점을 유지하고 장비 지표는 이름·값 순서로 읽게 한다. */
 @media (max-width: 720px) {
@@ -1680,71 +1610,58 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
   .node-card dl > div { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* iframe 밖의 포인터 표면으로 더블클릭을 받고, 조작은 확대창에서 제공한다. */
-.camera-viewport { position: relative; }
-.camera-zoom-surface { position: absolute; inset: 0; cursor: zoom-in; }
-.live-gesture-hint { margin: var(--space-4) 0 0; color: var(--muted); font-size: 12px; }
-#camera-modal-backdrop { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; color: var(--video-text); }
-#camera-modal-backdrop::backdrop { background: none; }
-#camera-modal-backdrop > .camera-modal { width: min(1600px, 100%); }
-#camera-modal-backdrop .modal-head button { flex-shrink: 0; }
-.warning-legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); font-size: 12px; }
-.warning-legend > strong { margin-right: var(--space-4); }
-.warning-legend details { flex: 1 1 180px; }
-.warning-legend summary { padding: var(--space-6) var(--space-8); }
-.warning-legend p { margin: var(--space-8) 0 0; padding: var(--space-12); background: var(--surface); color: var(--muted); border: 1px solid var(--line); border-radius: var(--radius); }
-#event-inspector-level { justify-self: start; }
-
-/* 자주 쓰는 확대·이벤트만 앞에 두고 영상 부가 도구는 펼쳐 사용한다. */
-.camera-tools > summary { min-height: 34px; padding: var(--space-4) var(--space-10); border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 13px; cursor: pointer; }
-.camera-tools[open] { flex-basis: 100%; }
-.camera-tools-body { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); padding-top: var(--space-12); }
-.camera-tools-meta { display: flex; gap: var(--space-6); }
-.warning-legend details[open] { flex-basis: 100%; }
+    #inflow-pager:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap:8px; border-top:1px solid var(--line); padding:10px 20px; }
+    #inflow-page-status { flex:1 1 120px; font-size:13px; font-variant-numeric:tabular-nums; }
 </style>
+  <link rel="stylesheet" href="/console-design.css">
 </head>
 <body>
   <a class="skip-link" href="#main-content">본문으로 이동</a>
   <div class="app-shell">
     <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark">AI</div>
-        <div class="legacy-brand">
-          <div>SMARTPOLE</div>
-          <div class="muted" style="font-size:12px">영상 · 센서 통합 관제</div>
-        </div>
-        <div class="archive-brand">SMARTPOLE<small>현장의 기록을 한곳에</small></div>
-      </div>
-      <nav class="nav" id="nav" aria-label="대시보드 메뉴">
-        <span class="nav-label">모니터링</span>
-        <button class="active" data-tab="overview" role="tab" aria-selected="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span>개요</span></button>
-        <button data-tab="live" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="14" height="14" rx="2"/><path d="m17 10 4-3v10l-4-3"/></svg><span>라이브</span></button>
-        <button data-tab="events" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12v18H6zM9 7h6M9 11h6M9 15h3"/></svg><span>이벤트</span></button>
-        <button data-tab="sensors" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h4l3-7 5 14 3-7h5"/></svg><span>TLV 로그</span></button>
-        <span class="nav-label">분석과 검색</span>
-        <button data-tab="appearance" data-wip="true" aria-disabled="true" title="개발 작업중" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg><span>외형검색</span><span class="nav-wip-badge">작업중</span></button>
-        <button data-tab="cameras" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h4l2-3h4l2 3h4v13H4z"/><circle cx="12" cy="13" r="3"/></svg><span>카메라/구역</span></button>
-        <button data-tab="faces" data-wip="true" aria-disabled="true" title="개발 작업중" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-3a8 8 0 0 1 16 0v3"/></svg><span>얼굴인식</span><span class="nav-wip-badge">작업중</span></button>
-        <span class="nav-label">운영 관리</span>
-        <button data-tab="control" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3" fill="#122c40"/><circle cx="16" cy="17" r="3" fill="#122c40"/></svg><span>알람/제어</span></button>
-        <button data-tab="system" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg><span>시스템</span></button>
-        <button data-tab="archive" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16v13H4zM3 3h18v5H3zM9 12h6"/></svg><span>보관 사건</span></button>
-        <button data-tab="settings" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>설정</span></button>
+      <button type="button" id="brand-home" class="brand" aria-label="SAWWAVE AI 스마트폴 통합관제 첫 화면으로">
+        <img class="company-ci ci-symbol" src="/sawwave-ci.png" width="630" height="210" alt="">
+        <img class="company-ci ci-wordmark" src="/sawwave-ci.png" width="630" height="210" alt="">
+      </button>
+      <button type="button" id="all-menu" aria-expanded="false" aria-controls="nav">전체 메뉴</button>
+      <nav class="nav" id="nav" aria-label="관제 메뉴">
+        <details class="nav-group" data-group="monitor" open>
+          <summary>실시간 관제</summary>
+          <div class="nav-items">
+            <button class="active" data-tab="overview" role="tab" aria-selected="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg><span>개요</span></button>
+            <button data-tab="live" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="14" height="14" rx="2"/><path d="m17 10 4-3v10l-4-3"/></svg><span>라이브</span></button>
+            <button data-tab="events" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h12v18H6zM9 7h6M9 11h6M9 15h3"/></svg><span>이벤트</span></button>
+          </div>
+        </details>
+        <details class="nav-group" data-group="records">
+          <summary>기록 조회</summary>
+          <div class="nav-items">
+            <button data-tab="archive" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16v13H4zM3 3h18v5H3zM9 12h6"/></svg><span>보관 사건</span></button>
+            <button data-tab="sensors" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h4l3-7 5 14 3-7h5"/></svg><span>센서 수신 로그</span></button>
+            <button data-tab="appearance" data-wip="true" disabled aria-disabled="true" title="준비 중" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/></svg><span>외형 검색</span><span class="nav-wip-badge">준비 중</span></button>
+          </div>
+        </details>
+        <details class="nav-group" data-group="operations">
+          <summary>운영 관리</summary>
+          <div class="nav-items">
+            <button data-tab="cameras" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h4l2-3h4l2 3h4v13H4z"/><circle cx="12" cy="13" r="3"/></svg><span>카메라·구역</span></button>
+            <button data-tab="control" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3" fill="#122c40"/><circle cx="16" cy="17" r="3" fill="#122c40"/></svg><span>알람·제어</span></button>
+            <button data-tab="system" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg><span>시스템</span></button>
+            <button data-tab="settings" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg><span>설정</span></button>
+            <button data-tab="faces" data-wip="true" disabled aria-disabled="true" title="준비 중" role="tab" aria-selected="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21v-3a8 8 0 0 1 16 0v3"/></svg><span>얼굴 등록 관리</span><span class="nav-wip-badge">준비 중</span></button>
+          </div>
+        </details>
       </nav>
-      <div class="metrics-entry">
-        <small>장비 성능은 시스템 메뉴에서 확인합니다.<br>실측 자료 연결 전에는 수치가 표시되지 않습니다.</small>
-      </div>
-      <div class="sidebar-footer">
+      <footer class="sidebar-footer" aria-label="연결 상태">
         <div><span class="dot" id="side-dot"></span> <span id="side-status">연결 확인 중</span></div>
-        <div>최근 갱신: <span id="last-refresh">-</span></div>
-        <div><code id="side-api-base">-</code></div>
-      </div>
+        <div class="sidebar-updated">최근 갱신 <span id="last-refresh">—</span></div>
+      </footer>
     </aside>
 
     <main class="main" id="main-content">
       <header class="topbar">
         <div class="title">
-          <h1 id="page-title">개요</h1>
+          <div class="page-path"><span id="page-group">실시간 관제</span><span aria-hidden="true">/</span><h1 id="page-title">개요</h1></div>
           <p id="page-desc">카메라 상태와 최근 사건, 확인이 필요한 항목을 살펴봅니다.</p>
         </div>
         <div class="toolbar">
@@ -1761,18 +1678,15 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       <section id="tab-settings" class="tab" role="tabpanel" aria-label="장비 및 카메라 제원 설정">
         <div class="settings-subbar">
           <div class="settings-subnav" role="tablist" aria-label="설정 세부 분류">
-            <button type="button" role="tab" data-settings-tab="minipc" aria-selected="true">미니PC</button>
-            <button type="button" role="tab" data-settings-tab="jetson" aria-selected="false">Jetson (A~D)</button>
-            <button type="button" role="tab" data-settings-tab="cctv" aria-selected="false">CCTV 카메라</button>
+            <button type="button" role="tab" data-settings-tab="minipc" aria-selected="true" id="settings-tab-minipc" aria-controls="settings-pane-minipc">미니PC</button>
+            <button type="button" role="tab" data-settings-tab="jetson" aria-selected="false" id="settings-tab-jetson" aria-controls="settings-pane-jetson">Jetson</button>
+            <button type="button" role="tab" data-settings-tab="cctv" aria-selected="false" id="settings-tab-cctv" aria-controls="settings-pane-cctv">CCTV 카메라</button>
           </div>
           <button type="button" id="settings-refresh-btn">새로고침</button>
         </div>
-        <div class="panel settings-pane active" data-settings-panel="minipc" role="tabpanel" aria-label="미니PC 설정">
+        <div class="panel settings-pane active" data-settings-panel="minipc" role="tabpanel" id="settings-pane-minipc" aria-labelledby="settings-tab-minipc">
           <div class="panel-head">
-            <div>
-              <h2>미니PC 제원 설정</h2>
-              <p class="muted" style="margin:4px 0 0;font-size:12px">미니PC 관제·보관 서버의 모델명, IP, CPU·메모리, 저장소, 설치 위치를 관리합니다.</p>
-            </div>
+            <h2>미니PC 제원</h2>
           </div>
           <div class="panel-body">
             <div class="settings-cameras-grid" id="settings-minipc-grid">
@@ -1780,12 +1694,9 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
             </div>
           </div>
         </div>
-        <div class="panel settings-pane" data-settings-panel="jetson" role="tabpanel" aria-label="Jetson 설정">
+        <div class="panel settings-pane" data-settings-panel="jetson" role="tabpanel" id="settings-pane-jetson" aria-labelledby="settings-tab-jetson">
           <div class="panel-head">
-            <div>
-              <h2>Jetson (A / B / C / D) 제원 설정</h2>
-              <p class="muted" style="margin:4px 0 0;font-size:12px">현장 스마트폴 Jetson 4대(A~D)의 모델명, IP, CPU·메모리, 저장소, 설치 위치를 관리합니다.</p>
-            </div>
+            <h2>Jetson 제원</h2>
           </div>
           <div class="panel-body">
             <div class="settings-cameras-grid" id="settings-jetson-grid">
@@ -1793,23 +1704,78 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
             </div>
           </div>
         </div>
-        <div class="panel settings-pane" data-settings-panel="cctv" role="tabpanel" aria-label="CCTV 카메라 설정">
+        <div class="panel settings-pane" data-settings-panel="cctv" role="tabpanel" id="settings-pane-cctv" aria-labelledby="settings-tab-cctv">
           <div class="panel-head">
             <div>
-              <h2>CCTV 카메라 제원 · 상세위치 · AI 모델 설정</h2>
-              <p class="muted" style="margin:4px 0 0;font-size:12px">카메라 이름(16px), 상세 위치(12px), 스트림 제원값 및 채널별 AI 모델을 관리합니다.</p>
+              <h2>카메라 제원 및 모델 설정</h2>
+              <p class="location-hint" id="camera-location-help">상세 위치는 현장에서 찾을 수 있는 이름으로 입력하세요. 예: 야탑교 1번 스마트폴</p>
             </div>
           </div>
           <div class="panel-body">
             <div class="settings-cameras-grid" id="settings-cameras-grid">
               <div class="muted">연결 후 카메라 제원 및 설정 항목을 표시합니다.</div>
             </div>
+<div id="legacy-model-settings">
+            <div class="panel-head"><h2>탐지 모델</h2><button id="load-models">조회</button></div>
+            <div class="panel-body">
+              <div class="form-grid" style="grid-template-columns:1fr auto">
+                <div class="field"><label>카메라</label><select id="model-camera"></select></div>
+                <div class="field"><label>적용</label><button class="primary" id="save-models" disabled>저장</button></div>
+              </div>
+              <div class="model-switches" style="margin-top:10px">
+                <label class="check"><input type="checkbox" id="model-pose"> 낙상·자세</label>
+                <label class="check"><input type="checkbox" id="model-helmet"> 안전모(헬멧)</label>
+                <label class="check"><input type="checkbox" id="model-person"> 사람 객체</label>
+                <label class="check" style="opacity:.55;cursor:not-allowed"><input type="checkbox" id="model-appearance" disabled> 외형분석 (작업중)</label>
+                <label class="check" style="opacity:.55;cursor:not-allowed"><input type="checkbox" id="model-face" disabled> 얼굴인식 (작업중)</label>
+              </div>
+              <p class="muted" id="model-help" style="margin:10px 0 0">안전모·낙상·사람 모델은 독립적으로 동작하며 각 모델에 맞는 이벤트만 송부됩니다. 외형분석·얼굴인식은 개발 진행 중입니다.</p>
+            </div>
+          </div>
           </div>
         </div>
       </section>
 
       <section id="tab-overview" class="tab active" role="tabpanel">
-<!--현장 확인을 우선하고 서비스 진단은 시스템 화면에서 제공한다.--><div class="panel pad ops-summary warn" id="ops-summary">
+<div class="grid overview-stats"><div class="panel stat"><div><div class="stat-label">등록 카메라</div><div class="stat-value" id="stat-cameras">-</div></div></div>
+<div class="panel stat"><div><div class="stat-label">조회 결과</div><div class="stat-value" id="stat-events">-</div></div><div class="stat-sub">목록 필터 기준</div></div>
+<div class="panel stat"><div><div class="stat-label">마지막 사건 수신</div><div class="stat-value" id="last-receipt">미확인</div></div><div class="stat-sub" id="receipt-camera">현재 조회 범위</div></div>
+</div>
+
+<section class="chart-section" aria-labelledby="flow-heading">
+  <header class="chart-section-head"><h2 id="flow-heading">사건 유입 현황</h2><small id="chart-scope">사건 조회 대기</small></header>
+  <div class="event-charts">
+    <article class="panel"><div class="chart-head"><h3>유형별 분포</h3><small>최근 60분</small></div><div class="mix-body"><div id="event-mix"><div><strong id="mix-count">—</strong><small>60분 내 사건</small></div></div><ul id="mix-legend"><li class="chart-empty">사건 조회 대기</li></ul></div></article>
+    <article class="panel"><div class="chart-head"><h3>시간별 유입</h3><small>5분당 건수 · 한국 시각</small></div><div id="event-flow">사건 조회 대기</div></article>
+  </div>
+</section>
+<dialog id="camera-inflow-detail" aria-labelledby="inflow-heading">
+  <header><div><h2 id="inflow-heading">카메라 사건</h2><p id="inflow-period"></p></div><button type="button" id="inflow-close" autofocus>닫기</button></header>
+  <div class="inflow-list"><table><thead><tr><th id="inflow-time-label">기록 시각</th><th>사건 유형</th><th>신뢰도</th></tr></thead><tbody id="inflow-events"></tbody></table></div>
+  <footer id="inflow-pager" hidden>
+    <span id="inflow-page-status" role="status"></span>
+    <button type="button" id="inflow-retry" hidden>다시 조회</button>
+    <button type="button" id="inflow-prev" aria-label="이전 50건">이전</button>
+    <button type="button" id="inflow-next" aria-label="다음 50건">다음</button>
+  </footer>
+</dialog>
+<div class="panel" id="overview-cameras-panel">
+  <div class="panel-head"><h2 id="camera-inflow-heading">카메라별 사건 유입</h2><small id="camera-inflow-scope">최근 조회 기록 · 60분</small><span class="badge" id="overview-cameras-count">-</span></div>
+  <div class="panel-body">
+    <div class="overview-cameras-grid" id="overview-cameras-grid"><div class="muted">연결 후 전체 카메라 목록과 상세 위치를 표시합니다.</div></div>
+  </div>
+</div>
+
+<div class="panel">
+            <div class="panel-head"><h2>최근 이벤트</h2><button data-jump="events">자세히</button></div>
+            <div class="scroll">
+              <table>
+                <thead><tr><th>시각</th><th>유형</th><th>카메라</th><th>신뢰도</th></tr></thead>
+                <tbody id="overview-events"><tr><td colspan="4" class="muted">로딩 중</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+<div class="panel pad ops-summary warn" id="ops-summary">
             <div class="ops-copy">
               <strong id="ops-title">운영 상태 확인 중</strong>
               <span id="ops-detail">서비스 연결, 카메라, 최근 이벤트를 확인하고 있습니다.</span>
@@ -1822,41 +1788,21 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
               <button data-jump="control">알람 승인</button>
             </div>
           </div>
-<div class="grid overview-stats"><div class="panel stat"><div><div class="stat-label">카메라</div><div class="stat-value" id="stat-cameras">-</div></div><div class="stat-sub">WebRTC 라이브</div></div>
-<div class="panel stat"><div><div class="stat-label">최근 이벤트</div><div class="stat-value" id="stat-events">-</div></div><div class="stat-sub">최근 조회된 기록</div></div>
-<div class="panel stat"><div><div class="stat-label">승인 대기</div><div class="stat-value" id="stat-pending">-</div></div><div class="stat-sub">알람/제어 확인 필요</div></div>
-</div>
-<div class="panel" id="overview-cameras-panel">
-  <div class="panel-head"><h2>연결된 카메라 현황</h2><span class="badge" id="overview-cameras-count">-</span></div>
-  <div class="panel-body">
-    <div class="overview-cameras-grid" id="overview-cameras-grid"><div class="muted">연결 후 전체 카메라 목록과 상세 위치를 표시합니다.</div></div>
-  </div>
-</div>
-<div class="overview-workspace"><div class="priority-event" id="priority-event">
-            <div class="priority-copy">
-              <div class="priority-title"><span>최우선 이벤트 없음</span></div>
-              <div class="priority-meta">최근 이벤트를 불러오면 시연 중 먼저 봐야 할 항목을 여기에 고정합니다.</div>
-            </div>
-            <button data-jump="events">이벤트 확인</button>
-          </div>
-<div class="panel">
-            <div class="panel-head"><h2>최근 이벤트</h2><button data-jump="events">자세히</button></div>
-            <div class="scroll">
-              <table>
-                <thead><tr><th>시각</th><th>유형</th><th>카메라</th><th>신뢰도</th></tr></thead>
-                <tbody id="overview-events"><tr><td colspan="4" class="muted">로딩 중</td></tr></tbody>
-              </table>
-            </div>
-          </div>
-</div>
 </section>
       <section id="tab-live" class="tab" role="tabpanel">
         <!-- 영상과 기록의 확인 위치를 나누되 이벤트 조회는 기존 메뉴 동작을 재사용한다. -->
         <div class="monitoring-layout">
         <div class="live-stage panel">
           <div class="panel-head">
-            <div><h2>4채널 실시간 카메라</h2><p class="live-gesture-hint">실시간 4채널 AI 객체·안전모·낙상 탐지 영상을 표시하며, 채널 화면을 클릭하면 크게 확대됩니다.</p></div>
-            <div class="toolbar"><button id="reload-streams">화면 연결</button></div>
+            <div><h2>실시간 카메라</h2><p class="live-gesture-hint">채널 화면을 선택하면 확대됩니다.</p></div>
+            <div class="toolbar">
+              <div class="live-layout-group" role="group" aria-label="화면 분할">
+                <button type="button" data-live-layout="1ch" aria-pressed="false">1분할</button>
+                <button type="button" data-live-layout="4ch" aria-pressed="true">4분할</button>
+                <button type="button" data-live-fullscreen>전체화면</button>
+              </div>
+              <button id="reload-streams">화면 연결</button>
+            </div>
           </div>
           <form data-live-login aria-label="미니PC 4채널 라이브 연결">
             <input type="password" data-live-token autocomplete="off" placeholder="조회 토큰 입력 (메모리 전용)" aria-label="라이브 조회 토큰">
@@ -1868,6 +1814,13 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
             <span class="muted" data-live-message>조회 토큰을 입력하면 4채널 실시간 화면을 불러옵니다.</span>
           </form>
           <div class="panel-body">
+            <div class="live-model-bar" id="live-display-controls" role="group" aria-label="라이브 영상 표시" hidden>
+              <strong>영상 표시</strong>
+              <select data-live-display-target aria-label="표시 대상 카메라"><option value="__all__">전체 채널</option></select>
+              <button type="button" data-live-display="annotated" aria-pressed="false">탐지 표시</button>
+              <button type="button" data-live-display="raw" aria-pressed="false">원본</button>
+              <span class="muted" data-live-display-note role="status"></span>
+            </div>
             <div id="camera-preview" class="camera-grid"><div class="muted">MediaMTX WebRTC 화면을 연결하는 중입니다.</div></div>
           </div>
         </div>
@@ -1927,7 +1880,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
 </section>
       <section id="tab-sensors" class="tab" role="tabpanel">
 <div class="panel">
-            <div class="panel-head"><h2>TLV 수신 로그</h2><button id="refresh-sensors">조회</button></div>
+            <div class="panel-head"><h2>센서 수신 로그 (TLV)</h2><button id="refresh-sensors">조회</button></div>
             <div class="panel-body">
               <div class="form-grid" style="grid-template-columns:1fr 1fr 1fr">
                 <div class="field"><label>장비 ID</label><input id="sensor-device" placeholder="전체"></div>
@@ -2051,7 +2004,6 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
             <div class="panel-head">
               <h2>위험구역 그리기</h2>
               <div class="toolbar">
-                <button type="button" id="zone-model-toggle" class="zone-model-toggle" aria-pressed="true" title="위험구역 편집 중 라이브 화면의 AI 탐지 박스를 일시 숨기거나 다시 표시합니다">탐지 모델 그리기: ON</button>
                 <button id="load-zone-editor">불러오기</button>
                 <button id="finish-zone" class="primary">구역 추가</button>
               </div>
@@ -2086,24 +2038,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
             </div>
           </div>
 </div></details>
-<details class="workspace-disclosure"><summary>분석 모델 설정</summary><div class="disclosure-body"><div class="panel">
-            <div class="panel-head"><h2>모델 on/off</h2><button id="load-models">조회</button></div>
-            <div class="panel-body">
-              <div class="form-grid" style="grid-template-columns:1fr auto">
-                <div class="field"><label>카메라</label><select id="model-camera"></select></div>
-                <div class="field"><label>적용</label><button class="primary" id="save-models">저장</button></div>
-              </div>
-              <div class="model-switches" style="margin-top:10px">
-                <label class="check"><input type="checkbox" id="model-pose"> 낙상·자세</label>
-                <label class="check"><input type="checkbox" id="model-helmet"> 안전모(헬멧)</label>
-                <label class="check"><input type="checkbox" id="model-person"> 사람 객체</label>
-                <label class="check" style="opacity:.55;cursor:not-allowed"><input type="checkbox" id="model-appearance" disabled> 외형분석 (작업중)</label>
-                <label class="check" style="opacity:.55;cursor:not-allowed"><input type="checkbox" id="model-face" disabled> 얼굴인식 (작업중)</label>
-              </div>
-              <p class="muted" id="model-help" style="margin:10px 0 0">안전모·낙상·사람 모델은 독립적으로 동작하며 각 모델에 맞는 이벤트만 송부됩니다. 외형분석·얼굴인식은 개발 진행 중입니다.</p>
-            </div>
-          </div>
-</div></details>
+
 </section>
       <section id="tab-faces" class="tab" role="tabpanel">
 <div class="master-detail"><div class="panel">
@@ -2220,7 +2155,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       <section id="tab-system" class="tab" role="tabpanel">
         <div class="system-monitor">
 <section class="panel pad monitor-intro" aria-label="장비 성능 조회 상태">
-            <div><strong>Jetson 성능 모니터링 <span class="badge warn" data-monitor-status>연결 전</span></strong><p class="muted" data-monitor-message>장비 보고를 연결하면 사용률과 카메라별 처리 성능을 이 화면에서 확인할 수 있습니다.</p></div>
+            <div><strong>Jetson 성능 모니터링 <span class="badge warn" data-monitor-status>연결 전</span></strong><p class="muted" data-monitor-message>실측 보고를 연결하면 Jetson 사용률과 카메라별 처리 성능을 확인할 수 있습니다.</p></div>
             <div class="monitor-stamp"><span data-monitor-updated>마지막 보고 없음</span><span>조회 전용 · 자동 배치 제어와 구분</span></div>
           </section>
 <form class="panel" data-node-login>
@@ -2231,6 +2166,17 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
 <section aria-label="Jetson별 자원 사용률" class="node-grid" data-node-grid>
             <div class="panel monitor-empty"><strong>아직 수신한 장비 보고가 없습니다</strong>CPU·GPU·메모리 값은 측정된 경우에만 표시합니다. 미수집 값은 0%로 대체하지 않습니다.</div>
           </section>
+<section class="panel" id="storage-health-panel" aria-label="미니PC 저장소 및 배포 버전">
+            <div class="panel-head"><h2>미니PC 저장소 · 배포 버전</h2><span class="badge" id="storage-health-badge">연결 대기</span></div>
+            <div class="panel-body">
+              <div class="storage-health-grid" id="storage-health-grid">
+                <div class="storage-kpi"><span class="stat-label">디스크 사용률</span><strong id="storage-disk-pct">-</strong><meter id="storage-disk-meter" min="0" max="100" value="0"></meter><small id="storage-disk-detail">연결 후 확인</small></div>
+                <div class="storage-kpi"><span class="stat-label">보관 묶음 · 색인 사건</span><strong id="storage-batch-count">-</strong><small id="storage-event-count">최근 보관 시각 확인 대기</small></div>
+                <div class="storage-kpi"><span class="stat-label">보관 정책</span><strong id="storage-retention">-</strong><small>만료 데이터 자동 정리</small></div>
+                <div class="storage-kpi"><span class="stat-label">현재 배포 버전</span><strong id="storage-release-id">-</strong><small>미니PC 릴리스 매니페스트</small></div>
+              </div>
+            </div>
+          </section>
 <section class="panel">
             <div class="panel-head"><h2>카메라별 처리 현황</h2><span class="badge" data-performance-status>실측 연결 전</span></div>
             <div class="performance-table" tabindex="0" role="region" aria-label="카메라별 처리 성능 표, 좁은 화면에서 좌우 스크롤">
@@ -2240,16 +2186,19 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
               </table>
             </div>
           </section>
-<details class="workspace-disclosure" id="automatic-mode-disclosure"><summary>공용 자동 오케스트레이션 설정 (운영자 전용)</summary><div class="disclosure-body">
-            <section class="panel pad automatic-auth" aria-label="자동 인계 운영자 인증">
-              <div class="filter-row">
-                <div class="field"><label for="automatic-operator-token">자동 인계 운영자 토큰</label><input id="automatic-operator-token" type="password" autocomplete="off" spellcheck="false" placeholder="운영자 전용 토큰 입력"></div>
-                <button id="automatic-connect" type="button">인증 후 상태 조회</button>
-              </div>
-              <p class="muted">조회용 토큰과 별도이며 이 창의 메모리에만 유지됩니다. 상태 확인 전에는 ON/OFF 버튼이 잠겨 있습니다.</p>
+<details class="workspace-disclosure" id="automatic-mode-disclosure">
+            <summary><span>공용 자동 오케스트레이션</span><strong id="automatic-mode-summary" class="mode-badge" role="status">상태 미확인</strong></summary>
+            <div class="disclosure-body">
               <div id="automatic-mode-panel"></div>
-            </section>
-</div></details>
+              <details id="automatic-credentials">
+                <summary>변경 권한 인증</summary>
+                <div class="filter-row">
+                  <div class="field"><label for="automatic-operator-token">운영자 토큰</label><input id="automatic-operator-token" type="password" autocomplete="off" spellcheck="false"></div>
+                  <button id="automatic-connect" type="button">인증하기</button>
+                </div>
+              </details>
+            </div>
+          </details>
 <details class="workspace-disclosure" open><summary>성능 추이 차트</summary><div class="disclosure-body"><div class="trend-grid">
             <section class="panel"><div class="panel-head"><h2>장비별 CPU 사용률</h2></div><figure class="trend-chart" data-trend="cpu"><div class="monitor-empty">실측 이력 연결 전</div><figcaption>단위 % · 장비 전체의 구간 사용률</figcaption></figure></section>
             <section class="panel"><div class="panel-head"><h2>장비별 GPU 사용률</h2></div><figure class="trend-chart" data-trend="gpu"><div class="monitor-empty">실측 이력 연결 전</div><figcaption>단위 % · 측정 불가 구간은 비워 표시</figcaption></figure></section>
@@ -2480,15 +2429,15 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       previewTimers: [],
     };
     const pageCopy = {
-      archive: ["보관 사건", "미니PC에 저장된 사건을 조회합니다. 라이브 영상과 장비 제어는 아직 연결하지 않았습니다."],
+      archive: ["보관 사건", "미니PC에 보관된 사건과 이미지를 조회합니다."],
       overview: ["개요", "카메라 상태와 최근 사건, 확인이 필요한 항목을 살펴봅니다."],
       live: ["라이브", "카메라 영상을 확인하고 해당 현장의 사건으로 이동합니다."],
       events: ["이벤트", "사건을 조회하고 선택한 기록의 상세 정보를 확인합니다."],
-      sensors: ["TLV 로그", "AIoT TLV 파서에서 들어온 센서 수신 로그와 시연 입력을 확인합니다."],
-      appearance: ["외형검색", "상의/하의 색상, 성별, 나이대, 헬멧, 가방 조건을 확인합니다."],
-      cameras: ["카메라/구역", "등록 카메라와 위험구역 설정을 확인합니다."],
-      faces: ["얼굴인식", "등록 인원 목록과 얼굴 등록 기능을 확인합니다."],
-      control: ["알람/제어", "제어 모드, 승인 대기 이벤트, 출력 디바이스 처리 이력을 확인합니다."],
+      sensors: ["센서 수신 로그", "AIoT TLV 파서에서 들어온 센서 수신 로그와 시연 입력을 확인합니다."],
+      appearance: ["외형 검색", "상의/하의 색상, 성별, 나이대, 헬멧, 가방 조건을 확인합니다."],
+      cameras: ["카메라·구역", "등록 카메라와 위험구역 설정을 확인합니다."],
+      faces: ["얼굴 등록 관리", "등록 인원 목록과 얼굴 등록 기능을 확인합니다."],
+      control: ["알람·제어", "제어 모드, 승인 대기 이벤트, 출력 디바이스 처리 이력을 확인합니다."],
       system: ["시스템", "장비 자원과 카메라 처리 성능을 비교합니다."],
       settings: ["설정", "카메라 이름·상세위치·제원값 및 채널별 AI 모델을 확인하고 변경합니다."],
     };
@@ -2529,7 +2478,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       // API 키는 브라우저 저장소에 남기지 않고 현재 창의 메모리에만 유지한다.
       try { localStorage.removeItem("cctv-demo-api-key"); } catch {}
       $("api-key").value = "";
-      $("side-api-base").textContent = apiBase();
+
     }
     function headers(extra = {}) {
       const result = {
@@ -2688,6 +2637,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       state.sensorReadings = [];
       state.appearanceSearchRows = [];
       state.cameras = [];
+      renderStandaloneCameraFlows();
       state.cameraLoadError = "인증 실패";
       state.pendingCount = null;
       state.selectedEventId = "";
@@ -2697,7 +2647,6 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       setStatus(false, "인증 실패");
       $("stat-events").textContent = "-";
       $("stat-cameras").textContent = "-";
-      $("stat-pending").textContent = "-";
       $("stat-sensors").textContent = "-";
       const authErrorRow = (cols) => `<tr><td colspan="${cols}">${emptyState("인증에 실패했습니다.", "API 키 또는 권한을 확인한 뒤 다시 조회하세요.", "bad")}</td></tr>`;
       $("event-rows").innerHTML = authErrorRow(11);
@@ -2711,7 +2660,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       $("selected-search-detail").innerHTML = emptyState("인증에 실패했습니다.", "이전 스냅샷 상세를 지웠습니다.", "bad");
       $("selected-search-badge").textContent = "인증 필요";
       renderEventInspector(null);
-      renderPriorityEvent([]);
+      renderOverviewCharts([], false);
       renderCameraPreview();
       updateOpsSummary();
     }
@@ -2918,7 +2867,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
     }
     function eventSortTime(event) {
       const value = event?.received_at || event?.queued_at || event?.timestamp;
-      if (typeof value === "number") return value;
+      if (typeof value === "number") return value < 1e11 ? value : value / 1000;
       const parsed = Date.parse(value);
       return Number.isFinite(parsed) ? parsed / 1000 : 0;
     }
@@ -2971,49 +2920,284 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const target = $("event-sort-hint");
       if (target) target.textContent = eventSortHint();
     }
-    function renderPriorityEvent(items) {
-      // 미니PC 통합 관제에서는 좌측 이벤트를 4채널(1×4) 스택으로 유지해 단일 카드로 덮어쓰이지 않게 한다.
-      if (typeof window.__cctvRenderPriorityStack === "function") {
-        window.__cctvRenderPriorityStack(items || []);
-        return;
-      }
-      const target = $("priority-event");
-      if (!target) return;
+    // 장비 목록과 사건 목록은 독립적으로 갱신되므로 마지막 성공 표본을 양쪽에서 재사용한다.
+    const menuToggle = $("all-menu");
+    menuToggle.disabled = false;
+    menuToggle.addEventListener("click", () => {
+      menuToggle.setAttribute("aria-expanded", String(menuToggle.getAttribute("aria-expanded") !== "true"));
+    });
+    function closeMobileMenu() {
+      if (menuToggle.getAttribute("aria-expanded") !== "true") return;
+      menuToggle.setAttribute("aria-expanded", "false");
+      if (menuToggle.offsetWidth) menuToggle.focus();
+    }
+    $("nav").addEventListener("keydown", event => { if (event.key === "Escape") closeMobileMenu(); });
+    let inflowCounts = null;
+    let inflowTotal = 0;
+    let lastReceipt = null;
 
-      const event = sortEventsForDisplay(items || [], "priority")[0];
-      if (!event) {
-        target.className = "priority-event";
-        target.innerHTML = `
-          <div class="priority-copy">
-            <div class="priority-title"><span>최우선 이벤트 없음</span></div>
-            <div class="priority-meta">최근 이벤트를 불러오면 시연 중 먼저 봐야 할 항목을 여기에 고정합니다.</div>
-          </div>
-          <button data-jump="events">이벤트 확인</button>
-        `;
-        return;
+    // 일반 콘솔은 조회된 기록을, 미니PC는 보관 색인의 시각·일련번호가 고정된 집계를 사용한다.
+    let archiveInflow = null;
+    let inflowView = null;
+    let inflowRequest = null;
+    const archivePeriodLabel = "최근 60분 · 미니PC 보관 시각";
+    let inflowAsOf = 0;
+    const inflowClock = new Intl.DateTimeFormat("ko-KR", {timeZone:"Asia/Seoul", hourCycle:"h23", hour:"2-digit", minute:"2-digit", second:"2-digit"});
+    function inflowRow(item, time, recordId) {
+      const confidence = Number.isFinite(item.confidence) ? Math.round(item.confidence * 100) + "%" : "—";
+      const id = recordId == null ? "" : ' data-record-id="' + escapeHtml(recordId) + '"';
+      return `<tr${id}><td>${inflowClock.format(time)}</td><td>${escapeHtml(eventLabel(eventTypeKey(item)) || "미분류")}</td><td>${confidence}</td></tr>`;
+    }
+    function showInflowList() {
+      const dialog = $("camera-inflow-detail");
+      const records = inflowCounts?.get(dialog.dataset.camera) || [];
+      $("inflow-heading").textContent = dialog.dataset.name + " · " + records.length + "건";
+      $("inflow-period").textContent = "최근 조회 기록 · " + inflowClock.format(inflowAsOf - 3600000) + "–" + inflowClock.format(inflowAsOf) + " (한국 시각)";
+      $("inflow-events").innerHTML = [...records].sort((a,b) => b.time - a.time)
+        .map(({item,time}) => inflowRow(item,time)).join("") || '<tr><td colspan="3">이 카메라의 조회 범위에 사건이 없습니다.</td></tr>';
+    }
+    function setArchiveInflow(snapshot) {
+      // 이전 서버·색인 조회 실패와 실제 0건을 구분한다. 유효한 집계에서 빠진 카메라만 0건이다.
+      archiveInflow = null;
+      if (snapshot && Number.isSafeInteger(snapshot.end_ms) && snapshot.end_ms > 0 &&
+          Number.isFinite(new Date(snapshot.end_ms).getTime()) &&
+          Number.isSafeInteger(snapshot.watermark) && snapshot.watermark >= 0 &&
+          snapshot.counts && typeof snapshot.counts === "object" && !Array.isArray(snapshot.counts)) {
+        const counts = new Map(Object.entries(snapshot.counts));
+        if ([...counts.values()].every(count => Number.isSafeInteger(count) && count >= 0)) {
+          const total = [...counts.values()].reduce((sum, count) => sum + count, 0);
+          archiveInflow = { end_ms: snapshot.end_ms, watermark: snapshot.watermark, counts, total };
+        }
       }
+      renderCameraInflows();
+    }
+    function clearInflowView() {
+      inflowView = null;
+      inflowRequest?.abort();
+      inflowRequest = null;
+      $("inflow-events").replaceChildren();
+      $("inflow-heading").textContent = "카메라 사건";
+      $("inflow-period").textContent = "";
+      $("inflow-page-status").textContent = "";
+      $("inflow-pager").hidden = true;
+    }
+    async function loadInflowPage(offset) {
+      const view = inflowView;
+      if (!view) return;
+      const token = apiKey();
+      inflowRequest?.abort();
+      const controller = new AbortController();
+      inflowRequest = controller;
+      view.offset = offset;
+      const isCurrent = () => inflowView === view && inflowRequest === controller &&
+        $("camera-inflow-detail").open && apiKey() === token;
+      const status = $("inflow-page-status");
+      const rows = $("inflow-events");
+      rows.replaceChildren();
+      rows.closest(".inflow-list").scrollTop = 0;
+      status.textContent = "조회 중…";
+      $("inflow-prev").disabled = $("inflow-next").disabled = true;
+      $("inflow-retry").hidden = true;
+      const query = new URLSearchParams({camera_id:view.camera, end_ms:view.end_ms, watermark:view.watermark, offset});
+      try {
+        // 인증 토큰은 미니PC의 동일 출처 보관 API에만 보내며 상세 창이 열린 시점의 범위를 유지한다.
+        const response = await fetch("/api/v1/archive/inflow?" + query, {
+          headers:{Authorization:`Bearer ${token}`}, cache:"no-store", mode:"same-origin", redirect:"error", signal:controller.signal,
+        });
+        if (!isCurrent()) return;
+        if (response.status === 401 || response.status === 403) {
+          window.__cctvEdgeHooks.archiveAuthFailed();
+          return;
+        }
+        if (!response.ok) throw new Error();
+        const page = await response.json();
+        if (!isCurrent()) return;
+        if (!Number.isSafeInteger(page?.total) || page.total < 0 || page.offset !== offset ||
+            page.limit !== 50 || !Array.isArray(page.items)) throw new Error();
+        if (page.total !== view.count) {
+          status.textContent = "보관 기록이 변경되었습니다. 창을 닫고 최신 집계에서 다시 선택해 주세요.";
+          return;
+        }
+        if (page.items.length !== Math.min(50, page.total - offset) || page.items.some(item =>
+          !item || item.record_id == null || !Number.isFinite(Date.parse(item.stored_at)))) throw new Error();
+        rows.innerHTML = page.items.map(item => inflowRow(item, Date.parse(item.stored_at), item.record_id)).join("") ||
+          '<tr><td colspan="3">최근 60분에 보관된 사건이 없습니다.</td></tr>';
+        status.textContent = page.total ? `${offset + 1}–${offset + page.items.length} / ${page.total}건` : "0건";
+        $("inflow-prev").disabled = offset === 0;
+        $("inflow-next").disabled = offset + page.items.length >= page.total;
+      } catch {
+        if (!isCurrent()) return;
+        status.textContent = "상세 목록을 불러오지 못했습니다.";
+        $("inflow-retry").hidden = false;
+      }
+    }
+    if (ARCHIVE_ONLY) {
+      $("camera-inflow-heading").textContent = "카메라별 보관 기록";
+      $("camera-inflow-scope").textContent = archivePeriodLabel;
+      $("inflow-time-label").textContent = "보관 시각";
+      $("inflow-prev").addEventListener("click", () => loadInflowPage(inflowView.offset - 50));
+      $("inflow-next").addEventListener("click", () => loadInflowPage(inflowView.offset + 50));
+      $("inflow-retry").addEventListener("click", () => loadInflowPage(inflowView.offset));
+    }
+    $("inflow-close").disabled = false;
+    $("inflow-close").addEventListener("click", () => $("camera-inflow-detail").close());
+    $("camera-inflow-detail").addEventListener("close", () => {
+      if ($("camera-inflow-detail").open) return;
+      clearInflowView();
+      const camera = $("camera-inflow-detail").dataset.camera;
+      const card = [...$("overview-cameras-grid").querySelectorAll("[data-flow-camera]")].find(el => el.dataset.flowCamera === camera);
+      card?.querySelector(".inflow-open")?.focus();
+    });
 
-      const tone = eventVisualTone(event);
-      const title = eventLabel(eventTypeKey(event));
-      const time = fmtTime(event.received_at || event.queued_at || event.timestamp);
-      const camera = eventCameraId(event) || "-";
-      const confidence = fmtConfidence(event.confidence);
-      const actionButton = eventCameraId(event)
-        ? `<button data-camera-events="${escapeHtml(eventCameraId(event))}">카메라 이벤트</button>`
-        : `<button data-jump="events">이벤트 확인</button>`;
-      target.className = `priority-event ${tone === "critical" ? "critical" : tone === "warning" ? "warning" : ""}`;
-      target.innerHTML = `
-        <div class="priority-copy">
-          <div class="priority-title">
-            ${badge(title, eventBadgeTone(event))}
-            ${eventWarningBadge(event)}
-            ${isDemoEvent(event) ? badge("데모", "good") : ""}
-            <span>${escapeHtml(camera)}</span>
-          </div>
-          <div class="priority-meta">${time} · 신뢰도 ${confidence} · 점수 ${Math.round(eventRiskScore(event))} · 경고 단계 ${eventWarningLevel(event).label}</div>
-        </div>
-        ${actionButton}
-      `;
+    function chartTypeColor(name) {
+      const known = new Map([["사람","#2859bc"],["헬멧","#5796dd"],["헬멧 착용","#5796dd"],["낙상","#cf5b52"],["헬멧 미착용","#b37923"],["침입","#8959ac"],["기타 유형","#8995a5"],["미분류","#8995a5"]]);
+      if (known.has(name)) return known.get(name);
+      let hash = 0;
+      for (const char of name) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+      return "hsl(" + hash % 360 + " 49% 42%)";
+    }
+    function renderCameraInflows() {
+      for (const card of $("overview-cameras-grid").querySelectorAll("[data-flow-camera]")) {
+        let row = card.querySelector(".camera-inflow");
+        if (!row) {
+          row = document.createElement("div");
+          row.className = "camera-inflow";
+          row.innerHTML = '<span class="inflow-track" aria-hidden="true"><i></i></span><strong></strong>';
+          const open = document.createElement("button");
+          open.type = "button";
+          open.className = "inflow-open";
+          open.setAttribute("aria-haspopup","dialog");
+          open.addEventListener("click", () => {
+            const dialog = $("camera-inflow-detail");
+            dialog.dataset.camera = card.dataset.flowCamera;
+            dialog.dataset.name = card.querySelector(".camera-title-name")?.textContent || card.dataset.flowCamera;
+            if (!ARCHIVE_ONLY) {
+              showInflowList();
+              dialog.showModal();
+              return;
+            }
+            if (!archiveInflow || !apiKey()) return;
+            const { end_ms, watermark, counts } = archiveInflow;
+            const camera = card.dataset.flowCamera;
+            const count = counts.get(camera) || 0;
+            inflowView = {camera, count, end_ms, watermark, offset:0};
+            $("inflow-heading").textContent = dialog.dataset.name + " · " + count + "건";
+            $("inflow-period").textContent = archivePeriodLabel + " · " + inflowClock.format(end_ms - 3600000) + "–" + inflowClock.format(end_ms) + " (한국 시각) · 동일 사건의 후속 기록 포함";
+            $("inflow-pager").hidden = false;
+            dialog.showModal();
+            loadInflowPage(0);
+          });
+          card.append(row,open);
+        }
+        const known = ARCHIVE_ONLY ? Boolean(archiveInflow) : Boolean(inflowCounts);
+        const count = ARCHIVE_ONLY ? (archiveInflow?.counts.get(card.dataset.flowCamera) ?? 0) :
+          (inflowCounts?.get(card.dataset.flowCamera)?.length ?? 0);
+        const total = ARCHIVE_ONLY ? archiveInflow?.total : inflowTotal;
+        const label = known ? count + "건" : "미확인";
+        const unit = ARCHIVE_ONLY ? "보관 기록" : "사건";
+        const open = card.querySelector(".inflow-open");
+        open.disabled = !known;
+        open.setAttribute("aria-label",(card.querySelector(".camera-title-name")?.textContent || card.dataset.flowCamera) + " 최근 60분 " + unit + " " + label + (known ? " 보기" : ""));
+        row.lastElementChild.textContent = label;
+        row.firstElementChild.firstElementChild.style.width = (total ? 100 * count / total : 0) + "%";
+      }
+    }
+
+    function renderReceiptAge(now) {
+      const seconds = Math.max(0, Math.floor((now - lastReceipt.time) / 1000));
+      const amount = seconds < 60 ? seconds + "초" : seconds < 3600 ? Math.floor(seconds / 60) + "분" :
+        seconds < 86400 ? Math.floor(seconds / 3600) + "시간" : Math.floor(seconds / 86400) + "일";
+      $("last-receipt").textContent = amount + " 전";
+    }
+    if (!ARCHIVE_ONLY || document.body.dataset.edgeGateway === "enabled") setInterval(() => {
+      if (lastReceipt && !document.hidden && $("tab-overview").classList.contains("active")) renderReceiptAge(Date.now());
+    }, 1000);
+
+    function overviewChartData(items, now) {
+      // 새 조회마다 같은 시간창을 다시 집계해 반복 수신한 목록이 중복 누적되지 않게 한다.
+      const start = now - 3600000;
+      const bins = Array(12).fill(0);
+      const counts = new Map();
+      const cameras = new Map();
+      let latest = null;
+      let undated = 0;
+      for (const item of items) {
+        const value = item.received_at ?? item.queued_at ?? item.timestamp;
+        const time = typeof value === "number" ? (value < 1e11 ? value * 1000 : value) : Date.parse(value);
+        if (!Number.isFinite(time)) { undated++; continue; }
+        const camera = eventCameraId(item);
+        // 발생·대기 시각으로 마지막 수신을 추정하지 않는다. 수신 표시는 60분 이전 기록도 포함한다.
+        if (item.received_at != null && time <= now && (!latest || time > latest.time)) latest = { time, camera };
+        if (time < start || time > now) continue;
+        if (camera) {
+          if (!cameras.has(camera)) cameras.set(camera, []);
+          cameras.get(camera).push({item,time});
+        }
+        bins[Math.min(11, Math.floor((time - start) / 300000))]++;
+        const type = eventTypeKey(item);
+        const name = type ? eventLabel(type) : "미분류";
+        counts.set(name, (counts.get(name) || 0) + 1);
+      }
+      const groups = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "ko"));
+      if (groups.length > 5) groups.push(["기타 유형", groups.splice(4).reduce((sum, entry) => sum + entry[1], 0)]);
+      return { bins, groups, cameras, latest, total: bins.reduce((sum, n) => sum + n, 0), undated };
+    }
+
+    function renderOverviewCharts(items, observed, now = Date.now()) {
+      const ring = $("event-mix"), legend = $("mix-legend"), plot = $("event-flow");
+      if (!ring || !legend || !plot) return;
+      const { bins, groups, cameras, latest, total, undated } = overviewChartData(observed ? items : [], now);
+      const unknown = !observed || (items.length > 0 && undated === items.length);
+      const clock = ms => new Date(ms).toLocaleTimeString("ko-KR", {timeZone:"Asia/Seoul",hourCycle:"h23",hour:"2-digit",minute:"2-digit"});
+      if (!ARCHIVE_ONLY) {
+        inflowCounts = unknown ? null : cameras;
+        inflowTotal = total;
+        inflowAsOf = now;
+        const detail = $("camera-inflow-detail");
+        if (detail.open) {
+          if (unknown) detail.close();
+          else showInflowList();
+        }
+        renderCameraInflows();
+      }
+      lastReceipt = latest;
+      const receipt = $("last-receipt");
+      if (latest) renderReceiptAge(now);
+      else receipt.textContent = observed && !items.length ? "기록 없음" : "미확인";
+      $("receipt-camera").textContent = latest ? (latest.camera || "카메라 미상") + " · " + clock(latest.time) : "현재 조회 범위";
+      // 미니PC 오늘(KST) 전체 보관 집계가 연결된 경우 도넛·시간별 차트·상단 누적 KPI를 모두 같은 기준으로 통일한다.
+      if (typeof window.__cctvRenderHourlyChart === "function" && window.__cctvRenderHourlyChart()) return;
+      $("mix-count").textContent = unknown ? "—" : String(total);
+      $("chart-scope").textContent = observed
+        ? `목록 필터 적용 · 최근 조회 ${items.length}건 기준 · ${clock(now)} 갱신${undated ? " · 시각 미상 " + undated + "건 제외" : ""}`
+        : "사건 조회 대기";
+      const colors = groups.map(([name]) => chartTypeColor(name));
+      let offset = 0;
+      const stops = groups.map(([, count], index) => {
+        const from = offset;
+        offset += count / total * 100;
+        return `${colors[index]} ${from}% ${offset}%`;
+      });
+      ring.style.background = stops.length ? "conic-gradient(" + stops.join(",") + ")" : "";
+      const empty = unknown ? "집계할 기록을 확인하지 못했습니다." : "최근 60분에 해당하는 기록이 없습니다.";
+      legend.innerHTML = groups.map(([name,count], i) =>
+        `<li><i style="background:${colors[i]}"></i><span>${escapeHtml(name)}</span><b>${count}건</b><small>${Math.round(count/total*100)}%</small></li>`
+      ).join("") || `<li class="chart-empty">${empty}</li>`;
+      if (!total) { plot.textContent = empty; return; }
+
+      const peak = Math.max(...bins);
+      const top = Math.max(2, Math.ceil(peak / 2) * 2);
+      const start = now - 3600000;
+      const x = i => 34 + (i + .5) * 420 / 12;
+      const y = count => 126 - 108 * count / top;
+      const points = bins.map((count,i) => x(i) + "," + y(count)).join(" ");
+      const grid = [0,top/2,top].map(tick =>
+        `<path d="M34 ${y(tick)}h420" class="plot-grid"/><text x="24" y="${y(tick)+4}" text-anchor="end">${tick}</text>`).join("");
+      const ticks = [0,3,6,9,12].map(i =>
+        `<text class="${i === 3 || i === 9 ? "minor-tick" : "major-tick"}" x="${34+i*35}" y="148" text-anchor="middle">${clock(start+i*300000)}</text>`).join("");
+      const dots = bins.map((count,i) =>
+        `<circle cx="${x(i)}" cy="${y(count)}" r="3.7"><title>${clock(start+i*300000)}–${clock(start+(i+1)*300000)} · ${count}건</title></circle>`).join("");
+      plot.innerHTML = `<svg viewBox="0 0 480 158" role="img" aria-label="최근 60분, 5분당 기록 수. 오래된 순서로 ${bins.join(", ")}건"><defs><linearGradient id="flow-fill" x2="0" y2="1"><stop stop-color="#3978dc" stop-opacity=".23"/><stop offset="1" stop-color="#3978dc" stop-opacity=".015"/></linearGradient></defs>${grid}<polygon points="${x(0)},126 ${points} ${x(11)},126" fill="url(#flow-fill)"/><polyline points="${points}"/>${dots}${ticks}</svg>`;
     }
     function latestCameraEvent(cameraId) {
       return (state.events || []).find((event) => String(event.camera_id || "") === String(cameraId));
@@ -3121,6 +3305,20 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       if (state.cameras[0] && !$("zone-camera").value) $("zone-camera").value = state.cameras[0].id;
       if (state.cameras[0] && !$("model-camera").value) $("model-camera").value = state.cameras[0].id;
     }
+    const navGroups = [...document.querySelectorAll("#nav .nav-group")];
+    const navButtons = [...document.querySelectorAll("#nav button")];
+    const previousNav = window.history.state?.consoleNav;
+    let navReady = false;
+
+    // 인증 정보와 분리해 브라우저의 현재 방문 기록에 메뉴 선택과 펼침 상태만 남긴다.
+    function rememberNav() {
+      if (!navReady) return;
+      const current = document.querySelector("#nav button.active");
+      const open = navGroups.filter(group => group.open).map(group => group.dataset.group);
+      const consoleNav = {tab: current.dataset.tab, open};
+      window.history.replaceState({...window.history.state, consoleNav}, "");
+    }
+
     function switchTab(name) {
       const systemEnabled = document.body.dataset.nodeStatus === "enabled" || document.body.dataset.automaticMode === "enabled";
       const liveEnabled = document.body.dataset.liveStreams === "enabled";
@@ -3135,12 +3333,20 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       document.querySelectorAll(".tab").forEach((el) => el.classList.remove("active"));
       document.querySelectorAll(".nav button").forEach((el) => {
         const active = el.dataset.tab === name;
+        if (active) {
+          // 경로와 사이드바가 같은 그룹 이름을 쓰도록 선택한 메뉴에서 직접 읽는다.
+          const group = el.closest(".nav-group");
+          group.open = true;
+          $("page-group").textContent = group.querySelector("summary").textContent.trim();
+        }
         el.classList.toggle("active", active);
         el.setAttribute("aria-selected", active ? "true" : "false");
       });
+      if (menuToggle.getAttribute?.("aria-expanded") === "true") closeMobileMenu();
       $(`tab-${name}`).classList.add("active");
       $("page-title").textContent = pageCopy[name][0];
       $("page-desc").textContent = pageCopy[name][1];
+      rememberNav();
       if (!ARCHIVE_ONLY && name === "live") renderCameraPreview();
       if (ARCHIVE_ONLY && !edgeEnabled) return;
       if (ARCHIVE_ONLY && edgeEnabled && !apiKey()) return;
@@ -3148,7 +3354,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       if (name === "events") loadEvents();
       if (name === "sensors") loadSensorReadings();
       if (name === "appearance") loadAppearanceBundle();
-      if (name === "cameras") loadCameras().then(() => Promise.allSettled([loadZoneEditor(), loadModelSettings()])).catch(() => {});
+      if (name === "cameras") loadCameras().then(() => loadZoneEditor()).catch(() => {});
       if (name === "faces") loadFaces();
       if (name === "control") loadControlBundle();
     }
@@ -3177,6 +3383,15 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       updateOpsSummary();
       return body;
     }
+    function renderStandaloneCameraFlows() {
+      if (ARCHIVE_ONLY) return;
+      const grid = $("overview-cameras-grid");
+      grid.innerHTML = state.cameras.map(cam => `<div class="overview-cam-card" data-flow-camera="${escapeHtml(cam.id)}"><strong class="camera-title-name">${escapeHtml(cam.name || cam.id)}</strong></div>`).join("");
+      if (!state.cameras.length) grid.textContent = "표시할 카메라가 없습니다.";
+      $("overview-cameras-count").textContent = state.cameras.length + "대";
+      renderCameraInflows();
+    }
+
     async function loadCameras() {
       let cameraResponse = null;
       try {
@@ -3190,6 +3405,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         }));
       } catch (error) {
         state.cameras = [];
+        renderStandaloneCameraFlows();
         state.cameraLoadError = error.message || "연결 실패";
         setServiceCard("svc-stream", "bad", "카메라 목록 연결 실패");
         $("stat-cameras").textContent = "-";
@@ -3201,6 +3417,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         showToast("카메라 목록 조회 실패: " + state.cameraLoadError);
         return { data: [] };
       }
+      renderStandaloneCameraFlows();
       const streamableCount = state.cameras.filter((camera) => camera.stream_available).length;
       setServiceCard(
         "svc-stream",
@@ -3209,7 +3426,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
           ? `등록 ${state.cameras.length}개 · 스트림 설정 ${streamableCount}개`
           : "등록된 카메라 없음"
       );
-      $("stat-cameras").textContent = String(state.cameras.length);
+      $("stat-cameras").textContent = state.cameras.length + "대";
       fillCameraSelects();
       $("camera-rows").innerHTML = state.cameras.length ? state.cameras.map((camera) => `
         <tr>
@@ -3256,6 +3473,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         : "모델 API를 조회하세요.";
     }
     async function loadModelSettings() {
+      if (ARCHIVE_ONLY) return;
+      $("save-models").disabled = true;
       const cameraId = $("model-camera").value || state.cameras[0]?.id || "";
       if (!cameraId) {
         showToast("카메라를 먼저 불러오세요.");
@@ -3263,10 +3482,13 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       }
       $("model-camera").value = cameraId;
       const body = await modelRequest(`/cameras/${encodeURIComponent(cameraId)}/models`);
+      if ($("model-camera").value !== cameraId) return;
+      $("save-models").disabled = !body.model_settings || body.managed_by === "orchestration";
       state.modelSettings[cameraId] = body.model_settings || {};
       renderModelSettings(state.modelSettings[cameraId], body.managed_by || "");
     }
     async function saveModelSettings() {
+      if (ARCHIVE_ONLY) return;
       const cameraId = $("model-camera").value || state.cameras[0]?.id || "";
       if (!cameraId) {
         showToast("카메라를 선택하세요.");
@@ -3311,8 +3533,17 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       }
     }
     async function selectModelCamera(cameraId) {
-      $("model-camera").value = cameraId;
-      await loadModelSettings();
+      document.querySelector('#nav [data-tab="settings"]')?.click();
+      $("settings-tab-cctv").click();
+      if (ARCHIVE_ONLY) {
+        const card = [...document.querySelectorAll("[data-settings-camera]")].find(el => el.dataset.settingsCamera === cameraId);
+        card?.querySelector(".settings-model-row button:enabled")?.focus();
+        return;
+      }
+      if ($("model-camera").value !== cameraId) {
+        $("model-camera").value = cameraId;
+        await loadModelSettings();
+      }
     }
     window.selectModelCamera = selectModelCamera;
     function renderZoneSummary() {
@@ -3763,6 +3994,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       root.querySelectorAll("iframe[data-camera-frame]").forEach((frame) => bindCameraStreamFrame(frame));
     }
     async function loadEvents() {
+      const requestedKey = apiKey();
       const eventTypeSelect = $("event-type");
       const cameraId = $("event-camera").value;
       if (isZoneEventType(eventTypeSelect.value) && !hasZonesForEventFilter(cameraId)) {
@@ -3785,6 +4017,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         // 클라이언트 시연 배열을 운영 목록에 섞지 않고 서버가 반환한 사건만 표시한다.
         state.events = Array.isArray(body.items) ? body.items : [];
         await loadEventReviewSummary();
+        if (requestedKey !== apiKey()) return;
         const displayEvents = sortEventsForDisplay(state.events);
         $("stat-events").textContent = String(body.total ?? state.events.length);
         if (!state.selectedEventId || !state.events.some((item) => eventReviewId(item) === state.selectedEventId)) {
@@ -3792,8 +4025,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         }
         renderEventInspector(state.events.find((item) => eventReviewId(item) === state.selectedEventId));
         renderEventRows("event-rows", displayEvents, 11);
-        renderEventRows("overview-events", displayEvents.slice(0, 8), 4, true);
-        renderPriorityEvent(state.events);
+        renderEventRows("overview-events", sortEventsForDisplay(state.events,"recent").slice(0, 8), 4, true);
+        renderOverviewCharts(state.events, Array.isArray(body.items));
         updateEventSortHint();
         updateOpsSummary();
       } catch (error) {
@@ -3805,7 +4038,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         state.selectedEventId = "";
         $("stat-events").textContent = "-";
         renderEventInspector(null);
-        renderPriorityEvent([]);
+        renderOverviewCharts([], false);
         $("event-rows").innerHTML = `<tr><td colspan="11">${emptyState("이벤트 조회 실패", "Public API 연결 상태를 확인하세요.", "bad")}</td></tr>`;
         $("overview-events").innerHTML = `<tr><td colspan="4">${emptyState("이벤트 조회 실패", "Public API 연결 상태를 확인하세요.", "bad")}</td></tr>`;
         updateEventSortHint();
@@ -3820,7 +4053,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         const rowClass = visualTone === "normal" ? "" : ` class="event-row-${visualTone}"`;
         const typeBadge = `${isDemoEvent(event) ? badge("시연", "warn") + " " : ""}${badge(eventLabel(eventTypeKey(event)), eventBadgeTone(event))}`;
         if (compact) {
-          return `<tr${rowClass}><td>${fmtTime(event.received_at || event.timestamp)}</td><td>${typeBadge} ${eventWarningBadge(event)}</td><td><code>${escapeHtml(eventCameraId(event) || "-")}</code></td><td>${Number(event.confidence || 0).toFixed(2)}</td></tr>`;
+          return `<tr${rowClass}><td>${fmtTime(eventSortTime(event))}</td><td>${typeBadge} ${eventWarningBadge(event)}</td><td><code>${escapeHtml(eventCameraId(event) || "-")}</code></td><td>${Number(event.confidence || 0).toFixed(2)}</td></tr>`;
         }
         const target = eventTargetLabel(event);
         return `<tr${rowClass}>
@@ -3938,7 +4171,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       event.review_status = body.data?.status || status;
       event.reviewed_at = body.data?.reviewed_at || new Date().toISOString();
       renderEventRows("event-rows", sortEventsForDisplay(state.events), 11);
-      renderEventRows("overview-events", sortEventsForDisplay(state.events).slice(0, 8), 4, true);
+      renderEventRows("overview-events", sortEventsForDisplay(state.events,"recent").slice(0, 8), 4, true);
       await loadEventReviewSummary();
       showToast("이벤트 검수 저장 완료");
     }
@@ -4574,7 +4807,6 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const body = await request("/api/v1/control/pending");
       const items = sortEventsForDisplay(body.data || []);
       state.pendingCount = items.length;
-      $("stat-pending").textContent = String(items.length);
       $("pending-rows").innerHTML = items.length ? items.map((item) => `
         <tr>
           <td>${fmtTime(item.queued_at)}</td>
@@ -4627,7 +4859,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const silent = Boolean(options.silent);
       if (refreshInFlight) return;
       refreshInFlight = true;
-      $("side-api-base").textContent = apiBase();
+
       try {
         await Promise.allSettled([
           loadHealth(),
@@ -4686,8 +4918,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
           try { localStorage.setItem("cctvDemoEventSort", $("event-sort").value); } catch {}
           updateEventSortHint();
           renderEventRows("event-rows", sortEventsForDisplay(state.events), 11);
-          renderEventRows("overview-events", sortEventsForDisplay(state.events).slice(0, 8), 4, true);
-          renderPriorityEvent(state.events);
+          renderEventRows("overview-events", sortEventsForDisplay(state.events,"recent").slice(0, 8), 4, true);
           await Promise.allSettled([loadPending(), loadActionEvents()]);
         });
       }
@@ -4726,15 +4957,6 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       if (expandButton) openCameraModal(expandButton.dataset.expandCamera, expandButton);
     });
     $("camera-preview").addEventListener("dblclick", handleCameraDoubleClick);
-    $("priority-event").addEventListener("click", (event) => {
-      const eventsButton = event.target.closest("[data-camera-events]");
-      if (eventsButton) {
-        focusCameraEvents(eventsButton.dataset.cameraEvents);
-        return;
-      }
-      const jumpButton = event.target.closest("[data-jump]");
-      if (jumpButton) switchTab(jumpButton.dataset.jump);
-    });
       if (!ARCHIVE_ONLY) {
         $("camera-modal-backdrop").addEventListener("cancel", (event) => {
           event.preventDefault();
@@ -4924,7 +5146,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         // 개발 작업중(외형검색·얼굴인식) 메뉴는 클릭을 막고 작업중으로 표시한다.
         if (button.dataset.wip === "true" || button.dataset.tab === "appearance" || button.dataset.tab === "faces") {
           button.disabled = true;
-          button.title = "개발 작업중";
+          button.title = "준비 중";
           return;
         }
         const allowed = edgeEnabled
@@ -4937,24 +5159,34 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         else button.addEventListener("click", () => switchTab(button.dataset.tab));
       });
       $("live-jump-archive").addEventListener("click", () => switchTab("archive"));
-      switchTab(edgeEnabled ? (liveEnabled ? "live" : "overview") : (standaloneEnabled ? "overview" : "archive"));
+      // 전체 관제 또는 현장 단독 관제는 개요로 시작하고 보관 전용의 기존 접근 제한은 유지한다.
+      switchTab(edgeEnabled || standaloneEnabled ? "overview" : "archive");
       $("side-status").textContent = edgeEnabled
         ? "통합 관제 (전체 메뉴)"
         : (standaloneEnabled ? "현장 단독 관제" : (liveEnabled ? "보관·4채널 관제" : "보관 조회 전용"));
-      $("side-api-base").textContent = edgeEnabled
-        ? "미니PC 통합 게이트웨이"
-        : (standaloneEnabled ? "미니PC 단독 관제" : "미니PC 저장소");
       $("last-refresh").textContent = (edgeEnabled || standaloneEnabled) ? "인증 대기" : "보관 화면에서 수동 조회";
-      $("archive-frame").src = "/archive";
+      // 통합 화면에는 셸의 경로 제목이 있으므로 프레임 안의 같은 제목만 접는다.
+      const archiveFrame = $("archive-frame");
+      archiveFrame.addEventListener("load", () => archiveFrame.contentDocument?.documentElement.classList.add("console-embedded"));
+      archiveFrame.src = "/archive";
     }
 
     window.__cctvEdgeHooks = {
       initializeUrls: initializeServiceUrls,
       bindEvents: bindOperationalConsoleEvents,
       refreshOverview: refreshEdgeOverview,
+      renderCameraInflows,
       switchTab,
       clearAuthViews: clearSensitiveViewOnAuthFailure,
-      setToken: (token) => { $("api-key").value = token || ""; },
+      setArchiveInflow,
+      setToken: (token) => {
+        if (ARCHIVE_ONLY && (!token || apiKey() !== token)) {
+          clearInflowView();
+          if ($("camera-inflow-detail").open) $("camera-inflow-detail").close();
+          setArchiveInflow(null);
+        }
+        $("api-key").value = token || "";
+      },
       // 라이브 좌측 기록창이 기존 경고 단계·라벨 분류를 그대로 재사용하도록 노출한다.
       request,
       eventWarningLevel,
@@ -4972,12 +5204,20 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       // 자동 ON/OFF 프록시가 설정된 경우에만 운영자 제어 모듈을 연결한다.
       if (document.body.dataset.automaticMode === "enabled") import('/automatic-console.mjs');
       // 엣지 게이트웨이 또는 현장 단독 관제 모드에서는 통합 인증·개요·위험 알림·저장소 상태 모듈을 연결한다.
-      if (document.body.dataset.edgeGateway === "enabled" || document.body.dataset.standaloneConsole === "enabled") import('/edge-console.mjs').then(m => m.mountEdgeConsole(document, window));
+      if (document.body.dataset.edgeGateway === "enabled" || document.body.dataset.standaloneConsole === "enabled") {
+        import('/edge-console.mjs').then(m => m.mountEdgeConsole(document, window));
+      }
     } else {
       document.querySelectorAll("#nav button").forEach((button) => button.addEventListener("click", () => switchTab(button.dataset.tab)));
+      // 직접 API에 연결하는 콘솔의 모델 설정도 CCTV 탭에서만 연다.
+      document.querySelectorAll("[data-settings-tab]").forEach(button => button.addEventListener("click", () => {
+        document.querySelectorAll("[data-settings-tab]").forEach(tab => tab.setAttribute("aria-selected", String(tab === button)));
+        document.querySelectorAll("[data-settings-panel]").forEach(pane => pane.classList.toggle("active", pane.dataset.settingsPanel === button.dataset.settingsTab));
+        if (button.dataset.settingsTab === "cctv" && $("model-camera").value) loadModelSettings().catch(error => showToast(error.message));
+      }));
       bindOperationalConsoleEvents();
       ["api-base", "media-base", "stream-base", "zone-base", "face-base", "model-base"].forEach((id) => $(id).addEventListener("change", () => {
-        $("side-api-base").textContent = apiBase();
+
         if ($("tab-live").classList.contains("active")) renderCameraPreview();
         if (id === "stream-base" && $("tab-cameras").classList.contains("active")) loadZoneEditor();
         refreshServiceSummary();
@@ -4987,6 +5227,22 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       refreshAll();
       setInterval(() => refreshAll({ silent: true }), AUTO_REFRESH_INTERVAL_MS);
     }
+    // 첫 화면의 메뉴 동작을 재사용해 연결 세션과 탭별 갱신 절차를 유지한다.
+    const homeMenu = document.querySelector("#nav button.active");
+    // 현재 모드에서 실제로 허용된 탭만 복원하고 로고의 목적지는 기본 첫 화면으로 유지한다.
+    if (Array.isArray(previousNav?.open)) {
+      for (const group of navGroups) group.open = previousNav.open.includes(group.dataset.group);
+    }
+    const lastMenu = navButtons.find(button => button.dataset.tab === previousNav?.tab
+      && !button.disabled && (ARCHIVE_ONLY || button.dataset.tab !== "archive"));
+    if (lastMenu && lastMenu !== homeMenu) lastMenu.click();
+    (lastMenu || homeMenu).closest(".nav-group").open = true;
+    navReady = true;
+    for (const group of navGroups) group.addEventListener("toggle", rememberNav);
+    $("brand-home").addEventListener("click", () => {
+      homeMenu.click();
+      window.scrollTo(0, 0);
+    });
   </script>
 </body>
 </html>

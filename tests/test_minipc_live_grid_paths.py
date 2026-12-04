@@ -21,6 +21,10 @@ def test_camera_listing_retains_detail_and_only_exposes_valid_grid_paths(tmp_pat
     assert "grid_webrtc_path" not in listed({})
     entry = listed({"grid_webrtc_path": "/webrtc/ptz-grid"})
     assert (entry["webrtc_path"], entry["grid_webrtc_path"]) == ("/webrtc/ptz/", "/webrtc/ptz-grid/")
+    both = listed({"raw_webrtc_path": "/webrtc/ptz_raw", "grid_webrtc_path": "/webrtc/ptz-grid/"})
+    assert both["raw_webrtc_path"] == "/webrtc/ptz_raw/" and both["grid_webrtc_path"] == entry["grid_webrtc_path"]
+    with pytest.raises(ValueError):
+        listed({"raw_webrtc_path": "/webrtc/another_raw/"})
     for invalid in ["//other/path", "rtsp://example.invalid/stream", "/webrtc/../private", 2]:
         with pytest.raises(ValueError):
             listed({"grid_webrtc_path": invalid})

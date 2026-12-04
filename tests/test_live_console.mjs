@@ -70,6 +70,10 @@ function buildDoc(nodeStatus = 'enabled') {
   register('[data-live-message]', '', 'span');
   register('[data-live-mode-webrtc]', '', 'button');
   register('[data-live-mode-preview]', '', 'button');
+  register('', 'live-display-controls');
+  register('[data-live-display-target]', '', 'select');
+  register('[data-live-display="annotated"]', '', 'button');
+  register('[data-live-display="raw"]', '', 'button');
   register('', 'camera-preview', 'div');
   register('', 'camera-modal-backdrop', 'dialog');
   register('', 'camera-modal-title', 'strong');
@@ -100,7 +104,7 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
           preview_configured: true,
           cameras: [
             {camera_id: 'camera_100', name: '폴 100', origin_node: 'jetson-a', webrtc_path: '/webrtc/camera_100/'},
-            {camera_id: 'camera_200', name: '폴 200', origin_node: 'jetson-a', webrtc_path: '/webrtc/camera_200/', grid_webrtc_path: '/webrtc/camera_200-grid/'},
+            {camera_id: 'camera_200', name: '폴 200', origin_node: 'jetson-a', webrtc_path: '/webrtc/camera_200/', grid_webrtc_path: '/webrtc/camera_200-grid/', raw_webrtc_path: '/webrtc/camera_200_raw/'},
           ],
         }),
       };
@@ -177,7 +181,7 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
     // camera_200은 정상 video 준비 시 실시간 WebRTC로 전환되고 오프로딩 배지를 표시한다.
     iframe200.contentDocument = {querySelector: () => ({readyState: 4, addEventListener() {}})};
     iframe200.dispatch('load');
-    assert.equal(card200.children[1].children[1].children[0].textContent, '실시간 WebRTC');
+    assert.equal(card200.children[1].children[1].children[0].textContent, '탐지 영상');
     assert.match(card200.children[1].children[1].children[1].textContent, /대체 실행 \(A→B\).*추론 9\.5 FPS/);
 
     // 채널 화면 클릭(zoomSurface 단일 클릭) 및 확대 버튼 클릭 → 모달 열림 → 닫기 시 정리 및 포커스 복귀
@@ -188,10 +192,19 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
     assert.equal(doc.getElementById('camera-modal-frame').src, '/webrtc/camera_200/');
     assert.equal(iframe100.src, undefined);
     assert.equal(iframe200.src, undefined);
+    doc.querySelector('[data-live-display="raw"]').dispatch('click');
+    assert.equal(doc.getElementById('camera-modal-frame').src, '/webrtc/camera_200_raw/');
+    assert.equal(iframe200.src, undefined);
+    doc.querySelector('[data-live-display="annotated"]').dispatch('click');
+    assert.equal(doc.getElementById('camera-modal-frame').src, '/webrtc/camera_200/');
     doc.getElementById('camera-modal-close').dispatch('click');
     assert.equal(doc.getElementById('camera-modal-backdrop').open, false);
     assert.equal(doc.getElementById('camera-modal-frame').src, undefined);
     assert.equal(iframe100.src, '/webrtc/camera_100/');
+    assert.equal(iframe200.src, '/webrtc/camera_200-grid/');
+    doc.querySelector('[data-live-display="raw"]').dispatch('click');
+    assert.equal(iframe200.src, '/webrtc/camera_200_raw/');
+    doc.querySelector('[data-live-display="annotated"]').dispatch('click');
     assert.equal(iframe200.src, '/webrtc/camera_200-grid/');
     assert.equal(doc.activeElement, expand200);
 

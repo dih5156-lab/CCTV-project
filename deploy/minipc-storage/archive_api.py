@@ -28,10 +28,13 @@ from http import HTTPStatus
 from http.client import HTTPSConnection
 from itertools import groupby
 from pathlib import Path
+from socketserver import ThreadingMixIn
 from urllib.parse import parse_qs, urlsplit
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 import receive
+from edge_gateway import MAX_UPSTREAM_RESPONSE, EdgeGatewayProxy, is_edge_gateway_path
+from live_streams import LiveStreamProxy
 from node_status import identifier, project_nodes, project_ownership
 
 PREFIX = "/api/v1/archive/events"
@@ -48,14 +51,42 @@ RECORD = re.compile(r"([a-f0-9]{32}):([1-9][0-9]{0,9})")
 IMAGE = re.compile(r"[a-f0-9]{64}\.(jpg|jpeg|png)")
 NODES_PATH = "/api/v1/system/nodes"
 ARCHIVE_SUMMARY_PATH = "/api/v1/archive/summary"
+ARCHIVE_INFLOW_PATH = "/api/v1/archive/inflow"
+INFLOW_PAGE_SIZE = 50
+# 목록과 상세가 같은 보관 시각 범위와 색인 상한을 사용해야 조회 중 새 기록이 들어와도 일치한다.
+_INFLOW_SOURCE = (
+    # v2 기본키(batch,line)로만 조회해, 각 배치에서 event_camera의 같은 카메라 전체를 다시 읽는 계획을 막는다.
+    " FROM batches CROSS JOIN events INDEXED BY sqlite_autoindex_events_1 USING(batch)"
+    " WHERE batches.stamp > ? AND batches.stamp <= ? AND events.rowid <= ?"
+)
 STORAGE_HEALTH_PATH = "/api/v1/system/storage-health"
-MODE_PATH = "/v1/orchestration/automatic-mode"
+HARDWARE_SPECS_PATH = "/api/v1/system/hardware-specs"
 KST = timezone(timedelta(hours=9))
 ALERT_EVENT_TYPES = ("fall_detected", "head")
-STATIC = {"/node-status.mjs": ("node-status.mjs", "text/javascript; charset=utf-8"),"/automatic-mode.mjs": ("automatic-mode.mjs", "text/javascript; charset=utf-8"),
-          "/automatic-console.mjs": ("automatic-console.mjs", "text/javascript; charset=utf-8"),"/archive": ("archive.html", "text/html; charset=utf-8"),
-          "/archive.js": ("archive.js", "text/javascript; charset=utf-8"),
-          "/archive.css": ("archive.css", "text/css; charset=utf-8")}
+LIVE_CAMERAS_PATH = "/api/v1/live/cameras"
+CAMERA_LOCATIONS_PATH = "/api/v1/live/camera-locations"
+LIVE_PREVIEW_RE = re.compile(r"/api/v1/live/cameras/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/inference-preview\Z")
+CAMERA_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+DEVICE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
+MODE_PATH = "/v1/orchestration/automatic-mode"
+AUTO_SESSION_PATH = "/api/v1/console/session"
+# 글꼴과 스타일은 고정된 두 경로로만 제공하며 조회 데이터의 인증은 유지한다.
+STATIC = {
+    "/sawwave-ci.png": ("sawwave-ci.png", "image/png"),
+
+    "/console-design.css": ("console-design.css", "text/css; charset=utf-8"),
+    "/fonts/PretendardVariable.woff2": ("fonts/PretendardVariable.woff2", "font/woff2"),
+    "/node-status.mjs": ("node-status.mjs", "text/javascript; charset=utf-8"),
+    "/live-console.mjs": ("live-console.mjs", "text/javascript; charset=utf-8"),
+    "/edge-console.mjs": ("edge-console.mjs", "text/javascript; charset=utf-8"),
+    "/automatic-mode.mjs": ("automatic-mode.mjs", "text/javascript; charset=utf-8"),
+    "/automatic-console.mjs": ("automatic-console.mjs", "text/javascript; charset=utf-8"),
+    "/archive": ("archive.html", "text/html; charset=utf-8"),
+    "/archive.js": ("archive.js", "text/javascript; charset=utf-8"),
+    "/archive.css": ("archive.css", "text/css; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/favicon.ico": ("favicon.svg", "image/svg+xml"),
+}
 
 
 class APIError(Exception):
@@ -718,6 +749,70 @@ def _read_release_id(asset_dir):
     return value.strip()[:64] if isinstance(value, str) and value.strip() else None
 
 
+def _inflow_bounds(end_ms, watermark):
+    return ((end_ms - 3600000) / 1000, end_ms / 1000, watermark)
+
+
+def inflow_page(root, query):
+    """요약 시점의 보관 기록을 카메라별로 조회하고 현재 페이지의 신뢰도만 원본에서 읽는다."""
+    try:
+        if len(query) > 2048:
+            raise ValueError
+        params = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=4,
+                          encoding="utf-8", errors="strict")
+        if set(params) != {"camera_id", "end_ms", "watermark", "offset"} or any(len(v) != 1 for v in params.values()):
+            raise ValueError
+        camera = params["camera_id"][0]
+        if not 1 <= len(camera) <= 128 or any(ord(c) < 32 or ord(c) == 127 for c in camera):
+            raise ValueError
+        numbers = [params[k][0] for k in ("end_ms", "watermark", "offset")]
+        if any(not re.fullmatch(r"[0-9]{1,19}", n) for n in numbers):
+            raise ValueError
+        end_ms, watermark, offset = map(int, numbers)
+        if not 0 < end_ms <= int(time.time() * 1000) + 60000 or watermark > 2**63 - 1 or offset > 2**31 - 1:
+            raise ValueError
+    except ValueError:
+        raise APIError(400, "INVALID_REQUEST") from None
+
+    result = {"total": 0, "items": [], "offset": offset, "limit": INFLOW_PAGE_SIZE}
+    path = _search_db_path(root)
+    if path is None:
+        if watermark == 0 and (Path(root) / ".receipts").is_dir() and _receipt_count_fast(root) == 0:
+            return result
+        raise APIError(503, "SEARCH_INDEX_UNAVAILABLE")
+    source = _INFLOW_SOURCE + " AND events.camera = ?"
+    args = (*_inflow_bounds(end_ms, watermark), camera)
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)) as db:
+            db.execute("BEGIN")
+            result["total"] = db.execute("SELECT count(*)" + source, args).fetchone()[0]
+            if offset >= result["total"]:
+                return result
+            hits = db.execute(
+                "SELECT batches.batch, events.line, events.kind, batches.stamp" + source
+                + " ORDER BY batches.stamp DESC, batches.batch, events.line LIMIT ? OFFSET ?",
+                (*args, INFLOW_PAGE_SIZE, offset),
+            ).fetchall()
+    except sqlite3.Error as error:
+        raise APIError(503, "SEARCH_INDEX_UNAVAILABLE") from error
+
+    # 영수증과 내용 검증은 기존 요청별 읽기 예산을 공유하고 영상 파일은 읽지 않는다.
+    reader = Reader(root)
+    for batch, group in groupby(hits, key=lambda row: row[0]):
+        checked(isinstance(batch, str) and re.fullmatch(r"[a-f0-9]{32}", batch))
+        receipt = reader.receipt(batch)
+        checked(receipt["status"] == "stored")
+        lines = {line: (kind, stamp) for _, line, kind, stamp in group}
+        stamp = datetime.fromisoformat(receipt["stored_at"]).timestamp()
+        manifest, contents = reader.batch(receipt, load_images=False)
+        for item in batch_items(receipt, manifest, contents):
+            if item["line_number"] in lines:
+                checked(item["camera_id"] == camera and lines[item["line_number"]] == (item["event_type"], stamp))
+                result["items"].append({k: item[k] for k in ("record_id", "stored_at", "event_type", "confidence")})
+    checked(len(result["items"]) == len(hits))
+    return result
+
+
 def archive_summary(root):
     """WAL 검색 색인에서 오늘(KST) 시간대별 위험단계 통계와 최근 위험 알림을 쓰기 잠금 없이 반환한다."""
     root = Path(root)
@@ -728,9 +823,14 @@ def archive_summary(root):
     day_floor = (now_kst.date() - timedelta(days=1)).isoformat()
 
     path = _search_db_path(root)
-    if path is None and _receipt_count_fast(root) > 0:
-        warm_search_index(root)
-        path = _search_db_path(root)
+    empty_archive = False
+    if path is None:
+        if _receipt_count_fast(root) > 0:
+            warm_search_index(root)
+            path = _search_db_path(root)
+        else:
+            # 보관 디렉터리 자체가 사라진 경우에는 정상적인 0건으로 표시하지 않는다.
+            empty_archive = (root / ".receipts").is_dir()
 
     cache_key = None
     db_mtime_ns = None
@@ -762,13 +862,24 @@ def archive_summary(root):
     total_indexed_batches = 0
     total_indexed_events = 0
     latest_stored_at = None
+    end_ms = int(now_kst.timestamp() * 1000)
+    recent_inflow = {"end_ms": end_ms, "watermark": 0, "counts": {}} if empty_archive else None
 
     if path is not None:
         try:
             with closing(sqlite3.connect(path, timeout=5, isolation_level=None)) as db:
                 db.execute("PRAGMA busy_timeout=5000")
+                db.execute("BEGIN")
                 existing = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if {"batches", "events"}.issubset(existing):
+                    # 같은 WAL 읽기 트랜잭션에서 상한을 고정해 뒤늦게 색인된 과거 기록도 상세에 섞이지 않게 한다.
+                    watermark = db.execute("SELECT coalesce(max(rowid), 0) FROM events").fetchone()[0]
+                    counts = dict(db.execute(
+                        "SELECT events.camera, count(*)" + _INFLOW_SOURCE
+                        + " AND events.camera IS NOT NULL AND events.camera <> '' GROUP BY events.camera",
+                        _inflow_bounds(end_ms, watermark),
+                    ))
+                    recent_inflow = {"end_ms": end_ms, "watermark": watermark, "counts": counts}
                     # CROSS JOIN으로 batch_stamp 범위 검색(stamp >= 자정)을 강제해 전체 25만 건 스캔을 피하고
                     # 시간별·유형별 집계를 단일 쿼리로 함께 산출한다.
                     for hr, kind, count in db.execute(
@@ -846,6 +957,7 @@ def archive_summary(root):
         "hourly_today": hourly_today,
         "cameras": cameras,
         "recent_alerts": recent_alerts,
+        "recent_inflow": recent_inflow,
         "total_indexed_events": total_indexed_events,
         "total_indexed_batches": total_indexed_batches,
         "latest_stored_at": latest_stored_at,
@@ -979,8 +1091,12 @@ ENV_KEYS = frozenset({
     "ARCHIVE_CONSOLE_FILE",
     "ARCHIVE_AUTOMATIC_CONFIG",
     "ARCHIVE_NODES_CONFIG",
-    "ARCHIVE_INDEX_INTERVAL",
+    "ARCHIVE_LIVE_CONFIG",
+    "ARCHIVE_EDGE_GATEWAY_CONFIG",
+    "ARCHIVE_AUTO_SESSION_CIDRS",
     "ARCHIVE_OPERATOR_AUTO_CIDRS",
+    "ARCHIVE_CAMERA_LOCATIONS_FILE",
+    "ARCHIVE_INDEX_INTERVAL",
 })
 
 
@@ -1023,7 +1139,6 @@ def _parse_fixed_https_origin(value):
 
 def _parse_backends(config, *, forbidden_tokens):
     """기본 제어기와 선택적 페일오버 제어기(fallback_backends) 목록을 검증해 반환한다."""
-    # 각 폴의 미니PC가 자폴 Jetson을 1순위로 두되, 해당 Jetson 장애 시 타 폴 제어기로 자동 우회한다.
     entries = [{"backend_origin": config["backend_origin"], "backend_token_file": config["backend_token_file"]}]
     fallbacks = config.get("fallback_backends", [])
     if not isinstance(fallbacks, list) or len(fallbacks) > 7:
@@ -1061,6 +1176,7 @@ class AutomaticModeProxy:
             raise ValueError("reader, operator and backend roles must differ")
         self.backends = _parse_backends(config, forbidden_tokens={reader_token, operator})
         self.host, self.port, self.backend_token = self.backends[0]
+        self.reader_authorization = ("Bearer " + reader_token).encode("ascii")
         self.authorization = ("Bearer " + operator).encode("ascii")
 
     def request(self, environ, *, allow_trusted=False):
@@ -1068,7 +1184,11 @@ class AutomaticModeProxy:
         method = environ.get("REQUEST_METHOD")
         if raw_auth:
             authorization = raw_auth.encode("utf-8")
-            if len(authorization) > 135 or not hmac.compare_digest(authorization, self.authorization):
+            # 조회 세션은 상태 GET에만 사용하고 변경은 기존 운영자 권한으로 제한한다.
+            if len(authorization) > 263 or not (
+                hmac.compare_digest(authorization, self.authorization)
+                or (method == "GET" and hmac.compare_digest(authorization, self.reader_authorization))
+            ):
                 raise APIError(401, "UNAUTHORIZED")
         elif allow_trusted:
             # 지정 관제PC CIDR 자동 인증에서는 POST 시 브라우저 확인 헤더가 있을 때만 쓰기를 허용한다.
@@ -1102,7 +1222,6 @@ class AutomaticModeProxy:
             body = json.dumps(data, allow_nan=False).encode()
         expected_request_id = json.loads(body)["request_id"] if method == "POST" else None
         last_error = APIError(503, "MODE_STATUS_UNKNOWN")
-        # POST는 etcd request_id+expected_revision CAS로 멱등하므로 연결 오류/5xx 시 다음 정상 제어기로 안전하게 우회한다.
         for host, port, backend_token in self.backends:
             connection = HTTPSConnection(host, port, timeout=5, context=self.context)
             try:
@@ -1191,10 +1310,8 @@ class NodeStatusProxy:
         started = time.monotonic()
         try:
             progress = {}
-            # 1순위 제어기 장애 시 /v1/nodes 조회에서 정상 제어기를 한 번 선택한 뒤 같은 제어기로 카메라 진행을 병렬 조회한다.
             payload, active_backend = self._read_path("/v1/nodes")
             if self.camera_origins:
-                # 최대 4카메라를 고정 경로로만 병렬 조회해 지연 누적과 임의 URL 접근을 막는다.
                 with ThreadPoolExecutor(max_workers=len(self.camera_origins)) as pool:
                     pending = {camera: pool.submit(self._read_path, f"/v1/cameras/{camera}/progress", preferred=active_backend)
                                for camera in self.camera_origins}
@@ -1221,31 +1338,296 @@ class NodeStatusProxy:
             raise APIError(503, "NODE_STATUS_UNKNOWN") from None
 
 
+def _resolve_owned_release_file(path):
+    """원자적 릴리스 전환용 상위 디렉터리 심볼릭 링크는 허용하되 대상 파일 링크와 타 계정 링크는 거부한다."""
+    target = Path(path)
+    if stat.S_ISLNK(target.lstat().st_mode):
+        raise ValueError("symlink file rejected")
+    for part in (*reversed(target.parents), target):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) and info.st_uid not in {os.getuid(), 0}:
+            raise ValueError("untrusted symlink rejected")
+    resolved = target.parent.resolve(strict=True) / target.name
+    receive.plain_path(resolved)
+    return resolved
+
+
 class ArchiveAPI:
-    def __init__(self, root, token, console_file=None, automatic_config=None, nodes_config=None, operator_auto_cidrs=None):
+    def __init__(
+        self,
+        root,
+        token,
+        console_file=None,
+        automatic_config=None,
+        nodes_config=None,
+        live_config=None,
+        edge_gateway_config=None,
+        auto_session_cidrs=None,
+        camera_locations_file=None,
+        operator_auto_cidrs=None,
+    ):
         self.root = Path(root)
         if not self.root.is_absolute() or ".." in self.root.parts:
             raise ValueError("absolute archive root required")
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
             raise ValueError("private random token required")
         self.authorization = ("Bearer " + token).encode("ascii")
-        # 명시적으로 지정한 관제PC CIDR에서만 수동 운영자 토큰 입력 대신 확인 창 전환을 허용한다(기본 비활성).
+        self._reader_token = token
+        # 사용자 요청(2026-11-20): 허용한 관제 LAN 대역에서는 토큰 입력 없이 조회 세션을 자동 발급한다.
+        # 미설정이면 기존처럼 수동 입력만 허용하며, 루프백 앞단 TLS 프록시가 붙인 마지막 X-Forwarded-For만 신뢰한다.
+        self.auto_session_networks = tuple(
+            ipaddress.ip_network(item.strip(), strict=False)
+            for item in (auto_session_cidrs or "").split(",")
+            if item.strip()
+        )
+        # 명시적으로 지정한 관제PC CIDR에서만 운영자 토큰 대신 확인 창으로 자동 인계 ON/OFF 전환을 허용한다(기본 비활성).
         self.operator_auto_networks = tuple(
             ipaddress.ip_network(item.strip(), strict=False)
             for item in (operator_auto_cidrs or "").split(",")
             if item.strip()
         )
+        # 릴리스 심볼릭 링크 교체 후에도 사용자가 입력한 카메라 이름·상세위치를 보존한다.
+        if camera_locations_file:
+            self.camera_locations_file = Path(camera_locations_file)
+        else:
+            secrets_dir = Path.home() / "CCTV-Console-Secrets"
+            self.camera_locations_file = (
+                secrets_dir / "camera-locations.json"
+                if secrets_dir.is_dir()
+                else self.root / ".camera-locations.json"
+            )
+        self._locations_lock = threading.Lock()
+        self.hardware_specs_file = self.camera_locations_file.parent / "hardware-specs.json"
+        self._hardware_lock = threading.Lock()
+        self.asset_dir = _resolve_owned_release_file(Path(__file__)).parent
         self.automatic = AutomaticModeProxy(automatic_config, token) if automatic_config else None
         self.nodes = NodeStatusProxy(nodes_config, token) if nodes_config else None
+        self.live = LiveStreamProxy(live_config, token) if live_config else None
+        self.edge_gateway = (
+            EdgeGatewayProxy(edge_gateway_config, token, self.live.cameras if self.live else None)
+            if edge_gateway_config
+            else None
+        )
         self.console = None
         if console_file is not None:
             # 명시한 화면만 시작 시 고정하고 원본 운영 HTML은 덮어쓰지 않는다.
-            text = receive.read_file(Path(console_file), MAX_CONSOLE_HTML).decode("utf-8")
+            resolved_console = _resolve_owned_release_file(Path(console_file))
+            text = receive.read_file(resolved_console, MAX_CONSOLE_HTML).decode("utf-8")
             scripts = re.findall(r"<script>(.*?)</script>", text, re.DOTALL)
             if text.count("<body>") != 1 or len(scripts) != 1 or "initializeArchiveConsole" not in scripts[0]:
                 raise ValueError("archive console candidate required")
             digest = base64.b64encode(hashlib.sha256(scripts[0].encode()).digest()).decode("ascii")
-            self.console = text.replace("<body>", '<body class="archive-only"' + (' data-node-status="enabled"' if self.nodes else '') + '>', 1).encode(), digest
+            # 노드 조회·실시간 4채널 라이브·공용 자동모드·엣지 운영 게이트웨이 설정 여부를 body 속성으로 구분한다.
+            # 엣지 게이트웨이(.176)가 비활성인 현장 단독 미니PC는 5개 핵심 탭(개요·라이브·보관·시스템·설정) 모드로 기동한다.
+            standalone_console = (self.edge_gateway is None) and bool(self.live or self.nodes or self.automatic)
+            attrs = (
+                (' data-node-status="enabled"' if self.nodes else "")
+                + (' data-live-streams="enabled"' if self.live else "")
+                + (' data-automatic-mode="enabled"' if self.automatic else "")
+                + (' data-edge-gateway="enabled"' if self.edge_gateway else "")
+                + (' data-standalone-console="enabled"' if standalone_console else "")
+            )
+            self.console = text.replace("<body>", f'<body class="archive-only"{attrs}>', 1).encode(), digest
+
+    def _client_in_networks(self, environ, networks):
+        if not networks:
+            return False
+        if environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+            return False
+        remote = environ.get("REMOTE_ADDR", "")
+        candidate = remote
+        # 루프백 바인딩이라 앞단 TLS 프록시만 접근하며, 프록시가 마지막에 덧붙인 실제 접속 IP만 사용한다.
+        if remote in ("127.0.0.1", "::1"):
+            forwarded = environ.get("HTTP_X_FORWARDED_FOR", "")
+            candidate = forwarded.split(",")[-1].strip() if forwarded else remote
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            return False
+        address = getattr(address, "ipv4_mapped", None) or address
+        return any(address in network for network in networks)
+
+    def _auto_session_allowed(self, environ):
+        return self._client_in_networks(environ, self.auto_session_networks)
+
+    def _operator_auto_allowed(self, environ):
+        return self._client_in_networks(environ, self.operator_auto_networks)
+
+    def _load_camera_locations(self):
+        with self._locations_lock:
+            if not self.camera_locations_file.is_file():
+                return {}
+            try:
+                raw = json.loads(self.camera_locations_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+            if not isinstance(raw, dict):
+                return {}
+            cleaned = {}
+            for cid, entry in raw.items():
+                if not isinstance(cid, str) or not CAMERA_ID_RE.fullmatch(cid) or not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "").strip()[:64]
+                loc = str(entry.get("location") or "").strip()[:96]
+                res = str(entry.get("resolution") or "").strip()[:32]
+                ip_label = str(entry.get("ip_label") or "").strip()[:64]
+                note = str(entry.get("note") or "").strip()[:128]
+                fps = entry.get("target_fps")
+                cleaned[cid] = {
+                    "name": name,
+                    "location": loc,
+                    "resolution": res,
+                    "target_fps": int(fps) if isinstance(fps, int) and 1 <= fps <= 60 else None,
+                    "ip_label": ip_label,
+                    "note": note,
+                }
+            return cleaned
+
+    def _save_camera_location(self, environ):
+        raw_len = str(environ.get("CONTENT_LENGTH") or "0").strip()
+        if not re.fullmatch(r"[0-9]{1,5}", raw_len):
+            raise APIError(400, "INVALID_REQUEST")
+        length = int(raw_len)
+        if length <= 0 or length > 4096:
+            raise APIError(400, "INVALID_REQUEST")
+        wsgi_input = environ.get("wsgi.input")
+        raw = wsgi_input.read(length) if hasattr(wsgi_input, "read") else b""
+        try:
+            payload = parse_json(raw)
+        except ValueError:
+            raise APIError(400, "INVALID_REQUEST") from None
+        if not isinstance(payload, dict):
+            raise APIError(400, "INVALID_REQUEST")
+        cam_id = str(payload.get("camera_id") or "").strip()
+        if not CAMERA_ID_RE.fullmatch(cam_id):
+            raise APIError(400, "INVALID_REQUEST")
+        name = str(payload.get("name") or "").strip()
+        location = str(payload.get("location") or "").strip()
+        resolution = str(payload.get("resolution") or "").strip()
+        ip_label = str(payload.get("ip_label") or "").strip()
+        note = str(payload.get("note") or "").strip()
+        raw_fps = payload.get("target_fps")
+        target_fps = None
+        if raw_fps not in (None, ""):
+            try:
+                target_fps = int(raw_fps)
+            except (TypeError, ValueError):
+                raise APIError(400, "INVALID_REQUEST") from None
+            if not 1 <= target_fps <= 60:
+                raise APIError(400, "INVALID_REQUEST")
+        if len(name) > 64 or len(location) > 96 or len(resolution) > 32 or len(ip_label) > 64 or len(note) > 128:
+            raise APIError(400, "INVALID_REQUEST")
+        if any(ord(ch) < 32 for ch in name + location + resolution + ip_label + note):
+            raise APIError(400, "INVALID_REQUEST")
+
+        with self._locations_lock:
+            current = {}
+            if self.camera_locations_file.is_file():
+                try:
+                    loaded = json.loads(self.camera_locations_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        current = dict(loaded)
+                except (OSError, ValueError):
+                    current = {}
+            prev = current.get(cam_id) if isinstance(current.get(cam_id), dict) else {}
+            current[cam_id] = {
+                "name": name,
+                "location": location,
+                "resolution": resolution if "resolution" in payload else str(prev.get("resolution") or ""),
+                "target_fps": target_fps if "target_fps" in payload else prev.get("target_fps"),
+                "ip_label": ip_label if "ip_label" in payload else str(prev.get("ip_label") or ""),
+                "note": note if "note" in payload else str(prev.get("note") or ""),
+            }
+            self.camera_locations_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.camera_locations_file.with_suffix(".tmp")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(current, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+            os.replace(tmp_path, self.camera_locations_file)
+            os.chmod(self.camera_locations_file, 0o600)
+        return {"status": "ok", "camera_id": cam_id, **current[cam_id], "locations": current}
+
+    # 미니PC 및 Jetson(A~D) 장비 제원값을 릴리스 교체와 무관하게 영구 저장·조회한다.
+    def _load_hardware_specs(self):
+        with self._hardware_lock:
+            if not self.hardware_specs_file.is_file():
+                return {}
+            try:
+                raw = json.loads(self.hardware_specs_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+            if not isinstance(raw, dict):
+                return {}
+            cleaned = {}
+            for dev_id, entry in raw.items():
+                if not isinstance(dev_id, str) or not DEVICE_ID_RE.fullmatch(dev_id) or not isinstance(entry, dict):
+                    continue
+                cleaned[dev_id] = {
+                    "name": str(entry.get("name") or "").strip()[:64],
+                    "device_type": str(entry.get("device_type") or "").strip()[:32],
+                    "model": str(entry.get("model") or "").strip()[:64],
+                    "ip": str(entry.get("ip") or "").strip()[:64],
+                    "cpu_ram": str(entry.get("cpu_ram") or "").strip()[:64],
+                    "storage": str(entry.get("storage") or "").strip()[:64],
+                    "location": str(entry.get("location") or "").strip()[:96],
+                    "note": str(entry.get("note") or "").strip()[:128],
+                }
+            return cleaned
+
+    def _save_hardware_spec(self, environ):
+        raw_len = str(environ.get("CONTENT_LENGTH") or "0").strip()
+        if not re.fullmatch(r"[0-9]{1,5}", raw_len):
+            raise APIError(400, "INVALID_REQUEST")
+        length = int(raw_len)
+        if length <= 0 or length > 4096:
+            raise APIError(400, "INVALID_REQUEST")
+        wsgi_input = environ.get("wsgi.input")
+        raw = wsgi_input.read(length) if hasattr(wsgi_input, "read") else b""
+        try:
+            payload = parse_json(raw)
+        except ValueError:
+            raise APIError(400, "INVALID_REQUEST") from None
+        if not isinstance(payload, dict):
+            raise APIError(400, "INVALID_REQUEST")
+        dev_id = str(payload.get("device_id") or "").strip()
+        if not DEVICE_ID_RE.fullmatch(dev_id):
+            raise APIError(400, "INVALID_REQUEST")
+        limits = {
+            "name": 64,
+            "device_type": 32,
+            "model": 64,
+            "ip": 64,
+            "cpu_ram": 64,
+            "storage": 64,
+            "location": 96,
+            "note": 128,
+        }
+        entry = {}
+        for field, max_len in limits.items():
+            val = str(payload.get(field) or "").strip()
+            if len(val) > max_len or any(ord(ch) < 32 for ch in val):
+                raise APIError(400, "INVALID_REQUEST")
+            entry[field] = val
+        with self._hardware_lock:
+            current = {}
+            if self.hardware_specs_file.is_file():
+                try:
+                    loaded = json.loads(self.hardware_specs_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        current = dict(loaded)
+                except (OSError, ValueError):
+                    current = {}
+            current[dev_id] = entry
+            self.hardware_specs_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.hardware_specs_file.with_suffix(".tmp")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(current, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+            os.replace(tmp_path, self.hardware_specs_file)
+            os.chmod(self.hardware_specs_file, 0o600)
+        return {"status": "ok", "device_id": dev_id, **entry, "devices": current}
 
     def query(self, path, query):
         reader = Reader(self.root)
@@ -1304,25 +1686,9 @@ class ArchiveAPI:
             checked(data.startswith(b"\x89PNG\r\n\x1a\n") if png else data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9"))
             return data, "image/png" if png else "image/jpeg"
 
-    def _operator_auto_allowed(self, environ):
-        if not self.operator_auto_networks:
-            return False
-        if environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
-            return False
-        remote = environ.get("REMOTE_ADDR", "")
-        candidate = remote
-        if remote in ("127.0.0.1", "::1"):
-            forwarded = environ.get("HTTP_X_FORWARDED_FOR", "")
-            candidate = forwarded.split(",")[-1].strip() if forwarded else remote
-        try:
-            address = ipaddress.ip_address(candidate)
-        except ValueError:
-            return False
-        address = getattr(address, "ipv4_mapped", None) or address
-        return any(address in network for network in self.operator_auto_networks)
-
     def __call__(self, environ, start_response):
         status, content_type = 200, "application/json"
+        edge_passthrough = False
         try:
             path, query = environ.get("PATH_INFO", ""), environ.get("QUERY_STRING", "")
             if len(path) > 512:
@@ -1332,58 +1698,150 @@ class ArchiveAPI:
                 if self.automatic is None:
                     raise APIError(503, "MODE_NOT_CONFIGURED")
                 result = self.automatic.request(environ, allow_trusted=self._operator_auto_allowed(environ))
+            elif is_edge_gateway_path(path):
+                if self.edge_gateway is None:
+                    raise APIError(503, "EDGE_GATEWAY_NOT_CONFIGURED")
+                try:
+                    status, content_type, result = self.edge_gateway.request(environ)
+                    edge_passthrough = True
+                except PermissionError:
+                    raise APIError(401, "UNAUTHORIZED") from None
+                except LookupError:
+                    raise APIError(405, "METHOD_NOT_ALLOWED") from None
+                except OverflowError as exc:
+                    if "PAYLOAD" in str(exc):
+                        raise APIError(413, "PAYLOAD_TOO_LARGE") from None
+                    raise APIError(503, "QUERY_BUDGET_EXCEEDED") from None
+                except ValueError:
+                    raise APIError(400, "INVALID_REQUEST") from None
+                except OSError:
+                    raise APIError(503, "EDGE_GATEWAY_UNAVAILABLE") from None
             elif path == "/console" and self.console and environ.get("REQUEST_METHOD") == "GET" and not query:
                 html_bytes = self.console[0]
                 if self.automatic and self._operator_auto_allowed(environ):
                     html_bytes = html_bytes.replace(b'<body class="archive-only"', b'<body class="archive-only" data-operator-auto="enabled"', 1)
                 result, content_type = html_bytes, "text/html; charset=utf-8"
+            elif path == AUTO_SESSION_PATH and environ.get("REQUEST_METHOD") == "GET" and not query:
+                if not self._auto_session_allowed(environ):
+                    raise APIError(403, "AUTO_SESSION_DISABLED")
+                result = {
+                    "success": True,
+                    "token": self._reader_token,
+                    "operator_auto": bool(self.automatic and self._operator_auto_allowed(environ)),
+                }
             elif path in STATIC and environ.get("REQUEST_METHOD") == "GET" and not query:
                 filename, content_type = STATIC[path]
-                result = receive.read_file(Path(__file__).parent / filename, receive.MAX_JSON)
+                # 글꼴에만 별도 상한을 적용하고 기존 릴리스 경로·JSON 제한은 유지한다.
+                limit = 3 * 1024 * 1024 if path == "/fonts/PretendardVariable.woff2" else receive.MAX_JSON
+                result = receive.read_file(self.asset_dir / filename, limit)
             else:
                 authorization = environ.get("HTTP_AUTHORIZATION", "").encode("utf-8")
                 if len(authorization) > 263 or not hmac.compare_digest(authorization, self.authorization):
                     raise APIError(401, "UNAUTHORIZED")
-                if environ.get("REQUEST_METHOD") != "GET":
+                method = environ.get("REQUEST_METHOD", "")
+                if path == CAMERA_LOCATIONS_PATH:
+                    if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                        raise APIError(400, "INVALID_REQUEST")
+                    if method == "GET":
+                        result = {"locations": self._load_camera_locations()}
+                    elif method == "POST":
+                        result = self._save_camera_location(environ)
+                    else:
+                        raise APIError(405, "METHOD_NOT_ALLOWED")
+                elif path == HARDWARE_SPECS_PATH:
+                    if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                        raise APIError(400, "INVALID_REQUEST")
+                    if method == "GET":
+                        result = {"devices": self._load_hardware_specs()}
+                    elif method == "POST":
+                        result = self._save_hardware_spec(environ)
+                    else:
+                        raise APIError(405, "METHOD_NOT_ALLOWED")
+                elif method != "GET":
                     raise APIError(405, "METHOD_NOT_ALLOWED")
-                if path == NODES_PATH:
-                    if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
-                        raise APIError(400, "INVALID_REQUEST")
-                    if self.nodes is None:
-                        raise APIError(503, "NODES_NOT_CONFIGURED")
-                    result = self.nodes.read()
-                elif path == ARCHIVE_SUMMARY_PATH:
-                    if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
-                        raise APIError(400, "INVALID_REQUEST")
-                    result = archive_summary(self.root)
-                elif path == STORAGE_HEALTH_PATH:
-                    if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
-                        raise APIError(400, "INVALID_REQUEST")
-                    result = storage_health(self.root, Path(__file__).parent)
                 else:
-                    result, content_type = self.query(path, query)
+                    live_preview = LIVE_PREVIEW_RE.fullmatch(path)
+                    if path == NODES_PATH:
+                        if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                            raise APIError(400, "INVALID_REQUEST")
+                        if self.nodes is None:
+                            raise APIError(503, "NODES_NOT_CONFIGURED")
+                        result = self.nodes.read()
+                    elif path == ARCHIVE_SUMMARY_PATH:
+                        if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                            raise APIError(400, "INVALID_REQUEST")
+                        result = archive_summary(self.root)
+                    elif path == ARCHIVE_INFLOW_PATH:
+                        if environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                            raise APIError(400, "INVALID_REQUEST")
+                        result = inflow_page(self.root, query)
+                    elif path == STORAGE_HEALTH_PATH:
+                        if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                            raise APIError(400, "INVALID_REQUEST")
+                        result = storage_health(self.root, self.asset_dir)
+                    elif path == LIVE_CAMERAS_PATH or live_preview:
+                        if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                            raise APIError(400, "INVALID_REQUEST")
+                        if self.live is None:
+                            raise APIError(503, "LIVE_NOT_CONFIGURED")
+                        if path == LIVE_CAMERAS_PATH:
+                            result = self.live.list_cameras()
+                            saved_locs = self._load_camera_locations()
+                            if saved_locs and isinstance(result.get("cameras"), list):
+                                merged = []
+                                for cam in result["cameras"]:
+                                    item = dict(cam)
+                                    override = saved_locs.get(str(item.get("camera_id") or ""))
+                                    if override:
+                                        if override.get("name"):
+                                            item["name"] = override["name"]
+                                        item["location"] = override.get("location", "")
+                                        for spec_key in ("resolution", "target_fps", "ip_label", "note"):
+                                            if override.get(spec_key) not in (None, ""):
+                                                item[spec_key] = override[spec_key]
+                                    else:
+                                        item.setdefault("location", "")
+                                    merged.append(item)
+                                result = {**result, "cameras": merged}
+                        else:
+                            try:
+                                result = self.live.read_inference_preview(live_preview[1])
+                            except KeyError:
+                                raise APIError(404, "NOT_FOUND") from None
+                            except Exception:
+                                raise APIError(503, "LIVE_PREVIEW_UNAVAILABLE") from None
+                    else:
+                        result, content_type = self.query(path, query)
             body = result if isinstance(result, bytes) else json.dumps(result, ensure_ascii=True, allow_nan=False).encode()
-            if len(body) > receive.MAX_BATCH:
+            max_response = MAX_UPSTREAM_RESPONSE if edge_passthrough else receive.MAX_BATCH
+            if len(body) > max_response:
+                edge_passthrough = False
                 raise APIError(503, "QUERY_BUDGET_EXCEEDED")
         except APIError as error:
+            edge_passthrough = False
             status, code = error.status, error.code
         except BlockingIOError:
+            edge_passthrough = False
             status, code = 503, "STORAGE_UNAVAILABLE"
         except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            edge_passthrough = False
             status, code = 409, "ARCHIVE_INCONSISTENT"
         except OSError:
+            edge_passthrough = False
             status, code = 503, "STORAGE_UNAVAILABLE"
         except Exception:
+            edge_passthrough = False
             status, code = 500, "INTERNAL_ERROR"
-        if status != 200:
+        if status != 200 and not edge_passthrough:
             content_type = "application/json"
             body = json.dumps({"success": False, "error": {"code": code, "message": HTTPStatus(status).phrase}}).encode()
         frame_options = "DENY"
-        policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+        # 정적 파비콘은 동일 출처 아이콘만 허용하고 보관 이미지는 인증 fetch 후 생성한 blob URL만 표시한다.
+        policy = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         if status == 200 and self.console and path == "/console":
-            # 관제 껍데기는 외부 API에 접속하지 않고 같은 출처의 보관 화면만 연다.
+            # 관제 껍데기는 외부 API에 접속하지 않고 같은 출처의 보관·라이브·시스템 경로와 검증된 blob 이미지만 표시한다.
             policy = (f"default-src 'none'; script-src 'self' 'sha256-{self.console[1]}'; "
-                      "style-src 'unsafe-inline'; frame-src 'self'; connect-src 'self'; "
+                      "style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob:; frame-src 'self'; connect-src 'self'; "
                       "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
         elif status == 200 and self.console and path == "/archive":
             frame_options = "SAMEORIGIN"
@@ -1398,6 +1856,34 @@ class ArchiveAPI:
             headers.append(("Allow", "GET, POST" if path == MODE_PATH else "GET"))
         start_response(f"{status} {HTTPStatus(status).phrase}", headers)
         return [body]
+
+
+class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
+    """브라우저 유휴 선연결이나 노드 조회 대기가 다른 요청을 막지 않도록 상한 스레드로 동시 처리한다."""
+
+    daemon_threads = True
+    request_queue_size = 32
+    max_concurrent_requests = 32
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(self.max_concurrent_requests)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(timeout=2):
+            self.close_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
 
 
 class LocalHandler(WSGIRequestHandler):
@@ -1433,6 +1919,8 @@ def main():
     parser.add_argument("--console-file", type=Path, help="기존 관제 화면의 보관 연결 후보 HTML")
     parser.add_argument("--automatic-config", type=Path, help="별도 운영자/자동모드 프록시 설정")
     parser.add_argument("--nodes-config", type=Path, help="노드 상태 전용 읽기 프록시 설정")
+    parser.add_argument("--live-config", type=Path, help="4채널 실시간 라이브 및 추론 프리뷰 읽기 설정")
+    parser.add_argument("--edge-gateway-config", type=Path, help="페어링된 Jetson 운영 게이트웨이 프록시 설정")
     args = parser.parse_args()
     try:
         env = load_env_file(args.env_file) if args.env_file is not None else {}
@@ -1441,6 +1929,10 @@ def main():
         console_file = args.console_file or (Path(env["ARCHIVE_CONSOLE_FILE"]) if "ARCHIVE_CONSOLE_FILE" in env else None)
         automatic_config = args.automatic_config or (Path(env["ARCHIVE_AUTOMATIC_CONFIG"]) if "ARCHIVE_AUTOMATIC_CONFIG" in env else None)
         nodes_config = args.nodes_config or (Path(env["ARCHIVE_NODES_CONFIG"]) if "ARCHIVE_NODES_CONFIG" in env else None)
+        live_config = args.live_config or (Path(env["ARCHIVE_LIVE_CONFIG"]) if "ARCHIVE_LIVE_CONFIG" in env else None)
+        edge_gateway_config = args.edge_gateway_config or (
+            Path(env["ARCHIVE_EDGE_GATEWAY_CONFIG"]) if "ARCHIVE_EDGE_GATEWAY_CONFIG" in env else None
+        )
         if root is None or not 1024 <= port <= 65535:
             raise ValueError("archive root and unprivileged port required")
         if args.token_file is not None:
@@ -1453,12 +1945,25 @@ def main():
             raise ValueError("private token required")
     except (OSError, ValueError, UnicodeDecodeError):
         parser.error("private owned token/env file, archive root, and unprivileged port required")
-    app = ArchiveAPI(root, token, console_file, automatic_config, nodes_config, env.get("ARCHIVE_OPERATOR_AUTO_CIDRS"))
+    app = ArchiveAPI(
+        root,
+        token,
+        console_file,
+        automatic_config,
+        nodes_config,
+        live_config,
+        edge_gateway_config,
+        env.get("ARCHIVE_AUTO_SESSION_CIDRS"),
+        env.get("ARCHIVE_CAMERA_LOCATIONS_FILE"),
+        env.get("ARCHIVE_OPERATOR_AUTO_CIDRS"),
+    )
     index_interval = float(env.get("ARCHIVE_INDEX_INTERVAL", "30"))
     stop_indexer, indexer = start_background_indexer(root, interval=index_interval)
     try:
-        # shortcut: 단일 로컬 POC용 WSGI 서버. 외부 서비스 시 TLS/접속 제한 프록시를 먼저 배치한다.
-        with make_server("127.0.0.1", port, app, handler_class=LocalHandler) as server:
+        # 루프백 바인딩은 유지하고 동시 요청은 상한 스레드 서버로 처리하며, LAN 노출은 앞단 TLS 리버스 프록시가 담당한다.
+        with make_server(
+            "127.0.0.1", port, app, server_class=ThreadingWSGIServer, handler_class=LocalHandler
+        ) as server:
             server.serve_forever()
     finally:
         stop_indexer.set()

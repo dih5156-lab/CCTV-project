@@ -55,6 +55,11 @@ export function mountLiveConsole(doc, {
   const layout4Btn = doc.querySelector('[data-live-layout="4ch"]');
   const fullscreenBtn = doc.querySelector('[data-live-fullscreen]');
   const liveStageEl = doc.querySelector('#tab-live .live-stage');
+  const displayControls = doc.getElementById('live-display-controls');
+  const displayTarget = doc.querySelector('[data-live-display-target]');
+  const displayAnnotated = doc.querySelector('[data-live-display="annotated"]');
+  const displayRaw = doc.querySelector('[data-live-display="raw"]');
+  const displayNote = doc.querySelector('[data-live-display-note]');
 
   const dialog = doc.getElementById('camera-modal-backdrop');
   const modalTitle = doc.getElementById('camera-modal-title');
@@ -90,6 +95,18 @@ export function mountLiveConsole(doc, {
       try { urlApi.revokeObjectURL(camState.blobUrl); } catch {}
       camState.blobUrl = '';
     }
+  }
+
+  function hasRawStream(camera) {
+    return typeof camera.raw_webrtc_path === 'string' &&
+      /^\/webrtc\/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\/$/.test(camera.raw_webrtc_path) &&
+      Boolean(camera.webrtc_path && camera.webrtc_path !== camera.raw_webrtc_path);
+  }
+
+  function displayPath(state, grid = false) {
+    if (state.raw && hasRawStream(state.camera)) return state.camera.raw_webrtc_path;
+    if (grid && state.camera.grid_webrtc_path) return state.camera.grid_webrtc_path;
+    return state.camera.webrtc_path;
   }
 
   function clearCardTimers(camState) {
@@ -161,6 +178,7 @@ export function mountLiveConsole(doc, {
     generation++;
     token = '';
     if (input) input.value = '';
+    if (displayControls) displayControls.hidden = true;
     clearTimeout(nodeTimer);
     clearTimeout(nodeExpiry);
     activeAbort?.abort();
@@ -178,8 +196,10 @@ export function mountLiveConsole(doc, {
     if (status === 'error') {
       camState.streamFailed = true;
       camState.modeBadge.className = 'badge bad';
-      camState.modeBadge.textContent = '연결 실패';
-      camState.errorBox.textContent = '스트림 연결 실패 · MediaMTX 또는 카메라 RTSP 연결을 확인하세요.';
+      camState.modeBadge.textContent = camState.raw ? '원본 연결 실패' : '연결 실패';
+      camState.errorBox.textContent = camState.raw
+        ? '원본 영상을 불러오지 못했습니다. 원본을 다시 선택하거나 탐지 영상으로 전환해 주세요.'
+        : '스트림 연결 실패 · MediaMTX 또는 카메라 RTSP 연결을 확인하세요.';
       camState.errorBox.hidden = false;
       camState.iframe.hidden = true;
       return;
@@ -188,7 +208,7 @@ export function mountLiveConsole(doc, {
       camState.streamFailed = false;
       clearTimeout(camState.streamTimer);
       camState.modeBadge.className = 'badge good';
-      camState.modeBadge.textContent = '실시간 WebRTC';
+      camState.modeBadge.textContent = hasRawStream(camState.camera) ? (camState.raw ? '원본 영상' : '탐지 영상') : '실시간 WebRTC';
       camState.errorBox.hidden = true;
       camState.iframe.hidden = false;
     }
@@ -205,8 +225,12 @@ export function mountLiveConsole(doc, {
         setWebrtcBadge(camState, 'error');
         return;
       }
-      const onReady = () => setWebrtcBadge(camState, 'playing');
-      const onErr = () => setWebrtcBadge(camState, 'error');
+      // 다른 스트림으로 전환한 뒤 이전 플레이어의 뒤늦은 이벤트가 현재 상태를 덮지 않게 한다.
+      const report = status => {
+        if (camState.mode === 'webrtc' && camState.iframe.contentDocument === fdoc) setWebrtcBadge(camState, status);
+      };
+      const onReady = () => report('playing');
+      const onErr = () => report('error');
       // 사용자 요청(2026-11-20): 채널 칸과 영상 크기를 맞추도록 동일 출처 재생 화면의 여백(레터박스)을 없앤다.
       if (video.style) {
         video.style.width = '100%';
@@ -362,8 +386,9 @@ export function mountLiveConsole(doc, {
     camState.iframe.hidden = false;
     camState.modeBadge.className = 'badge warn';
     camState.modeBadge.textContent = '스트림 확인 중';
-    // 4분할에는 현장이 지정한 보조 영상을 쓰고, 확대·새 창은 원래 경로를 쓴다.
-    camState.iframe.src = camState.camera.grid_webrtc_path || camState.camera.webrtc_path;
+    // 4분할 보조 영상은 일반 보기에서만 사용하고, 운영자가 선택한 원본 경로는 유지한다.
+    if (suspendedGridGeneration === generation) return;
+    camState.iframe.src = displayPath(camState, true);
     camState.streamTimer = setTimeout(() => {
       if (generation !== currentGen || camState.mode !== 'webrtc') return;
       if (camState.modeBadge.textContent === '스트림 확인 중') {
@@ -414,7 +439,7 @@ export function mountLiveConsole(doc, {
           }
         }
         modalFrame.hidden = false;
-        modalFrame.src = camState.camera.webrtc_path;
+        modalFrame.src = displayPath(camState);
       }
     }
     modalCloseBtn?.focus();
@@ -491,6 +516,7 @@ export function mountLiveConsole(doc, {
         expandBtn,
         toggleBtn,
         mode: 'webrtc',
+        raw: false,
         streamFailed: false,
         streamTimer: null,
         previewTimer: null,
@@ -522,6 +548,37 @@ export function mountLiveConsole(doc, {
       applyCardMode(camState, 'webrtc', currentGen);
     }
   }
+
+  function displayTargets() {
+    return [...cardStates.values()].filter(state =>
+      displayTarget?.value === '__all__' || displayTarget?.value === state.camera.camera_id);
+  }
+
+  function syncDisplayControls() {
+    if (!displayControls || !displayTarget || !displayAnnotated || !displayRaw) return;
+    const targets = displayTargets();
+    const switchable = targets.filter(state => hasRawStream(state.camera));
+    for (const [button, raw] of [[displayAnnotated, false], [displayRaw, true]]) {
+      button.disabled = !switchable.length;
+      button.setAttribute('aria-pressed', String(switchable.length > 0 && switchable.every(state => state.raw === raw)));
+    }
+    if (displayNote) displayNote.textContent = switchable.length === targets.length
+      ? '' : switchable.length ? `전환 가능 ${switchable.length}/${targets.length}채널` : '이 채널에는 전환할 영상이 없습니다.';
+  }
+
+  function switchDisplay(raw) {
+    // 관제 브라우저가 재생할 경로만 바꾼다. Jetson의 추론 및 사건 수집은 기존 상태를 유지한다.
+    for (const state of displayTargets()) {
+      if (!hasRawStream(state.camera) || (state.raw === raw && state.mode === 'webrtc' && !state.streamFailed)) continue;
+      state.raw = raw;
+      applyCardMode(state, 'webrtc');
+      if (modalCameraId === state.camera.camera_id) openModalForCamera(modalCameraId, modalReturnFocus);
+    }
+    syncDisplayControls();
+  }
+  displayTarget?.addEventListener('change', syncDisplayControls);
+  displayAnnotated?.addEventListener('click', () => switchDisplay(false));
+  displayRaw?.addEventListener('click', () => switchDisplay(true));
 
   function clearOwnershipBadges(label = '담당 상태 미확인') {
     for (const camState of cardStates.values()) {
@@ -615,9 +672,22 @@ export function mountLiveConsole(doc, {
       if (allPreviewBtn) allPreviewBtn.disabled = !previewConfigured;
       setTopStatus(`${cameras.length}채널 연결됨`, 'good');
       if (messageEl) {
-        messageEl.textContent = '실시간 WebRTC 4채널 AI 탐지 영상을 표시합니다.';
+        messageEl.textContent = '채널을 선택하면 영상을 확대합니다.';
       }
       renderCards(currentGen);
+      if (displayControls && displayTarget) {
+        const all = el('option', '전체 채널');
+        all.value = '__all__';
+        displayTarget.replaceChildren(all);
+        for (const camera of cameras) {
+          const option = el('option', camera.name || camera.camera_id);
+          option.value = camera.camera_id;
+          displayTarget.append(option);
+        }
+        displayTarget.value = '__all__';
+        displayControls.hidden = cameras.length === 0;
+        syncDisplayControls();
+      }
       if (doc.body.dataset.nodeStatus === 'enabled') {
         pollNodeOwnership(currentGen);
       }
@@ -678,7 +748,7 @@ export function mountLiveConsole(doc, {
   modalOpenBtn?.addEventListener('click', () => {
     const camState = cardStates.get(modalCameraId);
     if (camState?.camera?.webrtc_path && doc.defaultView?.open) {
-      doc.defaultView.open(camState.camera.webrtc_path, '_blank', 'noopener,noreferrer');
+      doc.defaultView.open(displayPath(camState), '_blank', 'noopener,noreferrer');
     }
   });
   doc.defaultView?.addEventListener('pagehide', () => stop());

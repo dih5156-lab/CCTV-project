@@ -74,22 +74,32 @@ export function sameOriginModeRequest(getToken, fetcher = fetch, {allowTrusted =
   };
 }
 
-export function mountAutomaticMode(root, client, {confirmChange} = {}) {
-  root.innerHTML = `<fieldset><legend>자동 오케스트레이션</legend>
-    <p data-mode-status role="status" aria-live="polite">상태 확인 전</p>
-    <p>OFF는 새 자동 인계를 차단합니다. 현재 영상 처리와 이미 예약된 인계는 계속될 수 있습니다.</p>
-    <button type="button" data-mode-refresh>상태 조회</button>
-    <button type="button" data-mode-on disabled>자동 인계 ON</button>
-    <button type="button" data-mode-off disabled>자동 인계 OFF</button>
-    <button type="button" data-mode-retry hidden>같은 요청 재확인</button>
-    <p data-mode-error role="alert"></p></fieldset>`;
-  const find = key => root.querySelector(`[data-mode-${key}]`);
+export function mountAutomaticMode(root, client, {confirmChange, canChange = () => true, onStatus} = {}) {
+  root.innerHTML = `<div class="mode-toolbar">
+    <p data-mode-hint></p>
+    <div class="mode-actions">
+      <button type="button" data-mode-refresh>상태 조회</button>
+      <button type="button" data-mode-on hidden disabled>자동 인계 켜기</button>
+      <button type="button" data-mode-off hidden disabled>자동 인계 끄기</button>
+      <button type="button" data-mode-retry hidden>같은 요청 재확인</button>
+    </div></div><p data-mode-error role="alert"></p>`;
+  const controls = Object.fromEntries(['hint','on','off','refresh','retry','error'].map(
+    key => [key, root.querySelector(`[data-mode-${key}]`)]));
+  const find = key => controls[key];
   let busy = false;
   function render() {
     const value = client.snapshot;
-    find('status').textContent = value ? `공용 요청 모드: ${value.enabled ? 'ON' : 'OFF'} · 실행기 적용/정리 상태: 미확인` : '상태 미확인';
-    find('on').disabled = busy || client.pending || !value || value.enabled;
-    find('off').disabled = busy || client.pending || !value || !value.enabled;
+    const state = value ? (value.enabled ? 'on' : 'off') : 'unknown';
+    const label = value ? (value.enabled ? 'ON · 자동 인계 켜짐' : 'OFF · 자동 인계 꺼짐') : '상태 미확인';
+    onStatus?.(label, `mode-badge mode-${state}`);
+    const writable = canChange();
+    // 조회자는 인증 경로를, 운영자는 현재 상태에서 가능한 전환만 본다.
+    find('hint').textContent = !writable ? '조회 전용입니다. 변경하려면 운영자 인증이 필요합니다.'
+      : '자동 인계를 꺼도 현재 영상 처리와 이미 예약된 인계는 계속될 수 있습니다.';
+    find('on').hidden = !writable || !value || value.enabled || client.pending;
+    find('off').hidden = !writable || !value || !value.enabled || client.pending;
+    find('on').disabled = busy || find('on').hidden;
+    find('off').disabled = busy || find('off').hidden;
     find('refresh').disabled = busy;
     find('retry').hidden = !client.pending;
     find('retry').disabled = busy;
@@ -105,6 +115,7 @@ export function mountAutomaticMode(root, client, {confirmChange} = {}) {
     } finally { busy = false; render(); }
   }
   function requestChange(enabled) {
+    if (!canChange()) return;
     if (typeof confirmChange === 'function' && !confirmChange(enabled)) return;
     return run(() => client.change(enabled));
   }

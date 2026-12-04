@@ -546,6 +546,15 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(summary["today_normal"], 1)
         self.assertEqual(summary["today_by_type"], {"fall_detected": 1, "head": 1, "person": 1})
         self.assertEqual(summary["today_by_camera"], {"a-1": 1, "a-2": 1, "camera_1": 1})
+
+        # 관제판의 유입 목록은 동일 요약 시점으로 고정하고 요청한 카메라만 반환한다.
+        inflow = summary["recent_inflow"]
+        query = f"camera_id=a-1&end_ms={inflow['end_ms']}&watermark={inflow['watermark']}&offset=0"
+        self.assertEqual(self.request(api.ARCHIVE_INFLOW_PATH, query=query, auth="")[0], 401)
+        status, _, inflow_page = self.request(api.ARCHIVE_INFLOW_PATH, query=query)
+        self.assertEqual((status, inflow_page["total"]), (200, 1))
+        self.assertEqual([row["record_id"] for row in inflow_page["items"]], [f"{'b' * 32}:1"])
+
         self.assertEqual(summary["cameras"], ["a-1", "a-2", "camera_1"])
         self.assertEqual(sum(b["total"] for b in summary["hourly_today"]), 3)
         self.assertEqual(sum(b["critical"] for b in summary["hourly_today"]), 1)

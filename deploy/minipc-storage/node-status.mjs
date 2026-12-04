@@ -260,17 +260,36 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
     status.textContent = label;
     performanceStatus.textContent = '미확인';
   }
+  function markDelayed(label) {
+    if (!history.length) { clear(label); return; }
+    // 마지막 표본의 수치와 시각은 보존하고 현재 유효성만 바꾼다.
+    status.textContent = label;
+    performanceStatus.textContent = '마지막 표본 · 갱신 지연';
+    for (const badge of grid.querySelectorAll?.('.node-card .badge.good') || []) {
+      badge.textContent = '마지막 측정';
+      badge.className = 'badge warn';
+    }
+  }
+  function syncModeReader(value) {
+    const flags = doc.body?.dataset;
+    if (flags?.automaticMode === 'enabled' && flags.edgeGateway !== 'enabled' && flags.standaloneConsole !== 'enabled') {
+      import('./automatic-console.mjs').then(mode => { if (token === value) mode.setReaderToken(value); });
+    }
+  }
   function stop() {
     generation++; token = ''; input.value = ''; history.length = 0;
-    clearTimeout(timer); clearTimeout(expiry); controller?.abort();
+    clearTimeout(timer); clearTimeout(expiry); controller?.abort(); controller = null;
+    syncModeReader('');
     clear('연결 전'); renderTrends(); updated.textContent = '현재 조회 없음';
   }
   function connect(nextToken) {
     const cleaned = String(nextToken || '').trim();
-    if (!cleaned) return;
+    if (!cleaned || cleaned === token) return;
     generation++;
-    clearTimeout(timer); clearTimeout(expiry); controller?.abort();
+    clearTimeout(timer); clearTimeout(expiry); controller?.abort(); controller = null;
+    history.length = 0; renderTrends(); updated.textContent = '현재 조회 없음';
     token = cleaned;
+    syncModeReader(cleaned);
     input.value = '';
     clear('조회 중');
     refresh(generation);
@@ -308,8 +327,9 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
       grid.append(card);
       for (const camera of node.cameras) {
         const owner = owners.get(camera.id);
-        // 4노드×4채널 구성에서 비배정 피어의 정상 대기(stopped) 감독자는 숨기고, 비정상 실행(running 등)만 불일치로 노출한다.
-        if (owner && camera.reportedStatus === 'stopped' && owner.assigned_node !== node.id) continue;
+        // 보고 지연 시 비배정 슬롯을 실행 행으로 오인하지 않되 실제 실행 장비는 보존한다.
+        if (owner?.assigned_node && owner.assigned_node !== node.id && owner.executing_node !== node.id &&
+            (camera.reportedStatus === null || camera.reportedStatus === 'stopped')) continue;
         seen.add(camera.id);
         if (typeof camera.fpsNum === 'number') {
           sampleCams[camera.id] = camera.fpsNum;
@@ -377,7 +397,7 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
     doc.defaultView?.__cctvOnNodeUpdate?.(data);
   }
   async function refresh(current) {
-    if (!token || generation !== current) return;
+    if (!token || generation !== current || controller) return;
     const activeController = new AbortController();
     controller = activeController;
     const started = performance.now();
@@ -386,8 +406,9 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
     try {
       const response = await fetcher('/api/v1/system/nodes', {signal: activeController.signal, cache: 'no-store',
         credentials: 'same-origin', redirect: 'error', headers: {Authorization: `Bearer ${token}`}});
+      if (generation !== current) return;
       if (!response.ok) {
-        if (response.status === 401) { token = ''; retry = false; authFailed = true; }
+        if ([401, 403].includes(response.status)) { retry = false; authFailed = true; }
         throw new Error('조회 실패 · 연결/권한 확인');
       }
       const data = await response.json();
@@ -395,20 +416,26 @@ export function mountNodeStatus(doc, {fetcher = fetch, interval = 5000} = {}) {
       if (generation !== current) return;
       clearTimeout(expiry);
       const lifetime = remainingLifetime(data, performance.now() - started);
-      if (lifetime <= 0) { clear('표본 만료 · 갱신 대기'); return; }
+      if (lifetime <= 0) { markDelayed('보고 지연'); return; }
       render(data);
       // 만료 타이머(<=5초)보다 먼저 다음 조회가 완료되도록 앞당겨 갱신 시 화면 깜빡임(지워짐)을 방지한다.
       nextDelay = Math.max(1000, Math.min(interval, lifetime - 1500));
-      expiry = setTimeout(() => { if (generation === current) clear('보고 갱신 대기'); }, lifetime);
+      expiry = setTimeout(() => { if (generation === current) markDelayed('보고 지연'); }, lifetime);
     } catch {
       if (generation === current) {
         clearTimeout(expiry);
-        clear('조회 실패 · 현재 상태 미확인');
-        if (authFailed) message.textContent = '인증에 실패했습니다. 이전 수치를 지웠으며 조회 토큰을 다시 입력해야 합니다.';
+        if (authFailed) {
+          stop();
+          clear('조회 실패 · 현재 상태 미확인');
+          message.textContent = '조회 권한을 확인한 뒤 다시 연결하세요.';
+        } else {
+          markDelayed('조회 지연');
+        }
       }
     } finally {
       clearTimeout(timeout);
-      if (retry && generation === current && token) timer = setTimeout(() => refresh(current), nextDelay);
+      if (controller === activeController) controller = null;
+      if (retry && generation === current && token && !doc.hidden) timer = setTimeout(() => refresh(current), nextDelay);
     }
   }
   form.addEventListener('submit', event => {
