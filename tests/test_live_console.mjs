@@ -100,7 +100,7 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
           preview_configured: true,
           cameras: [
             {camera_id: 'camera_100', name: '폴 100', origin_node: 'jetson-a', webrtc_path: '/webrtc/camera_100/'},
-            {camera_id: 'camera_200', name: '폴 200', origin_node: 'jetson-a', webrtc_path: '/webrtc/camera_200/'},
+            {camera_id: 'camera_200', name: '폴 200', origin_node: 'jetson-a', webrtc_path: '/webrtc/camera_200/', grid_webrtc_path: '/webrtc/camera_200-grid/'},
           ],
         }),
       };
@@ -166,7 +166,7 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
     const iframe100 = card100.children[0].children[0];
     const iframe200 = card200.children[0].children[0];
     assert.equal(iframe100.src, '/webrtc/camera_100/');
-    assert.equal(iframe200.src, '/webrtc/camera_200/');
+    assert.equal(iframe200.src, '/webrtc/camera_200-grid/');
 
     // camera_100에 video 없는 502 응답이 들어오면 정상 재생 대신 연결 실패 덮개를 표시한다.
     iframe100.contentDocument = {querySelector: () => null};
@@ -178,25 +178,30 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
     iframe200.contentDocument = {querySelector: () => ({readyState: 4, addEventListener() {}})};
     iframe200.dispatch('load');
     assert.equal(card200.children[1].children[1].children[0].textContent, '실시간 WebRTC');
-    assert.match(card200.children[1].children[1].children[1].textContent, /원래 jetson-a → 배정 jetson-b.*추론 9\.5 FPS/);
+    assert.match(card200.children[1].children[1].children[1].textContent, /대체 실행 \(A→B\).*추론 9\.5 FPS/);
 
-    // 확대 버튼 클릭 → 모달 열림 → 닫기 시 WebRTC 프레임 정리 및 원래 버튼으로 포커스 복귀
-    const expand200 = card200.children[2].children[0];
-    expand200.dispatch('click');
+    // 채널 화면 클릭(zoomSurface 단일 클릭) 및 확대 버튼 클릭 → 모달 열림 → 닫기 시 정리 및 포커스 복귀
+    const zoomSurface200 = card200.children[0].children[3];
+    const expand200 = card200.children[1].children[1].children[2];
+    zoomSurface200.dispatch('click');
     assert.equal(doc.getElementById('camera-modal-backdrop').open, true);
     assert.equal(doc.getElementById('camera-modal-frame').src, '/webrtc/camera_200/');
+    assert.equal(iframe100.src, undefined);
+    assert.equal(iframe200.src, undefined);
     doc.getElementById('camera-modal-close').dispatch('click');
     assert.equal(doc.getElementById('camera-modal-backdrop').open, false);
     assert.equal(doc.getElementById('camera-modal-frame').src, undefined);
+    assert.equal(iframe100.src, '/webrtc/camera_100/');
+    assert.equal(iframe200.src, '/webrtc/camera_200-grid/');
     assert.equal(doc.activeElement, expand200);
 
     // camera_200을 담당 노드 추론 프리뷰로 전환하면 WebRTC iframe을 즉시 내리고 검증된 blob 이미지를 띄운다.
-    const toggle200 = card200.children[2].children[1];
+    const toggle200 = card200.children[1].children[1].children[3];
     toggle200.dispatch('click');
     await tick();
     assert.equal(iframe200.src, undefined);
     assert.equal(card200.children[0].children[1].src, 'blob:preview-1');
-    assert.match(card200.children[1].children[1].children[0].textContent, /추론 프리뷰 · jetson-b \(e24\)/);
+    assert.equal(card200.children[1].children[1].children[0].textContent, '추론 프리뷰 · JETSON-B (e24)');
 
     // 연결 해제 시 생성된 blob URL을 회수하고 카드를 정리한다.
     doc.querySelector('[data-live-disconnect]').dispatch('click');

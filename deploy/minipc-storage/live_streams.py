@@ -60,10 +60,21 @@ def _parse_strict_json(raw: bytes) -> object:
     return json.loads(raw, object_pairs_hook=receive.unique_object, parse_constant=_reject_nan)
 
 
+def _webrtc_path(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("invalid webrtc_path")
+    path = value if value.endswith("/") else value + "/"
+    if not WEBRTC_PATH.fullmatch(path):
+        raise ValueError("same-origin /webrtc/<camera_id>/ path required")
+    return path
+
+
 def _validate_camera_entry(entry: object) -> dict[str, str | None]:
     if not isinstance(entry, dict):
         raise ValueError("camera entry must be object")
-    allowed = {"camera_id", "name", "origin_node", "webrtc_path"}
+    allowed = {"camera_id", "name", "origin_node", "webrtc_path", "grid_webrtc_path"}
     if not {"camera_id", "name"}.issubset(entry) or not set(entry).issubset(allowed):
         raise ValueError("invalid camera configuration keys")
     camera_id = identifier(entry["camera_id"])
@@ -73,20 +84,19 @@ def _validate_camera_entry(entry: object) -> dict[str, str | None]:
     origin_node = entry.get("origin_node")
     if origin_node is not None:
         identifier(origin_node)
-    webrtc_path = entry.get("webrtc_path", f"/webrtc/{camera_id}/")
-    if webrtc_path is not None:
-        if not isinstance(webrtc_path, str):
-            raise ValueError("invalid webrtc_path")
-        normalized = webrtc_path if webrtc_path.endswith("/") else webrtc_path + "/"
-        if not WEBRTC_PATH.fullmatch(normalized):
-            raise ValueError("same-origin /webrtc/<camera_id>/ path required")
-        webrtc_path = normalized
-    return {
+    result = {
         "camera_id": camera_id,
         "name": name.strip(),
         "origin_node": origin_node,
-        "webrtc_path": webrtc_path,
+        "webrtc_path": _webrtc_path(entry.get("webrtc_path", f"/webrtc/{camera_id}/")),
     }
+    # 보조 영상이 지정된 카드에만 경로를 공개하고 기존 설치의 응답 형식을 유지한다.
+    grid_path = _webrtc_path(entry.get("grid_webrtc_path"))
+    if grid_path is not None:
+        if result["webrtc_path"] is None:
+            raise ValueError("grid path requires a live camera")
+        result["grid_webrtc_path"] = grid_path
+    return result
 
 
 class LiveStreamProxy:

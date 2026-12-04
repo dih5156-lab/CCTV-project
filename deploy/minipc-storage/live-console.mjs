@@ -72,6 +72,7 @@ export function mountLiveConsole(doc, {
   let nodeExpiry = null;
   let activeAbort = null;
   let modalCameraId = '';
+  let suspendedGridGeneration = null;
   let modalReturnFocus = null;
 
   // 카메라별 상태(모드, 타이머, blob URL, 프레임 순번)를 분리 관리해 전환·해제 시 누수를 막는다.
@@ -124,6 +125,13 @@ export function mountLiveConsole(doc, {
       modalReturnFocus.focus();
     }
     modalReturnFocus = null;
+    const resumeGrid = token && suspendedGridGeneration === generation;
+    suspendedGridGeneration = null;
+    if (resumeGrid) {
+      for (const state of cardStates.values()) {
+        if (state.mode === 'webrtc') applyCardMode(state, 'webrtc');
+      }
+    }
   }
 
   function cleanupAllCards() {
@@ -187,6 +195,7 @@ export function mountLiveConsole(doc, {
   }
 
   function inspectIframe(camState) {
+    if (suspendedGridGeneration === generation) return;
     try {
       const fdoc = camState.iframe.contentDocument;
       if (!fdoc) return;
@@ -353,7 +362,8 @@ export function mountLiveConsole(doc, {
     camState.iframe.hidden = false;
     camState.modeBadge.className = 'badge warn';
     camState.modeBadge.textContent = '스트림 확인 중';
-    camState.iframe.src = camState.camera.webrtc_path;
+    // 4분할에는 현장이 지정한 보조 영상을 쓰고, 확대·새 창은 원래 경로를 쓴다.
+    camState.iframe.src = camState.camera.grid_webrtc_path || camState.camera.webrtc_path;
     camState.streamTimer = setTimeout(() => {
       if (generation !== currentGen || camState.mode !== 'webrtc') return;
       if (camState.modeBadge.textContent === '스트림 확인 중') {
@@ -395,6 +405,14 @@ export function mountLiveConsole(doc, {
       }
       if (modalOpenBtn) modalOpenBtn.hidden = false;
       if (modalFrame) {
+        // 확대 중에는 뒤에 가려진 디코더를 쉬게 해 다섯 번째 스트림의 지연을 막는다.
+        suspendedGridGeneration = generation;
+        for (const state of cardStates.values()) {
+          if (state.mode === 'webrtc') {
+            clearCardTimers(state);
+            detachIframe(state.iframe);
+          }
+        }
         modalFrame.hidden = false;
         modalFrame.src = camState.camera.webrtc_path;
       }
@@ -569,6 +587,7 @@ export function mountLiveConsole(doc, {
 
   async function connect(nextToken) {
     const currentGen = ++generation;
+    if (modalCameraId) closeModal();
     token = nextToken;
     activeAbort?.abort();
     const abort = new AbortController();
