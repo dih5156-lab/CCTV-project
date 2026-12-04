@@ -86,4 +86,13 @@ systemctl --user restart cctv-minipc-console.service
 
 ## 대표 1폴 인수
 
+관제 프록시는 WebRTC 연결에서 영상만 수신하도록 협상한다. 라이브 원본이 거꾸로 들어오는 채널은 미니PC에서 `systemctl --user edit cctv-minipc-tls-proxy.service`를 열어 아래와 같이 지정한다. 값은 관제의 `webrtc_path`에서 채널 이름을 가져온다. 예를 들어 `/webrtc/a-4/`의 이름은 `a-4`다. 여러 개면 쉼표로 구분하며, 이미 정방향인 경우 이 설정을 생략한다.
+
+```ini
+[Service]
+Environment=CCTV_VIEW_ROTATE_180_CAMERAS=a-4
+```
+
+저장 후 `systemctl --user restart cctv-minipc-tls-proxy.service`를 실행하고 화면을 새로 연다. 네 화면과 확대 화면에서 천장·바닥의 위치를 확인한다. 이 회전은 라이브 영상에 적용한다. AI 프리뷰는 Jetson의 `DS_ROTATE_180_CAMERAS` 설정과 실제 추론 영상으로 별도 확인한다.
+
 Jetson과 미니PC 양쪽에서 카메라 4대의 RTSP 접근 경로를 확인한다. 개발 중계 없이 브라우저 4분할의 실제 표시 프레임과 Jetson 채널별 실제 추론 증가량을 같은 구간에 기록한다. 원소속 미니PC에 시험 사건이 도착하는지, 인계 및 원복 후에도 접수되는지 확인한다. 지속 녹화는 이번 시험 범위에서 제외한다.

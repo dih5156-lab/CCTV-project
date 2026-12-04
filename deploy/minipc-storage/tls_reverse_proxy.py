@@ -11,6 +11,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import socket
 import ssl
 import stat
@@ -22,6 +23,25 @@ from socketserver import ThreadingMixIn
 
 MAX_BODY_BYTES = 65536
 MAX_FACE_BODY_BYTES = 10 * 1024 * 1024
+WHEP_OFFER_PATH = re.compile(r"/webrtc/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/whep")
+MEDIA_DIRECTIONS = {b"a=recvonly", b"a=sendonly", b"a=sendrecv", b"a=inactive"}
+ROTATED_VIDEO_STYLE = b"<style>video#video { transform: rotate(180deg); }</style>"
+
+
+def video_only_offer(body: bytes) -> bytes:
+    """WHEP 제안의 음성 방향만 비활성화하고 영상·ICE·MID를 유지한다."""
+    separator = b"\r\n" if b"\r\n" in body else b"\n"
+    sections = body.split(separator + b"m=")
+    for index, section in enumerate(sections):
+        if index == 0 or not section.startswith(b"audio "):
+            continue
+        # 음성 섹션 자체를 지우면 브라우저 제안과 응답의 미디어 순서가 달라진다.
+        lines = [line for line in section.split(separator) if line not in MEDIA_DIRECTIONS]
+        position = len(lines) - 1 if lines[-1] == b"" else len(lines)
+        lines.insert(position, b"a=inactive")
+        sections[index] = separator.join(lines)
+    return (separator + b"m=").join(sections)
+
 # 콘솔 붙여넣기 없이 읽기 전용 통계를 표시하며, 전체 촬영→화면 지연과 구분한다.
 WEBRTC_DIAGNOSTICS = r'''<script>
 (() => {
@@ -169,6 +189,12 @@ class BoundedTLSHTTPServer(ThreadingMixIn, HTTPServer):
         self.upstream_port = upstream_port
         self.webrtc_upstream_port = webrtc_upstream_port
         self.webrtc_upstream_host = webrtc_upstream_host
+        # 설치 방향은 같은 모델이라도 다르므로 현장에서 지정한 라이브 경로에만 적용한다.
+        self.rotated_webrtc_pages = {
+            f"/webrtc/{channel.strip()}/"
+            for channel in os.environ.get("CCTV_VIEW_ROTATE_180_CAMERAS", "").split(",")
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", channel.strip())
+        }
         self._concurrency_gate = threading.BoundedSemaphore(self.max_concurrent_requests)
 
     def get_request(self) -> tuple[socket.socket, tuple[str, int]]:
@@ -254,11 +280,27 @@ class ReverseProxyHandler(BaseHTTPRequestHandler):
         webrtc_port = getattr(self.server, "webrtc_upstream_port", 8889)
         webrtc_host = getattr(self.server, "webrtc_upstream_host", "127.0.0.1")
         is_webrtc = webrtc_port > 0 and (self.path == "/webrtc" or self.path.startswith("/webrtc/"))
+        path = self.path.partition("?")[0]
+        rotate_page = (
+            is_webrtc and self.command in {"GET", "HEAD"} and path in self.server.rotated_webrtc_pages
+        )
+        filter_offer = (
+            is_webrtc and self.command == "POST" and WHEP_OFFER_PATH.fullmatch(path)
+            and self.headers.get_content_type() == "application/sdp"
+        )
+        if filter_offer:
+            body = video_only_offer(body)
 
         forward_headers: dict[str, str] = {}
         for key, value in self.headers.items():
             lower = key.lower()
             if lower in HOP_BY_HOP_HEADERS:
+                continue
+            if filter_offer and lower == "content-length":
+                continue
+            if rotate_page and lower in {
+                "accept-encoding", "range", "if-range", "if-modified-since", "if-none-match"
+            }:
                 continue
             # WebRTC 중계 경로로는 관제 인증·쿠키 헤더를 전달하지 않는다.
             if is_webrtc and lower in {"authorization", "cookie", "x-api-key"}:
@@ -277,7 +319,9 @@ class ReverseProxyHandler(BaseHTTPRequestHandler):
 
         conn = http.client.HTTPConnection(target_host, target_port, timeout=self.upstream_timeout)
         try:
-            conn.request(self.command, target_path, body=body if content_len > 0 else None, headers=forward_headers)
+            # 회전 페이지는 실제 HTML 길이를 계산해야 HEAD와 GET이 같은 헤더를 돌려준다.
+            upstream_method = "GET" if rotate_page else self.command
+            conn.request(upstream_method, target_path, body=body if content_len > 0 else None, headers=forward_headers)
             resp = conn.getresponse()
             resp_body = resp.read()
         except OSError:
@@ -290,19 +334,22 @@ class ReverseProxyHandler(BaseHTTPRequestHandler):
         resp_body = add_webrtc_diagnostics(
             self.command, self.path, resp.status, resp.getheader('Content-Type', ''), resp_body
         )
-        diagnostic_added = resp_body != original_body
+        if rotate_page and resp.status == 200 and resp.getheader("Content-Type", "").lower().startswith("text/html"):
+            # 플레이어의 영상에만 적용해 외부 관제 버튼과 이미 보정된 AI 프리뷰를 보존한다.
+            resp_body = resp_body.replace(b"</head>", ROTATED_VIDEO_STYLE + b"</head>", 1)
+        page_changed = resp_body != original_body
         self.send_response(resp.status)
         for key, value in resp.getheaders():
             lower = key.lower()
             if lower in HOP_BY_HOP_HEADERS or lower == "content-length":
                 continue
-            if diagnostic_added and lower in {'etag', 'last-modified', 'cache-control'}:
+            if page_changed and lower in {'etag', 'last-modified', 'cache-control'}:
                 continue
             # MediaMTX WHEP 세션 응답의 절대 경로(/camera_100/whep/...)를 동일 출처(/webrtc/...)로 유지한다.
             if is_webrtc and lower == "location" and value.startswith("/") and not value.startswith("/webrtc/"):
                 value = "/webrtc" + value
             self.send_header(key, value)
-        if diagnostic_added:
+        if page_changed:
             self.send_header('Cache-Control', 'no-store')
         self.send_header("Content-Length", str(len(resp_body)))
         self.send_header("Connection", "close")
