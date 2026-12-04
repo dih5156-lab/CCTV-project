@@ -90,7 +90,7 @@ systemctl --user restart cctv-minipc-console.service
 
 ```ini
 [Service]
-Environment=CCTV_VIEW_ROTATE_180_CAMERAS=a-4
+Environment="CCTV_VIEW_ROTATE_180_CAMERAS=a-4"
 ```
 
 저장 후 `systemctl --user restart cctv-minipc-tls-proxy.service`를 실행하고 화면을 새로 연다. 네 화면과 확대 화면에서 천장·바닥의 위치를 확인한다. 이 회전은 라이브 영상에 적용한다. AI 프리뷰는 Jetson의 `DS_ROTATE_180_CAMERAS` 설정과 실제 추론 영상으로 별도 확인한다.

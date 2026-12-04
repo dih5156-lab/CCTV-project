@@ -2,6 +2,7 @@
 
 import http.client
 import importlib.util
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -66,17 +67,25 @@ def test_proxy_forwards_correct_length_and_rotates_only_selected_live_page():
             conn.close()
 
     try:
-        offer = b"v=0\r\nm=audio 9 proto 0\r\na=recvonly\r\n"
+        # 방향이 생략된 음성 제안은 비활성화를 명시할 때 전송 길이가 늘어난다.
+        offer = b"v=0\r\nm=audio 9 proto 0\r\na=mid:a\r\n"
+        assert len(proxy.video_only_offer(offer)) > len(offer)
         for path in ("/webrtc/ptz/whep?x=1", "/elsewhere", "/webrtc/ptz/whep/session"):
             assert request("POST", path, offer, {"Content-Type": "application/sdp"})[0] == 201
         assert [b for _, b in received] == [proxy.video_only_offer(offer), offer, offer]
         status, headers, body = request("GET", "/webrtc/ptz/?controls=true")
         assert status == 200 and proxy.ROTATED_VIDEO_STYLE in body and headers["ETag"] is None
         assert headers["Cache-Control"] == "no-store"
-        _, head, empty = request("HEAD", "/webrtc/ptz/")
-        assert int(head["Content-Length"]) == len(body) and empty == b""
+        # HTTP 클라이언트는 HEAD 본문을 무시하므로 소켓에서 실제 바이트를 확인한다.
+        with socket.create_connection(server.server_address, timeout=3) as sock, sock.makefile("rb") as stream:
+            sock.sendall(b"HEAD /webrtc/ptz/ HTTP/1.0\r\n\r\n")
+            assert b" 200 " in stream.readline()
+            assert int(http.client.parse_headers(stream)["Content-Length"]) == len(body)
+            assert stream.read() == b""
         for path in ("/webrtc/other/", "/webrtc/ptz/reader.js", "/console"):
             assert request("GET", path)[2] == html
+        del server.rotated_webrtc_pages
+        assert request("GET", "/webrtc/ptz/")[2] == html
     finally:
         for s in (server, upstream):
             s.shutdown()

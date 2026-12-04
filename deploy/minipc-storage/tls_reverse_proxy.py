@@ -282,7 +282,8 @@ class ReverseProxyHandler(BaseHTTPRequestHandler):
         is_webrtc = webrtc_port > 0 and (self.path == "/webrtc" or self.path.startswith("/webrtc/"))
         path = self.path.partition("?")[0]
         rotate_page = (
-            is_webrtc and self.command in {"GET", "HEAD"} and path in self.server.rotated_webrtc_pages
+            is_webrtc and self.command in {"GET", "HEAD"}
+            and path in getattr(self.server, "rotated_webrtc_pages", ())
         )
         filter_offer = (
             is_webrtc and self.command == "POST" and WHEP_OFFER_PATH.fullmatch(path)
