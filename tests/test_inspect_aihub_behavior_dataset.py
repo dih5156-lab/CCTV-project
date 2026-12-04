@@ -1,6 +1,7 @@
 import shutil
 import subprocess
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -86,7 +87,13 @@ def test_preserves_conflicting_location_sources(filename, location, expected_con
     assert result["action_audit"]["ready_for_training_or_scoring"] is False
 
 
-def test_keeps_multicamera_group_and_duplicate_evidence_without_freezing(tmp_path, monkeypatch):
+@pytest.fixture
+def room_for_video(monkeypatch):
+    # 작은 시험 영상의 검증 결과가 호스트 디스크 잔량에 좌우되지 않도록 한다.
+    monkeypatch.setattr(inspect.shutil, "disk_usage", lambda path: SimpleNamespace(free=40_000_000_000))
+
+
+def test_keeps_multicamera_group_and_duplicate_evidence_without_freezing(tmp_path, monkeypatch, room_for_video):
     archive = tmp_path / "source.zip"
     with zipfile.ZipFile(archive, "w") as source:
         for camera in ["01", "02"]:
@@ -126,7 +133,7 @@ def test_rejects_archive_path_escape(tmp_path, name):
 
 
 @pytest.mark.parametrize("case", ["resolution", "nominal_frames", "out_of_bounds", "location"])
-def test_reads_real_video_and_separates_timing_uncertainty(tmp_path, case):
+def test_reads_real_video_and_separates_timing_uncertainty(tmp_path, case, room_for_video):
     # ffmpeg/ffprobe 시스템 바이너리가 없는 CI·최소 실행 환경에서는 실제 영상 생성 검사를 건너뛴다.
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("ffmpeg/ffprobe binary unavailable")
@@ -185,7 +192,20 @@ def test_cross_archive_duplicates_and_visual_candidates_remain_distinct():
     assert all(row["status"] == "REVIEW_REQUIRED" for row in result["visual_duplicate_candidates"])
 
 
-def test_corrupt_zip_payload_is_quarantined(tmp_path):
+def test_insufficient_space_quarantines_video_before_extraction(tmp_path, monkeypatch):
+    monkeypatch.setattr(inspect.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+    archive = tmp_path / "source.zip"
+    with zipfile.ZipFile(archive, "w") as source:
+        source.writestr("10-4_cam01_fight03.xml", label())
+        source.writestr("10-4_cam01_fight03.mp4", b"video payload")
+    row = inspect.inspect_archive(archive, tmp_path / "work")["rows"][0]
+    assert row["status"] == "QUARANTINE"
+    assert row["issues"] == ["OSError:insufficient_reserve"]
+    assert "video_sha256" not in row
+    assert not list((tmp_path / "work").glob("*.mp4"))
+
+
+def test_corrupt_zip_payload_is_quarantined(tmp_path, room_for_video):
     archive = tmp_path / "source.zip"
     name = "10-4_cam01_fight03.mp4"
     with zipfile.ZipFile(archive, "w") as source:
@@ -201,7 +221,7 @@ def test_corrupt_zip_payload_is_quarantined(tmp_path):
     assert not list((tmp_path / "work").glob("*.mp4"))
 
 
-def test_invalid_media_is_quarantined_even_when_zip_crc_passes(tmp_path):
+def test_invalid_media_is_quarantined_even_when_zip_crc_passes(tmp_path, room_for_video):
     # ffprobe 바이너리가 없는 환경에서는 CalledProcessError 대신 FileNotFoundError가 발생하므로 건너뛴다.
     if not shutil.which("ffprobe"):
         pytest.skip("ffprobe binary unavailable")

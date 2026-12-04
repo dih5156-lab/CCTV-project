@@ -121,7 +121,11 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     proxy_text = (unit_dir / "cctv-minipc-tls-proxy.service").read_text(encoding="utf-8")
     assert "--webrtc-upstream-host 127.0.0.1 --webrtc-upstream-port 18889" in proxy_text
 
-    # 실제 단독 콘솔 API를 메모리 WSGI로 호출해 /console(standalone 플래그), /summary, /storage-health가 200을 반환하는지 확인한다.
+    # 다른 시험의 모듈 캐시가 설치본을 가리지 않도록 별도 인터프리터에서 콘솔을 확인한다.
+    subprocess.run([sys.executable, "-I", "-B", __file__, str(fake_home)], env=env, check=True)
+
+
+def check_installed_console(fake_home):
     sys.path.insert(0, str(fake_home / "CCTV-Console-UI"))
     import archive_api as api
 
@@ -150,3 +154,7 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     )
     assert statuses[0].startswith("200")
     assert summary["success"] is True and isinstance(summary["hourly_today"], list)
+
+
+if __name__ == "__main__":
+    check_installed_console(Path(sys.argv[1]))
