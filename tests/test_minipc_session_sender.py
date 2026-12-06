@@ -234,6 +234,12 @@ class SessionSenderTests(unittest.TestCase):
             self.scope["session_id"],
             {"command_id": "act-direct-1", "expected_activation_id": None, "activation_id": act_id},
         )
+        observation = self.context.capture(self.scope["session_id"])
+        queued = self.context.enqueue({"kind": "observation", "edge": observation["edge"], "event": {
+            "event_id": observation["event_id"], "camera_id": self.scope["camera_id"], "frames_inferred": 10,
+        }})
+        self.context.confirm({**queued, "stored": True, "decision": "observed", "reason": "preparation_sample",
+                              "direct_owner": {**self.identity, "activation_id": act_id}})
         old_cap = self.context.capture(self.scope["session_id"])
         self.context.enqueue({
             "kind": "event",
@@ -271,6 +277,49 @@ class SessionSenderTests(unittest.TestCase):
         states = dict(self.db.execute("SELECT event_id, state FROM node_outbox WHERE event_id IN (?,?)",
                                       (old_cap["event_id"], recent_cap["event_id"])))
         self.assertEqual(states, {old_cap["event_id"]: "committed", recent_cap["event_id"]: "committed"})
+
+    def test_aborted_local_activation_never_reaches_minipc_archive(self):
+        # 현장 epoch 128은 로컬 활성화 뒤 중앙 승격이 거절됐다. 닫힌 후보도 직송 대상으로 승격하지 않는다.
+        session = self.scope["session_id"]
+        self.context.activate(session, {
+            "command_id": "candidate-activate", "expected_activation_id": None,
+            "activation_id": "00000000-0000-4000-8000-0000000000aa",
+        })
+        stamp = self.context.capture(session)
+        self.context.enqueue({"kind": "event", "edge": stamp["edge"], "event": {
+            "event_id": stamp["event_id"], "camera_id": self.scope["camera_id"], "label": "helmet",
+        }})
+        config = {**self.config, "direct_outbox": True}
+        self.assertEqual(self.step(config)["sessions"][0]["status"], "idle")
+        self.context.end()
+        closed = sender.sync_sessions(config, self.worker_state, self.database, "jetson-b", closed_service=True)
+        self.assertEqual(self.uploads, 0)
+        self.assertTrue(self.context.is_pending(stamp["event_id"]))
+        self.assertFalse(closed["ledger_verified"])
+
+    def test_legacy_pending_batch_requires_owner_proof_before_new_upload(self):
+        # 구버전이 만든 전송 묶음은 재시작 직후에도 소유권 증거 없이 신규 업로드되지 않는다.
+        session = self.scope["session_id"]
+        token = "00000000-0000-4000-8000-0000000000aa"
+        self.context.activate(session, {"command_id": "candidate", "expected_activation_id": None,
+                                        "activation_id": token})
+        stamp = self.context.capture(session)
+        self.context.enqueue({"kind": "event", "edge": stamp["edge"], "event": {
+            "event_id": stamp["event_id"], "camera_id": self.scope["camera_id"], "label": "person",
+        }})
+        config = {**self.config, "direct_outbox": True}
+        # 수집 시점만 옛 송신기의 로컬 활성화 판정으로 모의한다.
+        with patch.object(sender, "direct_owner_boundary", return_value=(token, 0)), \
+                patch.object(sender.Remote, "receiver", side_effect=TimeoutError):
+            self.assertEqual(self.step(config)["sessions"][0]["stage"], "Status")
+        folder = self.worker_state / session / "pending"
+        before = (folder / "manifest.json").read_bytes()
+        held = self.step(config)["sessions"][0]
+        self.assertEqual(held["status"], "held_for_owner_boundary")
+        self.assertEqual((folder.parent / ("review-pending-" + held["batch_id"]) / "manifest.json").read_bytes(), before)
+        self.assertFalse(folder.exists())
+        self.assertTrue(self.context.is_pending(stamp["event_id"]))
+        self.assertEqual(self.uploads, 0)
 
 
 if __name__ == "__main__":

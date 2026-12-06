@@ -702,6 +702,14 @@ class PartitionedStore:
             previous, previous_revision = self.read(progress_key)
             assignment_row = state['assignments'].get(row['assignment_id']) or {}
             floor = assignment_row.get('sequence_floor') or 0
+            # 준비 관측도 observed를 받는다. 같은 세션이 실제 중앙 담당인 경우만 직송 근거를 함께 돌려준다.
+            if (row['kind'] == 'observation' and response['decision'] == 'observed'
+                    and state['cameras'].get(row['camera_id'], {}).get('active_id') == row['assignment_id']
+                    and assignment_row.get('state') == 'active'
+                    and assignment_row.get('verified_run') == state['controller_boot_id']
+                    and all(received_edge[k] == assignment_row.get(k) for k in _COMPACT_IDENTITY_FIELDS)
+                    and row['event_sequence'] > floor):
+                response['direct_owner'] = {k: assignment_row[k] for k in _COMPACT_IDENTITY_FIELDS}
             now = self.clock()
             marker = _inline_progress_marker(row, payload['edge']['captured_at'])
             progress = dict(previous) if isinstance(previous, dict) else {}

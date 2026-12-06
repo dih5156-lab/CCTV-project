@@ -474,14 +474,33 @@ class EdgeResultContext:
         if not isinstance(receipt, dict) or receipt.get("stored") is not True:
             raise RegistryError(400, "central_storage_receipt_required")
         event_id = _identifier(receipt.get("event_id"))
-        encoded = _encode(receipt)
+        # owner 증빙은 일반 영수증의 불변 필드가 아니다. 과거 단건 조회 응답과도 동일하게 비교한다.
+        encoded = _encode({k: value for k, value in receipt.items() if k != "direct_owner"})
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             row = self.db.execute(
-                "SELECT sha256,state,receipt FROM node_outbox WHERE event_id=?", (event_id,)
+                "SELECT sha256,state,receipt,body FROM node_outbox WHERE event_id=?", (event_id,)
             ).fetchone()
             if row is None or row["sha256"] != receipt.get("sha256"):
                 raise RegistryError(409, "central_receipt_mismatch")
+            grant = receipt.get("direct_owner")
+            if grant is not None:
+                # 중앙 응답과 원본을 대조하고 같은 트랜잭션에서 로컬 접수 순번을 고정한다.
+                # 그 전 자료는 순서를 추측하지 않고 원장에 보존한다. 재시작·ACK 중복이 경계를 밀지 않는다.
+                payload = json.loads(row["body"])
+                edge = payload["edge"]
+                keys = ("assignment_id", "activation_id", "epoch", "supervisor_boot_id",
+                        "session_id", "node_id", "camera_id")
+                if (payload["kind"] != "observation" or receipt.get("decision") != "observed"
+                        or not edge.get("activation_id") or grant != {k: edge[k] for k in keys}):
+                    raise RegistryError(409, "central_owner_proof_mismatch")
+                key = "direct-owner:" + edge["session_id"] + ":" + edge["activation_id"]
+                self.db.execute(
+                    "INSERT OR IGNORE INTO commands(command_id,body,response) "
+                    "SELECT ?,identity,CAST(next_sequence AS TEXT) FROM sessions "
+                    "WHERE session_id=? AND activation_id=?",
+                    (key, edge["session_id"], edge["activation_id"]),
+                )
             if row["state"] == "committed":
                 # 이미 전환 근거로 읽은 원본의 중앙 판정을 다른 응답으로 덮어쓸 수 없다.
                 if row["receipt"] != encoded:

@@ -219,6 +219,25 @@ def _direct_receipt(edge, event_id, body_hash):
     }
 
 
+def direct_owner_boundary(connection, scope):
+    """중앙이 같은 실행을 확인한 후 기록된 로컬 발급 순번만 직송 경계로 쓴다."""
+    row = connection.execute(
+        "SELECT s.activation_id, c.response, s.sequence_floor, s.next_sequence FROM sessions s "
+        "JOIN commands c ON c.command_id='direct-owner:'||s.session_id||':'||s.activation_id "
+        "AND c.body=s.identity WHERE s.session_id=? AND json_extract(s.identity,'$.camera_id')=? "
+        "AND json_extract(s.identity,'$.node_id')=?",
+        (scope["session_id"], scope["camera_id"], scope["node_id"]),
+    ).fetchone()
+    if not row:
+        return None, None
+    if not isinstance(row[1], str) or not row[1].isascii() or not row[1].isdecimal():
+        raise ValueError("invalid central ownership boundary")
+    floor = int(row[1])
+    if type(row[2]) is not int or not row[2] <= floor <= row[3]:
+        raise ValueError("invalid central ownership boundary")
+    return row[0], floor
+
+
 def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None,
                         direct_outbox=False, prioritize_recent=False):
     """유한 제품 세션의 수락된 사건만 원문·저장 영수증과 함께 읽는다."""
@@ -247,13 +266,7 @@ def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None,
         session_activation_id = None
         session_sequence_floor = None
         if direct_outbox:
-            # 직접 저장 모드에서는 활성화 완료된 세션 경계(activation_id·sequence_floor)를 넘긴 사건만 허용한다.
-            srow = connection.execute(
-                "SELECT activation_id, sequence_floor FROM sessions WHERE session_id=?",
-                (scope["session_id"],),
-            ).fetchone()
-            if srow is not None:
-                session_activation_id, session_sequence_floor = srow[0], srow[1]
+            session_activation_id, session_sequence_floor = direct_owner_boundary(connection, scope)
         # 한 번에 한 페이지만 순회하고 고정 상한에 닿으면 처음으로 돌아가 늦게 확정된 행도 수집한다.
         position = (cursor or {}).get("after_rowid", 0)
         latest = connection.execute("SELECT coalesce(max(rowid),0) FROM node_outbox").fetchone()[0]
@@ -349,6 +362,10 @@ def read_product_outbox(path, cursor=None, max_rows=100, *, scope, ledger=None,
                     raise ValueError("product receipt/body mismatch")
                 eligible = (all(edge.get(key) == scope[key] for key in ("node_id", "session_id", "camera_id"))
                             and payload["kind"] == "event" and receipt["decision"] == "accepted")
+                if eligible and receipt.get("reason") == "direct_owner_storage" and previous_hash is None:
+                    # 구버전의 로컬 직송 영수증만으로 새 목적지에 미확정 후보를 다시 공개하지 않는다.
+                    eligible = (session_activation_id is not None and edge.get("activation_id") == session_activation_id
+                                and type(edge.get("event_sequence")) is int and edge["event_sequence"] > session_sequence_floor)
             else:
                 # 준비 단계(activation_id 없음 또는 sequence_floor 이하) 사건과 일반 관측은 미니PC 직송에서 제외한다.
                 activated_event = (
@@ -774,6 +791,29 @@ def confirm_direct_outbox_receipts(database_path, pending, storage_receipt):
         return confirmed
 
 
+def pending_owner_verified(pending, scope):
+    """재기동으로 남은 전송 묶음에도 현재와 같은 직송 경계를 적용한다."""
+    records = pending / "detections.jsonl"
+    if not records.is_file():
+        return True
+    with closing(sqlite3.connect(Path(scope["database"]).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        boundary = None
+        for line in records.read_bytes().splitlines():
+            record = json.loads(line)
+            receipt, payload = record["product_receipt"], record["payload"]
+            if receipt.get("reason") != "direct_owner_storage":
+                continue
+            if boundary is None:
+                boundary = direct_owner_boundary(db, scope)
+            activation, floor = boundary
+            edge = payload["edge"]
+            if (activation is None or edge.get("activation_id") != activation
+                    or any(edge.get(k) != scope[k] for k in ("session_id", "camera_id", "node_id"))
+                    or type(edge.get("event_sequence")) is not int or edge["event_sequence"] <= floor):
+                return False
+    return True
+
+
 def deliver(config, state_dir, remote=None, *, event_id=None):
     config, destination = route_product(config)
     pending = collect(config, state_dir, event_id=event_id)
@@ -820,6 +860,15 @@ def deliver(config, state_dir, remote=None, *, event_id=None):
     try:
         receipt = remote.receiver("Status", manifest["batch_id"], manifest_hash)
         if receipt["status"] != "stored":
+            if config.get("product_outbox"):
+                # 이미 저장된 묶음의 ACK는 복구하되 아직 안 나간 구버전 pending은 새 업로드 직전 검증한다.
+                phase = "OwnerBoundary"
+                if not pending_owner_verified(pending, config["product_outbox"]):
+                    # 커서를 진행하지 않으므로 혼합 묶음의 정상 행은 다음 수집에서 다시 선택된다.
+                    held = state_dir / ("review-pending-" + manifest["batch_id"])
+                    os.rename(pending, held)
+                    sync_dir(state_dir)
+                    return {"status": "held_for_owner_boundary", "batch_id": manifest["batch_id"]}
             phase = "Upload"
             remote.upload(transfer, read_json(transfer / "manifest.json"))
             phase = "Commit"
@@ -886,6 +935,7 @@ def closed_service_work(db, state_dir, *, direct_outbox=False):
                 remaining[sid].difference_update(ack.execute("SELECT event_id,sha FROM storage_acks"))
     needed = {sid for sid, ids in remaining.items() if ids}
     needed.update(folder.parent.name for folder in state_dir.glob("*/pending"))
+    needed.update(folder.parent.name for folder in state_dir.glob("*/review-pending-*"))
     return needed, not needed and waiting is None
 
 

@@ -522,6 +522,15 @@ def test_direct_minipc_storage_delivers_activated_events_without_etcd_and_fences
 
         # 활성화(sequence_floor=2) 이후 사건 2건(seq=3, 4)과 관측 1건(seq=5) 기록 — 모두 state='pending' (etcd 미경유!)
         ctx.activate(sid, {"command_id": f"act-{sid}", "expected_activation_id": None, "activation_id": act_id})
+        # 직송 독립 시험은 중앙이 같은 세션을 관측한 실제 응답 형식을 주입한다.
+        active_obs = ctx.capture(sid)
+        ctx.enqueue({"kind": "observation", "edge": active_obs["edge"],
+                     "event": {"event_id": active_obs["event_id"], "camera_id": "camera_100", "frames_inferred": 16}})
+        ack_item = next(p for p in ctx.pending() if p["event_id"] == active_obs["event_id"])
+        identity = ("assignment_id", "activation_id", "epoch", "supervisor_boot_id", "session_id", "node_id", "camera_id")
+        ctx.confirm({"stored": True, "decision": "observed", "reason": "preparation_sample",
+                     "event_id": ack_item["event_id"], "sha256": ack_item["sha256"],
+                     "direct_owner": {k: active_obs["edge"][k] for k in identity}})
         sent_ids = []
         for idx in range(2):
             cap = ctx.capture(sid)
@@ -684,6 +693,13 @@ def test_end_to_end_control_plane_progress_and_direct_minipc_storage(tmp_path, m
             {"command_id": f"act-{sid}", "expected_activation_id": None, "activation_id": act["activation_id"]},
         )
 
+        # 중앙 승격이 이미 끝났어도 수신 증빙 전까지는 직송하지 않는다.
+        owner_obs = ctx.capture(sid)
+        ctx.enqueue({"kind": "observation", "edge": owner_obs["edge"], "event": {
+            "event_id": owner_obs["event_id"], "camera_id": "camera_100", "frames_inferred": 12,
+        }})
+        first = deliver_control_plane_progress(ctx, "jetson-a", ctrl_client, threading.Event())
+        assert first["observations_confirmed"] == 2
         # 관측 10건 + 검출 사건 30건 발생
         event_ids = []
         for i in range(40):
@@ -708,11 +724,11 @@ def test_end_to_end_control_plane_progress_and_direct_minipc_storage(tmp_path, m
         proven = set()
         stop = threading.Event()
         stats = deliver_control_plane_progress(ctx, "jetson-a", ctrl_client, stop, proven_activations=proven)
-        assert stats["observations_confirmed"] == 11
+        assert stats["observations_confirmed"] == 10
         assert stats["handoff_proofs_reported"] == 1
         assert stats["events_deferred_to_minipc"] == 30
         # 30건 사건 중 29건은 제어기에 아예 전송되지 않았고, 30건 모두 아직 미니PC 저장 전이므로 pending 유지!
-        assert ctrl_client.posts == 12
+        assert ctrl_client.posts == 13
         pending_events = ctx.db.execute(
             "SELECT count(*) FROM node_outbox WHERE state='pending' AND json_extract(body,'$.kind')='event'"
         ).fetchone()[0]
