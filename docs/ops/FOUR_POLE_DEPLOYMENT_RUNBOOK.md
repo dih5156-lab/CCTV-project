@@ -146,5 +146,6 @@ sudo loginctl enable-linger "$USER"
 - [ ] `etcd` A/B/C 3멤버 `alarms=[]`, `check_db_health.py` 정상
 - [ ] 16채널(`a-1`~`d-4`) 각각 새 검출 1건 이상이 **원소속 폴 미니PC** `~/CCTV-Data`에 저장되고 타 폴 미니PC에는 0건
 - [ ] 임의 채널 1개 타 폴 Jetson 인계(`예: a-3 → jetson-c`) 시 새 사건이 `processing_node=jetson-c`, `origin_id=pole-a`로 **A 미니PC**에 저장·웹 상세 HTTP 200 확인
+- [ ] 인계·복귀 시험에서 중앙 담당의 배정 ID·epoch·세션과 원소속 미니PC의 실제 사건을 대조한다. 인계가 취소된 후보의 사건은 일반 탐지 목록에 0건이고 기존 담당이 생성한 확정 사건의 영수증·파일 해시가 일치한다.
 - [ ] 각 미니PC에서 개발용 Jetson(`.176`) 전원 차단 상태로 4채널 라이브(로컬 `mediamtx`)·노드 상태·사건 검색 정상 동작 확인
 - [ ] 4개 Jetson `check_db_health.py` 및 4개 미니PC `prune_archive.py --days 30 --owner-archive` dry-run 통과
