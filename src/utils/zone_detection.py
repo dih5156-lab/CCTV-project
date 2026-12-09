@@ -251,6 +251,8 @@ class ZoneManager:
 
     def _load_config(self):
         """JSON 설정 파일을 로드한다."""
+        if not self.zones_config_path:
+            return
         try:
             config = json.loads(Path(self.zones_config_path).read_text(encoding='utf-8'))
             self.dwelling_threshold = config.get('dwelling_threshold_seconds', 3.0)
@@ -265,14 +267,18 @@ class ZoneManager:
             zones_data: [{'id': 'zone_1', 'name': '전기설비', 'polygon': [[x1,y1], ...]}]
         """
         if zones_data is None:
-            try:
-                config = json.loads(Path(self.zones_config_path).read_text(encoding='utf-8'))
-                zones_data = config.get('cameras', {}).get(camera_id, {}).get('zones', [])
-            except Exception as e:
-                logger.error("구역 로드 오류 (%s): %s", camera_id, e)
+            if not self.zones_config_path:
                 zones_data = []
+            else:
+                try:
+                    config = json.loads(Path(self.zones_config_path).read_text(encoding='utf-8'))
+                    zones_data = config.get('cameras', {}).get(camera_id, {}).get('zones', [])
+                except Exception as e:
+                    logger.error("구역 로드 오류 (%s): %s", camera_id, e)
+                    zones_data = []
 
         self.zones[camera_id] = {}
+        self._last_crowd_counts.pop(camera_id, None)
         for zone_def in zones_data:
             zone_id = zone_def['id']
             name = zone_def.get('name', zone_id)
@@ -396,8 +402,9 @@ class ZoneManager:
         # 현재 프레임에서 탐지된 객체 ID 집합
         current_object_ids = set()
 
-        # CROWD_COUNT 용: zone_id → zone내 객체 수 누적
+        # CROWD_COUNT 용: zone_id → 구역 내 고유 추적 객체 집합 및 미추적 건수 누적
         crowd_counts: Dict[str, int] = {}
+        crowd_seen_ids: Dict[str, set] = {}
 
         for detection in detections:
             object_id = detection.object_id or 0
@@ -433,11 +440,17 @@ class ZoneManager:
                 in_zone = zone.intersects_bbox(bbox_dict)
                 mode = getattr(zone, 'mode', ZoneMode.DANGER)
 
-                # CROWD_COUNT: 해당 클래스가 zone 안에 있으면 카운트만 누적
+                # CROWD_COUNT: 동일 프레임에서 같은 추적 인물이 중복 집계되지 않도록 object_id로 중복 제거한다.
                 if mode == ZoneMode.CROWD_COUNT:
                     count_classes = getattr(zone, 'count_classes', ['person'])
                     if in_zone and det_class in count_classes:
-                        crowd_counts[zone_id] = crowd_counts.get(zone_id, 0) + 1
+                        if object_id:
+                            seen = crowd_seen_ids.setdefault(zone_id, set())
+                            if object_id not in seen:
+                                seen.add(object_id)
+                                crowd_counts[zone_id] = crowd_counts.get(zone_id, 0) + 1
+                        else:
+                            crowd_counts[zone_id] = crowd_counts.get(zone_id, 0) + 1
                     continue
 
                 # OBJECT_WATCH: watch_classes에 속하지 않으면 무시
@@ -463,7 +476,7 @@ class ZoneManager:
                         camera_id=camera_id,
                         bbox=bbox_dict,
                         confidence=detection.confidence,
-                        metadata={"mode": mode.value, "class": det_class},
+                        metadata={"mode": mode.value, "class": det_class, "zone_name": zone.name},
                     ))
                     self.object_states[camera_id][zone_key] = True
                     self.object_enter_time[camera_id][zone_key] = time.time()
@@ -476,7 +489,7 @@ class ZoneManager:
                         camera_id=camera_id,
                         bbox=bbox_dict,
                         confidence=detection.confidence,
-                        metadata={"mode": mode.value},
+                        metadata={"mode": mode.value, "zone_name": zone.name},
                     ))
                     self.object_states[camera_id][zone_key] = False
                     self.object_enter_time[camera_id].pop(zone_key, None)
@@ -498,7 +511,7 @@ class ZoneManager:
                                     bbox=bbox_dict,
                                     confidence=detection.confidence,
                                     dwelling_seconds=dwelling_time,
-                                    metadata={"mode": mode.value, "class": det_class},
+                                    metadata={"mode": mode.value, "class": det_class, "zone_name": zone.name},
                                 ))
                                 self.sent_dwelling_events[key] = now_ts
 
@@ -526,7 +539,12 @@ class ZoneManager:
                         camera_id=camera_id,
                         bbox={},
                         confidence=1.0,
-                        metadata={"count": count, "threshold": threshold, "count_classes": count_classes},
+                        metadata={
+                            "count": count,
+                            "threshold": threshold,
+                            "count_classes": count_classes,
+                            "zone_name": zone.name,
+                        },
                     ))
                     self._crowd_last_alert[alert_key] = now_ts
                     logger.info(
@@ -549,6 +567,10 @@ class ZoneManager:
                 self.object_positions[camera_id].pop(zone_key, None)
 
         return events
+
+    def get_crowd_counts(self, camera_id: str) -> Dict[str, int]:
+        """최신 프레임의 인파분석 구역별 인원수 복사본을 반환한다."""
+        return dict(self._last_crowd_counts.get(camera_id, {}))
 
     def _get_anchor_point(self, bbox: Dict) -> Tuple[float, float]:
         """객체의 발 위치에 가까운 기준점(bottom-center)을 반환한다."""

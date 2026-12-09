@@ -806,6 +806,40 @@ class DeepStreamProcessor(BaseProcessor):
                 except FileNotFoundError:
                     pass
 
+    def _get_zones_lock(self) -> Any:
+        """__new__ 기반 경량 테스트에서도 구역 갱신·검사 락을 지연 초기화한다."""
+        lock = getattr(self, "_zones_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._zones_lock = lock
+        return lock
+
+    def apply_live_zones(
+        self,
+        camera_id: str,
+        zones_data: Optional[List[Dict]],
+    ) -> bool:
+        """etcd/감독자에서 전달된 구역·인파 설정을 무중단으로 메모리 ZoneManager에 반영한다."""
+        if camera_id not in getattr(self, "_cameras", {}):
+            logger.warning("[%s] 미등록 카메라의 실시간 구역 반영 요청 무시", camera_id)
+            return False
+        from ..services.edge_ownership import scale_zones_for_frame
+
+        frame_w, frame_h = ds_element_config.streammux_dimensions()
+        scaled = scale_zones_for_frame(zones_data or [], frame_w, frame_h)
+        with self._get_zones_lock():
+            if self.zone_manager is None:
+                try:
+                    zones_cfg = getattr(getattr(self, "config", None), "zones_config", None)
+                    self.zone_manager = ZoneManager(zones_cfg or "")
+                    logger.info("[%s] DeepStream zone_manager 실시간 동기화 초기화", camera_id)
+                except Exception as exc:
+                    logger.warning("[%s] DeepStream zone_manager 초기화 실패: %s", camera_id, exc)
+                    return False
+            self.zone_manager.load_zones(camera_id, scaled)
+            self._cameras[camera_id]["zones_data"] = scaled
+        return True
+
     def update_zones(
         self,
         camera_id: str,
@@ -1930,10 +1964,10 @@ class DeepStreamProcessor(BaseProcessor):
             return None
 
     def _apply_existing_event_pipeline(
-        self, camera_name: str, events: List[DetectionEvent]
-    ) -> None:
+        self, camera_name: str, events: List[DetectionEvent], *, skip_zones: bool = False
+    ) -> List[DetectionEvent]:
         """기존 트래킹/필터/구역/얼굴 후처리 파이프라인을 적용한다."""
-        ds_apply_existing_event_pipeline(
+        return ds_apply_existing_event_pipeline(
             camera_name=camera_name,
             events=events,
             assign_synthetic_object_ids=self._assign_synthetic_object_ids,
@@ -1947,7 +1981,34 @@ class DeepStreamProcessor(BaseProcessor):
                 "events_filtered", delta
             ),
             observe_prepared_events=self._observe_prepared_pose_events,
+            skip_zones=skip_zones,
         )
+
+    def _evaluate_frame_zones(
+        self,
+        camera_name: str,
+        events: List[DetectionEvent],
+        *,
+        infer_done: bool = True,
+    ) -> Dict[str, int]:
+        """프레임당 정확히 1회만 ZoneManager를 호출해 pose+helmet 이중 호출로 인한 상태 리셋을 막는다."""
+        if not infer_done and not events:
+            with self._get_zones_lock():
+                zm = getattr(self, "zone_manager", None)
+                return dict(zm.get_crowd_counts(camera_name)) if zm is not None else {}
+        zone_events: List[ZoneEvent] = []
+        counts: Dict[str, int] = {}
+        with self._get_zones_lock():
+            zm = getattr(self, "zone_manager", None)
+            if zm is not None:
+                try:
+                    zone_events = zm.check_zones(camera_name, events)
+                    counts = dict(zm.get_crowd_counts(camera_name))
+                except Exception as exc:
+                    logger.warning("[%s] DeepStream 프레임 구역 감지 오류: %s", camera_name, exc)
+        if zone_events:
+            self._enqueue_zone_events(camera_name, zone_events)
+        return counts
 
     def _observe_prepared_pose_events(
         self, camera_name: str, events: List[DetectionEvent]
@@ -2378,6 +2439,7 @@ class DeepStreamProcessor(BaseProcessor):
         events: List[DetectionEvent],
         *,
         infer_done: bool = True,
+        zone_counts: Optional[Dict[str, int]] = None,
     ) -> None:
         """현재 추론 프레임의 정규화 bbox·라벨을 메모리 캐시에 갱신한다."""
         # interval>0 건너뛰기 프레임에서 빈 목록으로 덮어쓰면 라이브 박스가 깜빡이므로 추론 완료 프레임만 비운다.
@@ -2420,9 +2482,32 @@ class DeepStreamProcessor(BaseProcessor):
             "frame_width": int(frame_width),
             "frame_height": int(frame_height),
             "detections": items,
+            "zone_counts": dict(zone_counts or {}),
         }
         with self._get_live_detections_lock():
             self._live_detections[camera_name] = snapshot
+
+    def _update_live_zone_counts(
+        self,
+        camera_name: str,
+        zone_counts: Dict[str, int],
+    ) -> None:
+        """프레임 최종 구역 평가에서 계산된 인파 카운트를 라이브 탐지 스냅샷에 원자 반영한다."""
+        counts = dict(zone_counts or {})
+        with self._get_live_detections_lock():
+            entry = self._live_detections.get(camera_name)
+            if entry is not None:
+                entry["zone_counts"] = counts
+            elif counts:
+                frame_width, frame_height = ds_element_config.streammux_dimensions()
+                self._live_detections[camera_name] = {
+                    "camera_id": camera_name,
+                    "observed_at": time.time(),
+                    "frame_width": int(frame_width),
+                    "frame_height": int(frame_height),
+                    "detections": [],
+                    "zone_counts": counts,
+                }
 
     def get_live_detections(self, camera_id: Optional[str] = None) -> Dict[str, Any]:
         """루프백 /detections 조회용 최신 프레임 탐지 스냅샷을 반환한다."""
@@ -2441,12 +2526,19 @@ class DeepStreamProcessor(BaseProcessor):
         """텐서 메타 기반 이벤트 생성/후처리를 수행하고 처리 건수를 반환한다."""
         # 배치 처리 시 기본·보조 모델 출력을 같은 프레임에서 먼저 대조한다.
         raw_emit = self._apply_existing_event_pipeline if emit is None else emit
+        use_unified_zones = emit is None
         frame_events: List[DetectionEvent] = []
+        zone_inputs: List[DetectionEvent] = []
 
         def _collect_emit(cam: str, evs: List[DetectionEvent]) -> None:
             if evs:
                 frame_events.extend(evs)
-            raw_emit(cam, evs)
+            if use_unified_zones:
+                filtered = self._apply_existing_event_pipeline(cam, evs, skip_zones=True)
+                if filtered:
+                    zone_inputs.extend(filtered)
+            else:
+                raw_emit(cam, evs)
 
         detected = emit_tensor_events(
             batch_meta=batch_meta,
@@ -2463,10 +2555,17 @@ class DeepStreamProcessor(BaseProcessor):
         if self._crop_pose_enabled:
             detected += self._emit_crop_pose_events(batch_meta, frame_meta, camera_name, _collect_emit)
         detected += self._emit_helmet_object_events(batch_meta, frame_meta, camera_name, _collect_emit)
+        infer_done = bool(getattr(frame_meta, "bInferDone", True))
+        zone_counts = (
+            self._evaluate_frame_zones(camera_name, zone_inputs, infer_done=infer_done)
+            if use_unified_zones
+            else {}
+        )
         self._record_live_detections(
             camera_name,
             frame_events,
-            infer_done=bool(getattr(frame_meta, "bInferDone", True)),
+            infer_done=infer_done,
+            zone_counts=zone_counts,
         )
         return detected
 
@@ -3091,6 +3190,30 @@ class DeepStreamProcessor(BaseProcessor):
                 logger.debug("GIE 출력 메타 계측 실패: %s", exc)
 
         previous_frames = self._frames_processed
+        # 배치 프레임에서 pose·helmet·object_meta 그룹을 모두 병합·필터링한 뒤 finish_frame 시점에
+        # ZoneManager를 프레임당 정확히 1회만 호출해 이중 호출에 의한 진입/이탈 폭주와 인파 카운트 초기화를 막는다.
+        frame_zone_inputs: Dict[str, List[DetectionEvent]] = {}
+        frame_infer_done: Dict[str, bool] = {}
+
+        def _prepare_frame_with_zones(frame_meta: Any, camera_name: str) -> None:
+            frame_zone_inputs[camera_name] = []
+            frame_infer_done[camera_name] = bool(getattr(frame_meta, "bInferDone", True))
+            self._context_worker.stamp_frame(frame_meta, camera_name)
+
+        def _apply_pipeline_defer_zones(camera_name: str, events: List[DetectionEvent]) -> None:
+            filtered = self._apply_existing_event_pipeline(camera_name, events, skip_zones=True)
+            if filtered:
+                frame_zone_inputs.setdefault(camera_name, []).extend(filtered)
+
+        def _finish_frame_with_zones(frame_meta: Any, camera_name: str) -> None:
+            try:
+                inputs = frame_zone_inputs.pop(camera_name, [])
+                infer_done = frame_infer_done.pop(camera_name, bool(getattr(frame_meta, "bInferDone", True)))
+                counts = self._evaluate_frame_zones(camera_name, inputs, infer_done=infer_done)
+                self._update_live_zone_counts(camera_name, counts)
+            finally:
+                self._context_worker.finish_frame(frame_meta, camera_name)
+
         self._frames_processed, self._tensor_probe_warned = process_batch_frames(
             batch_meta=batch_meta,
             pyds_module=pyds,
@@ -3101,10 +3224,10 @@ class DeepStreamProcessor(BaseProcessor):
             cleanup_callback=self._cleanup_event_filters,
             emit_tensor_events_for_frame=self._emit_tensor_events,
             object_meta_events_for_frame=self._object_meta_events_from_frame,
-            apply_existing_event_pipeline=self._apply_existing_event_pipeline,
+            apply_existing_event_pipeline=_apply_pipeline_defer_zones,
             tensor_warn_log=self._log_tensor_probe_waiting,
-            prepare_frame=self._context_worker.stamp_frame,
-            finish_frame=self._context_worker.finish_frame,
+            prepare_frame=_prepare_frame_with_zones,
+            finish_frame=_finish_frame_with_zones,
         )
         if self._frames_processed > previous_frames:
             # 프레임이 실제 처리된 경우만 갱신하며 API 응답/빈 배치로는 갱신하지 않는다.

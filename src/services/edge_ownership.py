@@ -5,7 +5,9 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
+import re
 import sqlite3
 import stat
 import threading
@@ -24,6 +26,124 @@ from src.services.edge_orchestrator import (
 )
 
 _APPLICATION_ID = 1162102607
+_ZONE_MODES = frozenset({"danger", "object_watch", "crowd_count"})
+_MAX_ZONES_PER_CAMERA = 16
+_MAX_POLYGON_POINTS = 32
+_ZONE_CLASS_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+
+
+def validate_camera_zones(zones):
+    """4폴 공통 구역·인파분석 설정을 검증하고 정규화된 사본을 반환한다(Python 3.8 호환)."""
+    if not isinstance(zones, list) or len(zones) > _MAX_ZONES_PER_CAMERA:
+        raise RegistryError(400, "invalid_zones")
+    cleaned = []
+    seen_ids = set()
+    for raw in zones:
+        if not isinstance(raw, dict):
+            raise RegistryError(400, "invalid_zone")
+        zone_id = _identifier(raw.get("id"))
+        if zone_id in seen_ids:
+            raise RegistryError(400, "duplicate_zone_id")
+        seen_ids.add(zone_id)
+        name = str(raw.get("name") or zone_id).strip()[:64]
+        if not name or any(ord(ch) < 32 for ch in name):
+            raise RegistryError(400, "invalid_zone_name")
+        zone_type = str(raw.get("type") or "polygon").strip()
+        if zone_type != "polygon":
+            raise RegistryError(400, "invalid_zone_type")
+        mode = str(raw.get("mode") or "danger").strip()
+        if mode not in _ZONE_MODES:
+            raise RegistryError(400, "invalid_zone_mode")
+        frame_w = raw.get("frame_width", 1920)
+        frame_h = raw.get("frame_height", 1080)
+        if (
+            type(frame_w) not in (int, float)
+            or type(frame_h) not in (int, float)
+            or not 64 <= float(frame_w) <= 7680
+            or not 64 <= float(frame_h) <= 4320
+        ):
+            raise RegistryError(400, "invalid_zone_frame_size")
+        fw_int, fh_int = int(round(float(frame_w))), int(round(float(frame_h)))
+        polygon = raw.get("polygon")
+        if not isinstance(polygon, list) or not 3 <= len(polygon) <= _MAX_POLYGON_POINTS:
+            raise RegistryError(400, "invalid_zone_polygon")
+        points = []
+        for pt in polygon:
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                raise RegistryError(400, "invalid_zone_point")
+            px, py = pt[0], pt[1]
+            if type(px) not in (int, float) or type(py) not in (int, float):
+                raise RegistryError(400, "invalid_zone_point")
+            fx, fy = float(px), float(py)
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                raise RegistryError(400, "invalid_zone_point")
+            points.append([
+                int(round(max(0.0, min(float(fw_int), fx)))),
+                int(round(max(0.0, min(float(fh_int), fy)))),
+            ])
+        entry = {
+            "id": zone_id,
+            "name": name,
+            "type": "polygon",
+            "mode": mode,
+            "polygon": points,
+            "frame_width": fw_int,
+            "frame_height": fh_int,
+        }
+        if mode == "object_watch":
+            raw_watch = raw.get("watch_classes", ["person"])
+            if not isinstance(raw_watch, list) or not 1 <= len(raw_watch) <= 16:
+                raise RegistryError(400, "invalid_watch_classes")
+            watch = []
+            for item in raw_watch:
+                if not isinstance(item, str) or not _ZONE_CLASS_RE.fullmatch(item.strip()):
+                    raise RegistryError(400, "invalid_watch_classes")
+                watch.append(item.strip().lower())
+            entry["watch_classes"] = watch
+        elif mode == "crowd_count":
+            raw_count = raw.get("count_classes", ["person"])
+            if not isinstance(raw_count, list) or not 1 <= len(raw_count) <= 16:
+                raise RegistryError(400, "invalid_count_classes")
+            counts = []
+            for item in raw_count:
+                if not isinstance(item, str) or not _ZONE_CLASS_RE.fullmatch(item.strip()):
+                    raise RegistryError(400, "invalid_count_classes")
+                counts.append(item.strip().lower())
+            threshold = raw.get("count_threshold", 5)
+            if type(threshold) is not int or not 1 <= threshold <= 500:
+                raise RegistryError(400, "invalid_count_threshold")
+            entry["count_classes"] = counts
+            entry["count_threshold"] = threshold
+        cooldown = raw.get("alert_cooldown", 30.0)
+        if type(cooldown) not in (int, float) or not math.isfinite(float(cooldown)) or not 1.0 <= float(cooldown) <= 3600.0:
+            raise RegistryError(400, "invalid_alert_cooldown")
+        entry["alert_cooldown"] = round(float(cooldown), 2)
+        cleaned.append(entry)
+    return cleaned
+
+
+def scale_zones_for_frame(zones, target_width, target_height):
+    """저장된 구역 폴리곤을 현재 DeepStream mux 해상도로 비례 보정한다."""
+    tw = float(max(1, int(target_width)))
+    th = float(max(1, int(target_height)))
+    scaled = []
+    for zone in zones or []:
+        if not isinstance(zone, dict):
+            continue
+        fw = float(max(1, int(zone.get("frame_width", 1920))))
+        fh = float(max(1, int(zone.get("frame_height", 1080))))
+        sx, sy = tw / fw, th / fh
+        item = dict(zone)
+        poly = zone.get("polygon") or []
+        item["polygon"] = [
+            [int(round(float(pt[0]) * sx)), int(round(float(pt[1]) * sy))]
+            for pt in poly
+            if isinstance(pt, (list, tuple)) and len(pt) == 2
+        ]
+        item["frame_width"] = int(tw)
+        item["frame_height"] = int(th)
+        scaled.append(item)
+    return scaled
 
 
 def _uuid(value):
@@ -170,6 +290,12 @@ class EdgeOwnershipStore:
                 );
                 CREATE TABLE IF NOT EXISTS commands (
                     request_id TEXT PRIMARY KEY, body TEXT NOT NULL, response TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS camera_zones (
+                    camera_id TEXT PRIMARY KEY,
+                    zones_json TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS results (
                     event_id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL,
@@ -812,6 +938,58 @@ class EdgeOwnershipStore:
                     self.clock(),
                 ),
             )
+
+    def zones_config(self, camera_id=None, zones=None):
+        """로컬 SQLite 소유권 저장소(단위 시험·단일 노드)의 카메라별 구역 설정을 조회·갱신한다."""
+        with self.lock:
+            if zones is not None:
+                cam = _identifier(camera_id)
+                cleaned = validate_camera_zones(zones)
+                now_iso = _utc(self.clock())
+                with self.db:
+                    row = self.db.execute(
+                        "SELECT version FROM camera_zones WHERE camera_id=?", (cam,)
+                    ).fetchone()
+                    next_ver = (int(row["version"]) + 1) if row else 1
+                    self.db.execute(
+                        "INSERT INTO camera_zones (camera_id, zones_json, version, updated_at) "
+                        "VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(camera_id) DO UPDATE SET "
+                        "zones_json=excluded.zones_json, version=excluded.version, updated_at=excluded.updated_at",
+                        (cam, _encode(cleaned), next_ver, now_iso),
+                    )
+                return {
+                    "camera_id": cam,
+                    "zones": cleaned,
+                    "version": next_ver,
+                    "updated_at": now_iso,
+                }
+            if camera_id is not None:
+                cam = _identifier(camera_id)
+                row = self.db.execute(
+                    "SELECT zones_json, version, updated_at FROM camera_zones WHERE camera_id=?",
+                    (cam,),
+                ).fetchone()
+                if not row:
+                    return {"camera_id": cam, "zones": [], "version": 0, "updated_at": None}
+                return {
+                    "camera_id": cam,
+                    "zones": json.loads(row["zones_json"]),
+                    "version": int(row["version"]),
+                    "updated_at": row["updated_at"],
+                }
+            rows = self.db.execute(
+                "SELECT camera_id, zones_json, version, updated_at FROM camera_zones ORDER BY camera_id"
+            ).fetchall()
+            cameras = {
+                row["camera_id"]: {
+                    "zones": json.loads(row["zones_json"]),
+                    "version": int(row["version"]),
+                    "updated_at": row["updated_at"],
+                }
+                for row in rows
+            }
+            return {"cameras": cameras, "queried_at": _utc(self.clock())}
 
     def close(self):
         with self.lock:

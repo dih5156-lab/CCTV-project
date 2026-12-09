@@ -12,6 +12,11 @@ const ARCHIVE_EVENT_META = {
   head: { label: "안전모 미착용", level: "주의", tone: "warn", color: "#d98a1c" },
   helmet: { label: "안전모 착용", level: "일반", tone: "good", color: "#1b8a5a" },
   person: { label: "사람", level: "일반", tone: "blue", color: "#2d68c4" },
+  zone_entered: { label: "위험구역 진입", level: "위험", tone: "bad", color: "#dc2626" },
+  zone_dwelling: { label: "위험구역 체류", level: "위험", tone: "bad", color: "#b91c1c" },
+  zone_exited: { label: "위험구역 이탈", level: "일반", tone: "blue", color: "#2563eb" },
+  zone_object_detected: { label: "객체감시 경보", level: "주의", tone: "warn", color: "#d97706" },
+  crowd_warning: { label: "인파 경고", level: "위험", tone: "bad", color: "#c026d3" },
 };
 // 현장에서 등록한 장비 주소만 표시한다. 저장된 제원이 없으면 입력란을 비워 둔다.
 const DEFAULT_HARDWARE_DEVICES = [
@@ -1755,7 +1760,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         "good",
         edgeEnabled
           ? "통합 연결됨 · 4채널 라이브 · 보관함 · 시스템 · 운영 탭 자동 등록 완료"
-          : "현장 단독 연결됨 · 개요 · 라이브 · 보관함 · 센서 · 시스템 · 설정 자동 등록 완료"
+          : "현장 단독 연결됨 · 개요 · 라이브 · 보관함 · 센서 · 카메라·구역 · 시스템 · 설정 자동 등록 완료"
       );
 
       if (doc.body.dataset.liveStreams === "enabled") connectLiveModule(token);
@@ -1786,6 +1791,9 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
 
       if (!edgeEnabled && doc.getElementById("tab-sensors")?.classList?.contains("active")) {
         hooks.loadSensorReadings?.();
+      }
+      if (!edgeEnabled && doc.getElementById("tab-cameras")?.classList?.contains("active")) {
+        hooks.loadCameras?.().then(() => hooks.loadZoneEditor?.()).catch(() => {});
       }
       if (refreshTimer) clearInterval(refreshTimer);
       refreshTimer = setInterval(() => {

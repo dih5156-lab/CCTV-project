@@ -44,6 +44,7 @@ function setup(nodesEnabled = false, extraDataset = {}) {
         if (selector === '#nav .nav-group') return [group];
         if (selector === '.tab') return tabs;
         if (selector === '#nav button' || selector === '.nav button') return nav;
+        if (selector === '[data-jump]') return [];
         throw Error('unexpected query: ' + selector);
       },
     },
@@ -99,16 +100,18 @@ test('노드 설정이 있을 때만 시스템 메뉴를 열고 다른 운영 �
   assert.equal(nav.find(button => button.dataset.tab === 'live').disabled, true);
 });
 
-test('현장 단독 모드는 핵심 5개 탭만 열고 미구현·게이트웨이 메뉴를 차단한다', () => {
+test('현장 단독 모드는 핵심 7개 탭(센서·카메라 구역 포함)만 열고 미구현·게이트웨이 메뉴를 차단한다', () => {
   const {context, nav, elements} = setup(true, {liveStreams: 'enabled', standaloneConsole: 'enabled'});
   assert.equal(elements.get('side-status').textContent, '현장 단독 관제');
   assert.equal(elements.get('tab-overview').classList.contains('active'), true);
   const enabledTabs = Array.from(new Set(nav.filter(b => !b.disabled).map(b => b.dataset.tab))).sort();
-  assert.deepEqual(enabledTabs, ['archive', 'live', 'overview', 'settings', 'system']);
-  for (const blocked of ['events', 'sensors', 'appearance', 'cameras', 'faces', 'control']) {
+  assert.deepEqual(enabledTabs, ['archive', 'cameras', 'live', 'overview', 'sensors', 'settings', 'system']);
+  for (const blocked of ['events', 'appearance', 'faces', 'control']) {
     context.switchTab(blocked);
     assert.equal(elements.get('tab-overview').classList.contains('active'), true);
   }
+  context.switchTab('cameras');
+  assert.equal(elements.get('tab-cameras').classList.contains('active'), true);
   context.switchTab('settings');
   assert.equal(elements.get('tab-settings').classList.contains('active'), true);
 });

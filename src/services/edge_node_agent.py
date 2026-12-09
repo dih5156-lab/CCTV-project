@@ -247,6 +247,8 @@ class JetsonNodeAgent(MockNodeAgent):
         self.service_clients = service_clients
         self._running_lock = threading.Lock()
         self._running_cameras: set[str] = set()
+        self._running_sessions: dict[str, str] = {}
+        self._synced_zones: dict[str, tuple[int, str]] = {}
         if service_client is not None or service_clients is not None:
             self.capabilities = [*self.capabilities, "ai-service-status"]
 
@@ -288,14 +290,20 @@ class JetsonNodeAgent(MockNodeAgent):
                 services = {camera: future.result() for camera, future in pending.items()}
         # 접속을 기다리기 전의 과거 자원을 현재 여유 용량으로 보고하지 않는다.
         running_cams: set[str] = set()
+        running_sessions: dict[str, str] = {}
         if service and service.get("status") == "running" and service.get("ready") is True:
-            running_cams.add(str(service.get("camera_id") or ""))
+            cid = str(service.get("camera_id") or "")
+            if cid:
+                running_cams.add(cid)
+                running_sessions[cid] = str(service.get("session_id") or "")
         for cam_id, svc in services.items():
             if svc and svc.get("status") == "running" and svc.get("ready") is True:
                 running_cams.add(cam_id)
+                running_sessions[cam_id] = str(svc.get("session_id") or "")
         running_cams.discard("")
         with self._running_lock:
             self._running_cameras = running_cams
+            self._running_sessions = running_sessions
         resources = self.collector.sample()
         return {
             "boot_id": self.boot_id,
@@ -347,6 +355,48 @@ class JetsonNodeAgent(MockNodeAgent):
             if item is not None and item.get("camera_id"):
                 cameras[str(item["camera_id"])] = item
         return {"cameras": cameras}
+
+    def sync_zones_to_services(self, zones_by_camera: dict) -> int:
+        """etcd 구역 버전 또는 실행 세션이 바뀐 로컬 실행 카메라에만 구역을 무중단 반영한다."""
+        if not isinstance(zones_by_camera, dict):
+            return 0
+        with self._running_lock:
+            running_sessions = dict(self._running_sessions)
+            synced = dict(self._synced_zones)
+        applied = 0
+        for cam_id, session_id in running_sessions.items():
+            entry = zones_by_camera.get(cam_id)
+            if not isinstance(entry, dict):
+                continue
+            zones = entry.get("zones")
+            version = int(entry.get("version") or 0)
+            if not isinstance(zones, list):
+                continue
+            # 버전 0(미설정)이라도 직전에 적용한 적 있으면 빈 목록으로 비우고, 최초 미설정은 생략한다.
+            if version == 0 and cam_id not in synced:
+                continue
+            if synced.get(cam_id) == (version, session_id):
+                continue
+            client = (
+                self.service_clients.get(cam_id)
+                if self.service_clients
+                else self.service_client
+            )
+            if client is None:
+                continue
+            try:
+                code, resp = client.request(
+                    "POST",
+                    "/v1/node/zones",
+                    {"camera_id": cam_id, "zones": zones, "version": version},
+                )
+                if code == 200 and isinstance(resp, dict) and resp.get("ok") is True:
+                    with self._running_lock:
+                        self._synced_zones[cam_id] = (version, session_id)
+                    applied += 1
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+                continue
+        return applied
 
 
 class MultiControllerNodeAgent(MockNodeAgent):
@@ -404,6 +454,20 @@ class MultiControllerNodeAgent(MockNodeAgent):
         with ThreadPoolExecutor(max_workers=len(self.reporters)) as pool:
             list(pool.map(_send, self.reporters.values()))
 
+    def sync_zones_once(self) -> int:
+        """제어기 공용 etcd 구역 설정을 조회해 실행 중인 로컬 카메라에 최선 동기화한다(구버전 404 무시)."""
+        syncer = getattr(self.source, "sync_zones_to_services", None)
+        if not callable(syncer):
+            return 0
+        for reporter in self.reporters.values():
+            try:
+                code, payload = reporter.client.request("GET", f"/v1/nodes/{self.node_id}/zones")
+                if code == 200 and isinstance(payload, dict) and isinstance(payload.get("cameras"), dict):
+                    return syncer(payload["cameras"])
+            except Exception:
+                continue
+        return 0
+
     def run(self, stop_event, *, report_limit: int | None = None) -> None:
         # 단위 시험(report_limit 지정)은 기존 보고 루프만 실행해 추가 요청으로 계약을 흔들지 않는다.
         if report_limit is not None or not hasattr(self.source, "collect_live_detections"):
@@ -411,11 +475,19 @@ class MultiControllerNodeAgent(MockNodeAgent):
             return
 
         def _detection_loop() -> None:
+            tick = 0
             while not stop_event.wait(0.25):
+                tick += 1
                 try:
                     self.push_live_detections_once()
                 except Exception:
                     pass
+                # 2초마다(8틱) 공용 구역 변경·대피 후 새 세션 시작 여부를 확인해 DeepStream에 반영한다.
+                if tick % 8 == 1:
+                    try:
+                        self.sync_zones_once()
+                    except Exception:
+                        pass
 
         worker = threading.Thread(target=_detection_loop, name="LiveDetectionPusher", daemon=True)
         worker.start()

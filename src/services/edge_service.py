@@ -251,6 +251,24 @@ def _read_detections(port):
         connection.close()
 
 
+def _push_zones(port, camera_id, zones):
+    """실행 중인 로컬 DeepStream 루프백 서버에 구역·인파 설정을 무중단 반영한다."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+    try:
+        raw = json.dumps({"camera_id": camera_id, "zones": zones}, ensure_ascii=True, allow_nan=False).encode("utf-8")
+        connection.request("POST", "/zones", body=raw, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))})
+        response = connection.getresponse()
+        body = response.read(4097)
+        if response.status != 200 or len(body) > 4096:
+            return False
+        parsed = json.loads(body)
+        return isinstance(parsed, dict) and parsed.get("ok") is True
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        connection.close()
+
+
 class EdgeServiceSupervisor:
     """명령 접수와 실행을 분리하고 자기가 시작한 자식만 종료한다."""
 
@@ -787,6 +805,35 @@ class EdgeServiceSupervisor:
             "frame_width": int(entry.get("frame_width", 1920)),
             "frame_height": int(entry.get("frame_height", 1080)),
             "detections": entry.get("detections") if isinstance(entry.get("detections"), list) else [],
+            "zone_counts": entry.get("zone_counts") if isinstance(entry.get("zone_counts"), dict) else {},
+        }
+
+    def apply_zones(self, payload):
+        """etcd에서 동기화된 구역 설정을 검증해 실행 중인 로컬 DeepStream에 즉시 적용한다."""
+        from src.services.edge_ownership import validate_camera_zones
+
+        if not isinstance(payload, dict) or "zones" not in payload:
+            raise RegistryError(400, "invalid_zones_payload")
+        camera_id = self.manifest.data["camera_id"]
+        if payload.get("camera_id") not in (None, camera_id):
+            raise RegistryError(400, "camera_id_mismatch")
+        cleaned = validate_camera_zones(payload["zones"])
+        version = int(payload.get("version", 0)) if type(payload.get("version", 0)) is int else 0
+        with self.mutex:
+            ready = (
+                self.status == "running"
+                and self.process is not None
+                and self.process.poll() is None
+            )
+            port = self.manifest.port
+            session_id = self.session_id
+        applied = _push_zones(port, camera_id, cleaned) if ready else False
+        return {
+            "ok": applied,
+            "camera_id": camera_id,
+            "version": version,
+            "zone_count": len(cleaned),
+            "session_id": session_id,
         }
 
     def capture_observation(self, *, defer_pending=False):
@@ -893,6 +940,21 @@ class EdgeServiceHandler(EdgeRegistryHandler):
             elif method == "GET" and self.path == "/v1/node/detections":
                 self._authorize()
                 result = self.server.supervisor.live_detections()
+            elif method == "POST" and self.path == "/v1/node/zones":
+                # 동일 호스트의 노드 에이전트(로컬 주소) 또는 control 토큰만 구역 동기화를 허용한다.
+                try:
+                    self._authorize(self.server.supervisor.node_id)
+                except RegistryError as err:
+                    if err.status != 401:
+                        raise
+                    peer_ip = self.client_address[0] if self.client_address else ""
+                    sock = getattr(self, "connection", None) or getattr(self, "request", None)
+                    local_ip = sock.getsockname()[0] if sock and hasattr(sock, "getsockname") else ""
+                    server_ip = self.server.server_address[0] if self.server.server_address else ""
+                    if peer_ip not in ("127.0.0.1", "::1", server_ip, local_ip):
+                        raise
+                    self._authorize()
+                result = self.server.supervisor.apply_zones(self._body())
             elif method == "GET" and (match := re.fullmatch(
                 r"/v1/node/retired-executions/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", self.path
             )):

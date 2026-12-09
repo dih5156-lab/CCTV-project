@@ -32,7 +32,7 @@
         <label>보관 시작일 (한국)<input id="date-from" type="date"></label>
         <label>보관 종료일 (한국)<input id="date-to" type="date"></label>
         <label>카메라 ID<input id="camera-filter" list="camera-options" maxlength="128" placeholder="전체 카메라"><datalist id="camera-options"></datalist></label>
-        <label>사건 종류<select id="type-filter"><option value="">전체 종류</option><option value="fall_detected">낙상</option><option value="head">안전모 미착용</option><option value="helmet">안전모 착용</option><option value="person">사람</option></select></label>
+        <label>사건 종류<select id="type-filter"><option value="">전체 종류</option><option value="fall_detected">낙상</option><option value="head">안전모 미착용</option><option value="helmet">안전모 착용</option><option value="zone_entered">위험구역 진입</option><option value="zone_dwelling">위험구역 체류</option><option value="zone_object_detected">객체감시 경보</option><option value="crowd_warning">인파 경고</option><option value="person">사람</option></select></label>
         <button id="refresh" type="submit" disabled>조회하기</button>
       </form>
       <div class="quick-bar" aria-label="빠른 기간 및 내보내기">

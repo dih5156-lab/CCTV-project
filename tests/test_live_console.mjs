@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
-import {formatDetectionLabel, mountLiveConsole} from '../deploy/minipc-storage/live-console.mjs';
+import {drawDetectionsOnCanvas, formatDetectionLabel, mountLiveConsole} from '../deploy/minipc-storage/live-console.mjs';
 
 const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9]);
 const JPEG_B64 = JPEG_BYTES.toString('base64');
@@ -346,6 +346,12 @@ test('실시간 1080p WebRTC 위 객체감시 캔버스 오버레이와 ON/OFF �
       save() {},
       restore() {},
       setTransform() {},
+      beginPath() { ops.push(['beginPath']); },
+      moveTo(x, y) { ops.push(['moveTo', x, y]); },
+      lineTo(x, y) { ops.push(['lineTo', x, y]); },
+      closePath() { ops.push(['closePath']); },
+      fill() { ops.push(['fill']); },
+      stroke() { ops.push(['strokePath']); },
       clearRect(...a) { ops.push(['clear', ...a]); },
       strokeRect(...a) { ops.push(['stroke', ...a]); },
       fillRect(...a) { ops.push(['fillRect', ...a]); },
@@ -372,6 +378,12 @@ test('실시간 1080p WebRTC 위 객체감시 캔버스 오버레이와 ON/OFF �
         json: async () => ({
           expires_in_seconds: 5, processing_seconds: 0.01, nodes: [], ownerships: [],
         }),
+      };
+    }
+    if (url === '/api/v1/live/zones') {
+      return {
+        ok: true, status: 200,
+        json: async () => ({cameras: {}}),
       };
     }
     if (url === '/api/v1/live/detections') {
@@ -441,4 +453,73 @@ test('실시간 1080p WebRTC 위 객체감시 캔버스 오버레이와 ON/OFF �
   } finally {
     mounted.stop();
   }
+});
+
+test('실시간 캔버스 오버레이는 위험구역·인파 카운트를 배경에 그리고 중요 경보 박스를 사람 위에 그린다', () => {
+  const ops = [];
+  const canvas = {
+    width: 0,
+    height: 0,
+    getBoundingClientRect: () => ({left: 0, top: 0, width: 640, height: 360}),
+    getContext: () => ({
+      save() {},
+      restore() {},
+      setTransform() {},
+      beginPath() { ops.push(['beginPath']); },
+      moveTo(x, y) { ops.push(['moveTo', x, y]); },
+      lineTo(x, y) { ops.push(['lineTo', x, y]); },
+      closePath() { ops.push(['closePath']); },
+      fill() { ops.push(['fill']); },
+      stroke() { ops.push(['strokePath']); },
+      clearRect(...a) { ops.push(['clear', ...a]); },
+      strokeRect(...a) { ops.push(['strokeRect', ...a]); },
+      fillRect(...a) { ops.push(['fillRect', ...a]); },
+      fillText(t, x, y) { ops.push(['text', t, x, y]); },
+      measureText: t => ({width: t.length * 7}),
+    }),
+  };
+
+  const zones = [
+    {
+      id: 'zone_1',
+      name: '출입금지',
+      mode: 'danger',
+      polygon: [[0, 0], [640, 0], [640, 360], [0, 360]],
+      frame_width: 1920,
+      frame_height: 1080,
+    },
+    {
+      id: 'zone_2',
+      name: '광장 인파',
+      mode: 'crowd_count',
+      count_threshold: 2,
+      polygon: [[960, 0], [1920, 0], [1920, 1080], [960, 1080]],
+      frame_width: 1920,
+      frame_height: 1080,
+    },
+  ];
+  const entry = {
+    frame_width: 1920,
+    frame_height: 1080,
+    zone_counts: {zone_2: 3},
+    detections: [
+      {label: 'fall_detected', confidence: 0.95, box: [0.6, 0.4, 0.2, 0.3], object_id: 2},
+      {label: 'person', confidence: 0.85, box: [0.55, 0.3, 0.2, 0.5], object_id: 1},
+      {label: 'head', confidence: 0.9, box: [0.6, 0.3, 0.08, 0.08], object_id: 1},
+    ],
+  };
+
+  drawDetectionsOnCanvas(canvas, null, entry, 1, zones);
+  const texts = ops.filter(op => op[0] === 'text').map(op => op[1]);
+  assert.equal(texts[0], '출입금지');
+  assert.equal(texts[1], '광장 인파 · 3/2명');
+  // 중요 경보(헬멧 미착용, 낙상 감지)가 일반 사람 라벨보다 나중에 그려져 가려지지 않는다.
+  assert.ok(texts.indexOf('사람 85%') < texts.indexOf('헬멧 미착용 90%'));
+  assert.ok(texts.indexOf('헬멧 미착용 90%') < texts.indexOf('낙상 감지 95%'));
+
+  // Jetson zone_counts가 없어도 실시간 person 박스 위치로 보조 인원수를 표시한다.
+  ops.length = 0;
+  drawDetectionsOnCanvas(canvas, null, {...entry, zone_counts: undefined}, 1, zones);
+  const fallbackTexts = ops.filter(op => op[0] === 'text').map(op => op[1]);
+  assert.equal(fallbackTexts[1], '광장 인파 · 2/2명');
 });

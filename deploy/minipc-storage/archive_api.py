@@ -65,10 +65,19 @@ STORAGE_HEALTH_PATH = "/api/v1/system/storage-health"
 HARDWARE_SPECS_PATH = "/api/v1/system/hardware-specs"
 SENSOR_READINGS_PATH = "/api/v1/sensor-readings"
 KST = timezone(timedelta(hours=9))
-ALERT_EVENT_TYPES = ("fall_detected", "head")
+ALERT_EVENT_TYPES = (
+    "fall_detected",
+    "head",
+    "zone_entered",
+    "zone_dwelling",
+    "zone_object_detected",
+    "crowd_warning",
+)
 LIVE_CAMERAS_PATH = "/api/v1/live/cameras"
 LIVE_DETECTIONS_PATH = "/api/v1/live/detections"
+LIVE_ZONES_PATH = "/api/v1/live/zones"
 CAMERA_LOCATIONS_PATH = "/api/v1/live/camera-locations"
+ZONE_CAMERA_RE = re.compile(r"/zone-api/cameras/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/zones\Z")
 LIVE_PREVIEW_RE = re.compile(r"/api/v1/live/cameras/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/inference-preview\Z")
 CAMERA_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 DEVICE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
@@ -1266,6 +1275,39 @@ class AutomaticModeProxy:
                 connection.close()
         raise last_error
 
+    def write_zones(self, camera_id, zones):
+        """4폴 페일오버 제어기(etcd 공용 저장소)에 카메라 구역·인파 설정을 전파한다."""
+        body = json.dumps({"zones": zones}, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        last_reason = "controller_unavailable"
+        preferred = getattr(self, "_preferred_backend", None)
+        order = [preferred, *(b for b in self.backends if b != preferred)] if preferred in self.backends else list(self.backends)
+        for backend in order:
+            host, port, backend_token = backend
+            connection = HTTPSConnection(host, port, timeout=2.0, context=self.context)
+            try:
+                connection.request(
+                    "POST",
+                    f"/v1/zones/{camera_id}",
+                    body=body,
+                    headers={
+                        "Authorization": "Bearer " + backend_token,
+                        "Content-Type": "application/json",
+                    },
+                )
+                response = connection.getresponse()
+                raw = response.read(65537)
+                if response.status == 200 and len(raw) <= 65536:
+                    self._preferred_backend = backend
+                    return True, parse_json(raw)
+                last_reason = f"http_{response.status}"
+                if response.status in (400, 401, 403):
+                    return False, last_reason
+            except Exception:
+                last_reason = "controller_unavailable"
+            finally:
+                connection.close()
+        return False, last_reason
+
 
 class NodeStatusProxy:
     """별도 읽기 토큰으로 고정 노드 보고만 조회하며 비밀·주소·모델 경로는 투영하지 않는다."""
@@ -1286,6 +1328,7 @@ class NodeStatusProxy:
         self.expected_nodes = nodes
         self.camera_origins = config.get("camera_origins", {})
         self._preferred_backend = None
+        self._zones_backoff_until = 0.0
         if not isinstance(self.camera_origins, dict) or len(self.camera_origins) > 4:
             raise ValueError("up to four camera origins required")
         for camera, origin_node in self.camera_origins.items():
@@ -1338,6 +1381,23 @@ class NodeStatusProxy:
         except Exception:
             # 구버전 제어기(404) 또는 일시 단절 시 라이브 영상 자체를 끊지 않고 빈 오버레이로 안전 저하한다.
             return {"cameras": {}, "supported": False, "queried_at": timestamp()}
+
+    def read_zones(self, camera_id=None, *, force=False):
+        """제어기 공용 etcd 구역 설정을 조회한다(구버전 제어기 404 또는 단절 시 15초 백오프로 안전 저하)."""
+        now = time.monotonic()
+        if not force and now < getattr(self, "_zones_backoff_until", 0.0):
+            return None, False
+        path = f"/v1/zones/{camera_id}" if camera_id else "/v1/zones"
+        try:
+            payload, active_backend = self._read_path(path, preferred=self._preferred_backend, timeout=1.5)
+            self._preferred_backend = active_backend
+            self._zones_backoff_until = 0.0
+            if not isinstance(payload, dict):
+                raise ValueError("invalid zones payload")
+            return payload, True
+        except Exception:
+            self._zones_backoff_until = time.monotonic() + 15.0
+            return None, False
 
     def read(self):
         started = time.monotonic()
@@ -1434,6 +1494,8 @@ class ArchiveAPI:
         self._locations_lock = threading.Lock()
         self.hardware_specs_file = self.camera_locations_file.parent / "hardware-specs.json"
         self._hardware_lock = threading.Lock()
+        self.camera_zones_file = self.camera_locations_file.parent / "camera-zones.json"
+        self._zones_lock = threading.Lock()
         # 현장 단독 모드에서 외부 DB 없이 TLV·JSON 센서 로그를 보관·조회한다.
         default_sensor_log = self.root.with_name(self.root.name + "-Search") / "sensor-readings.jsonl"
         default_device_map = self.camera_locations_file.parent / "sensor-devices.json"
@@ -1671,6 +1733,176 @@ class ArchiveAPI:
             os.chmod(self.hardware_specs_file, 0o600)
         return {"status": "ok", "device_id": dev_id, **entry, "devices": current}
 
+    @staticmethod
+    def _validate_zones_list(zones):
+        """단독 미니PC 구역 저장 및 Jetson 클러스터 전달 전 다각형·인파 임계값을 검증한다."""
+        if not isinstance(zones, list) or len(zones) > 16:
+            raise APIError(400, "INVALID_REQUEST")
+        cleaned, seen = [], set()
+        for raw in zones:
+            if not isinstance(raw, dict):
+                raise APIError(400, "INVALID_REQUEST")
+            zid = str(raw.get("id") or "").strip()
+            if not CAMERA_ID_RE.fullmatch(zid) or zid in seen:
+                raise APIError(400, "INVALID_REQUEST")
+            seen.add(zid)
+            name = str(raw.get("name") or zid).strip()[:64]
+            if not name or any(ord(ch) < 32 for ch in name):
+                raise APIError(400, "INVALID_REQUEST")
+            mode = str(raw.get("mode") or "danger").strip()
+            if mode not in {"danger", "object_watch", "crowd_count"}:
+                raise APIError(400, "INVALID_REQUEST")
+            fw = raw.get("frame_width", 1920)
+            fh = raw.get("frame_height", 1080)
+            if type(fw) not in (int, float) or type(fh) not in (int, float) or not 64 <= float(fw) <= 7680 or not 64 <= float(fh) <= 4320:
+                raise APIError(400, "INVALID_REQUEST")
+            fw_i, fh_i = int(round(float(fw))), int(round(float(fh)))
+            poly = raw.get("polygon")
+            if not isinstance(poly, list) or not 3 <= len(poly) <= 32:
+                raise APIError(400, "INVALID_REQUEST")
+            pts = []
+            for pt in poly:
+                if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                    raise APIError(400, "INVALID_REQUEST")
+                px, py = pt[0], pt[1]
+                if type(px) not in (int, float) or type(py) not in (int, float):
+                    raise APIError(400, "INVALID_REQUEST")
+                pts.append([
+                    int(round(max(0.0, min(float(fw_i), float(px))))),
+                    int(round(max(0.0, min(float(fh_i), float(py))))),
+                ])
+            entry = {
+                "id": zid,
+                "name": name,
+                "type": "polygon",
+                "mode": mode,
+                "polygon": pts,
+                "frame_width": fw_i,
+                "frame_height": fh_i,
+            }
+            if mode == "object_watch":
+                raw_w = raw.get("watch_classes", ["person"])
+                if not isinstance(raw_w, list) or not 1 <= len(raw_w) <= 16:
+                    raise APIError(400, "INVALID_REQUEST")
+                entry["watch_classes"] = [str(x).strip().lower() for x in raw_w if str(x).strip()] or ["person"]
+            elif mode == "crowd_count":
+                raw_c = raw.get("count_classes", ["person"])
+                if not isinstance(raw_c, list) or not 1 <= len(raw_c) <= 16:
+                    raise APIError(400, "INVALID_REQUEST")
+                thr = raw.get("count_threshold", 5)
+                if type(thr) is not int or not 1 <= thr <= 500:
+                    raise APIError(400, "INVALID_REQUEST")
+                entry["count_classes"] = [str(x).strip().lower() for x in raw_c if str(x).strip()] or ["person"]
+                entry["count_threshold"] = thr
+            cd = raw.get("alert_cooldown", 30.0)
+            if type(cd) not in (int, float) or not 1.0 <= float(cd) <= 3600.0:
+                raise APIError(400, "INVALID_REQUEST")
+            entry["alert_cooldown"] = round(float(cd), 2)
+            cleaned.append(entry)
+        return cleaned
+
+    def _load_local_zones(self):
+        with self._zones_lock:
+            if not self.camera_zones_file.is_file():
+                return {}
+            try:
+                raw = json.loads(self.camera_zones_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+            cameras = raw.get("cameras") if isinstance(raw, dict) else None
+            return dict(cameras) if isinstance(cameras, dict) else {}
+
+    def _save_local_zones(self, camera_id, zones, version=None):
+        with self._zones_lock:
+            current = {}
+            if self.camera_zones_file.is_file():
+                try:
+                    loaded = json.loads(self.camera_zones_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and isinstance(loaded.get("cameras"), dict):
+                        current = dict(loaded["cameras"])
+                except (OSError, ValueError):
+                    current = {}
+            prev = current.get(camera_id) if isinstance(current.get(camera_id), dict) else {}
+            next_ver = int(version) if version is not None else int(prev.get("version") or 0) + 1
+            entry = {"zones": zones, "version": next_ver, "updated_at": timestamp()}
+            current[camera_id] = entry
+            self.camera_zones_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.camera_zones_file.with_suffix(".tmp")
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"cameras": current}, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+            os.replace(tmp_path, self.camera_zones_file)
+            os.chmod(self.camera_zones_file, 0o600)
+            return entry
+
+    def _read_merged_zones(self):
+        local = self._load_local_zones()
+        cluster_synced = False
+        merged = dict(local)
+        if self.nodes is not None:
+            remote, ok = self.nodes.read_zones()
+            if ok and isinstance(remote, dict) and isinstance(remote.get("cameras"), dict):
+                cluster_synced = True
+                for cam_id, r_entry in remote["cameras"].items():
+                    if isinstance(r_entry, dict) and isinstance(r_entry.get("zones"), list):
+                        if int(r_entry.get("version") or 0) > 0 or cam_id not in merged:
+                            merged[cam_id] = r_entry
+        return merged, cluster_synced
+
+    def _handle_camera_zones(self, camera_id, method, environ):
+        if environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+            raise APIError(400, "INVALID_REQUEST")
+        if method == "GET":
+            merged, cluster_synced = self._read_merged_zones()
+            entry = merged.get(camera_id) if isinstance(merged.get(camera_id), dict) else {}
+            return {
+                "camera_id": camera_id,
+                "zones": list(entry.get("zones") or []),
+                "version": int(entry.get("version") or 0),
+                "updated_at": entry.get("updated_at"),
+                "cluster_synced": cluster_synced,
+            }
+        if method == "POST":
+            raw_len = str(environ.get("CONTENT_LENGTH") or "0").strip()
+            if not re.fullmatch(r"[0-9]{1,6}", raw_len):
+                raise APIError(400, "INVALID_REQUEST")
+            length = int(raw_len)
+            if length <= 0 or length > 65536:
+                raise APIError(413 if length > 65536 else 400, "INVALID_REQUEST")
+            wsgi_input = environ.get("wsgi.input")
+            raw = wsgi_input.read(length) if hasattr(wsgi_input, "read") else b""
+            try:
+                payload = parse_json(raw)
+            except ValueError:
+                raise APIError(400, "INVALID_REQUEST") from None
+            if not isinstance(payload, dict) or "zones" not in payload:
+                raise APIError(400, "INVALID_REQUEST")
+            cleaned = self._validate_zones_list(payload["zones"])
+            cluster_synced = False
+            cluster_version = None
+            cluster_error = None
+            if self.automatic is not None:
+                ok, resp = self.automatic.write_zones(camera_id, cleaned)
+                if ok and isinstance(resp, dict):
+                    cluster_synced = True
+                    cluster_version = resp.get("version")
+                    if self.nodes is not None and hasattr(self.nodes, "_zones_backoff_until"):
+                        self.nodes._zones_backoff_until = 0.0
+                else:
+                    cluster_error = str(resp)
+            saved = self._save_local_zones(camera_id, cleaned, version=cluster_version)
+            return {
+                "status": "ok",
+                "camera_id": camera_id,
+                "zones": saved["zones"],
+                "version": saved["version"],
+                "updated_at": saved["updated_at"],
+                "cluster_synced": cluster_synced,
+                **({"cluster_sync_note": cluster_error} if cluster_error else {}),
+            }
+        raise APIError(405, "METHOD_NOT_ALLOWED")
+
     def _handle_sensor_readings(self, environ, method, query):
         """단독 미니PC의 센서 수신(POST)·조회(GET)를 기존 Public API 계약과 동일하게 처리한다."""
         if environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
@@ -1784,6 +2016,15 @@ class ArchiveAPI:
                 if self.automatic is None:
                     raise APIError(503, "MODE_NOT_CONFIGURED")
                 result = self.automatic.request(environ, allow_trusted=self._operator_auto_allowed(environ))
+            elif self.edge_gateway is None and ZONE_CAMERA_RE.fullmatch(path):
+                # 현장 단독 모드에서는 .176 게이트웨이 없이 미니PC 로컬 저장 + 4폴 Jetson etcd 동기화로 /zone-api를 처리한다.
+                authorization = environ.get("HTTP_AUTHORIZATION", "").encode("utf-8")
+                if len(authorization) > 263 or not hmac.compare_digest(authorization, self.authorization):
+                    raise APIError(401, "UNAUTHORIZED")
+                if query:
+                    raise APIError(400, "INVALID_REQUEST")
+                cam_id = ZONE_CAMERA_RE.fullmatch(path)[1]
+                result = self._handle_camera_zones(cam_id, environ.get("REQUEST_METHOD", ""), environ)
             elif is_edge_gateway_path(path):
                 if self.edge_gateway is None:
                     raise APIError(503, "EDGE_GATEWAY_NOT_CONFIGURED")
@@ -1874,6 +2115,15 @@ class ArchiveAPI:
                             result = {"cameras": {}, "supported": False, "queried_at": timestamp()}
                         else:
                             result = self.nodes.read_detections()
+                    elif path == LIVE_ZONES_PATH:
+                        if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                            raise APIError(400, "INVALID_REQUEST")
+                        merged, cluster_synced = self._read_merged_zones()
+                        result = {
+                            "cameras": merged,
+                            "cluster_synced": cluster_synced,
+                            "queried_at": timestamp(),
+                        }
                     elif path == LIVE_CAMERAS_PATH or live_preview:
                         if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
                             raise APIError(400, "INVALID_REQUEST")

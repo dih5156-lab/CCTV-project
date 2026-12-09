@@ -356,6 +356,40 @@ def start_processor_metrics_server(processor: Any, port: int) -> Any:
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def do_POST(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path != "/zones":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 1 <= length <= 65536:
+                    raise ValueError("invalid length")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                camera_id = str(body.get("camera_id") or "").strip()
+                zones = body.get("zones")
+                if not camera_id or not isinstance(zones, list):
+                    raise ValueError("invalid zones body")
+                applier = getattr(processor, "apply_live_zones", None)
+                if not callable(applier):
+                    raise RuntimeError("apply_live_zones_unavailable")
+                ok = bool(applier(camera_id, zones))
+                resp = json.dumps({"ok": ok, "camera_id": camera_id, "zone_count": len(zones)}).encode("utf-8")
+                self.send_response(200 if ok else 404)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+            except Exception as exc:
+                err = json.dumps({"ok": False, "error": str(exc)[:120]}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+
     server = _ThreadingMetricsServer((host, port), _MetricsHandler)
     thread = threading.Thread(
         target=server.serve_forever,

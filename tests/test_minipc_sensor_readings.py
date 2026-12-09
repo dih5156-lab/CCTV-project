@@ -247,7 +247,7 @@ class MiniPCSensorReadingsTest(unittest.TestCase):
 
     def test_standalone_html_enables_sensors_tab_and_bundle_includes_sensor_files(self):
         html = (MINIPC_DIR / "public-demo.html").read_text(encoding="utf-8")
-        self.assertIn('(standaloneEnabled && (name === "overview" || name === "settings" || name === "sensors"))', html)
+        self.assertIn('(standaloneEnabled && (name === "overview" || name === "settings" || name === "sensors" || name === "cameras"))', html)
         self.assertIn('button.dataset.tab === "sensors"', html)
         self.assertIn("sensor_readings.py", deploy_minipc_console.RELEASE_FILES)
         self.assertIn("sensor_mqtt_bridge.py", deploy_minipc_console.RELEASE_FILES)

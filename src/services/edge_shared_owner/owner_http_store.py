@@ -116,6 +116,10 @@ class SharedOwnerStore:
         self._control()
         return self._call(self.store.automatic_mode, self.boot_id, body)
 
+    def zones_config(self, camera_id=None, zones=None):
+        self._control()
+        return self._call(self.store.zones_config, self.boot_id, camera_id, zones)
+
     def authorize_automatic_assignment(self, assignment_id):
         self._control()
         _uuid(assignment_id)

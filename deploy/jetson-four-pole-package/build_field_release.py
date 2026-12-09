@@ -1,6 +1,7 @@
 """검증한 12월 7일 USB 기준에서 부팅 수정 후보를 별도 경로에 조립한다."""
 
 import argparse
+import ast
 import gzip
 import hashlib
 import json
@@ -20,6 +21,7 @@ WEB = "four-pole-web-20261209-field"
 WEB_FPS5 = "four-pole-web-20261209-fps5"
 WEB_FPS6 = "four-pole-web-20261209-fps6"
 WEB_FPS7 = "four-pole-web-20261209-fps7"
+WEB_FPS8 = "four-pole-web-20261209-fps8"
 DEPLOY = Path(__file__).resolve().parents[1]
 BOOTFIX_SHA = "353343efa813347b2c4545f91d121f42058748e7a0d1abc208d60faf060941c2"
 FPS_PACKAGE = NEW + "-fps1"
@@ -29,6 +31,7 @@ FPS3_SHA = "8908863c5677b4916d85f3be28b25fef78cc34221750a0d5e046bcccb573a5bb"
 FPS4_SHA = "661602f9467d4951e9ea7552c3456db059f7f7fc4ffc8e83087ea7faba501de2"
 FPS5_SHA = "4b4326e54623e0b6da14dd57905e6e25582d43be0a0930169d5ee40b478e1889"
 FPS6_SHA = "7b4ba06becb8d89648303ea1e51eae1d59c27fff96f1119ae066119e37b3306b"
+FPS7_SHA = "6ab1af8840e23a6958e961f8d81f1e73d1c592bcd2a74a78b7b4fa8325cbd54f"
 
 
 def sha(path):
@@ -810,6 +813,510 @@ def build_minipc_sensor_bundle(base, output):
     return sha(output / manifest)
 
 
+def _check_py38_syntax(source, filename):
+    """구형 JetPack(Python 3.8)에서 실행되는 Jetson 오버레이의 문법 호환성을 빌드 시점에 검증한다."""
+    compile(source, filename, "exec")
+    ast.parse(source, filename=filename, feature_version=(3, 8))
+
+
+def _patch_fps8_overlays(package, hashes):
+    """fps5 검증본의 authority/drain·실시간 오버레이 기준을 유지한 채 4폴 위험구역·인파 연동 패치를 반영한다."""
+    # worktree HEAD와 fps5 기준이 바이트 단위 일치하는 5개 파일은 worktree 소스를 그대로 복사한다.
+    direct_copies = (
+        "src/services/edge_ownership.py",
+        "src/services/processor_metrics.py",
+        "src/services/edge_node_agent.py",
+        "src/core/_deepstream_event_queue.py",
+        "src/utils/zone_detection.py",
+    )
+    for name in direct_copies:
+        if name not in hashes:
+            raise ValueError(f"기준 실행 목록 누락: {name}")
+        target = package / "overlay/application" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(DEPLOY.parent / name, target)
+        _check_py38_syntax(target.read_text(encoding="utf-8"), name)
+        hashes[name] = sha(target)
+
+    installer = package / "install.py"
+    inst_text = installer.read_text(encoding="utf-8")
+    ds_anchor = '    "application/src/core/deepstream_processor.py",\n'
+    inst_text = _replace_once(
+        inst_text,
+        ds_anchor,
+        ds_anchor + '    "application/src/utils/zone_detection.py",\n',
+        "install.py:zone_detection",
+    )
+    installer.write_text(inst_text, encoding="utf-8")
+
+    # 1) partitioned_storage.py (application + integration 양쪽 모두 동일 zones_config CAS 메서드 주입)
+    wt_part = (DEPLOY.parent / "src/services/edge_shared_owner/partitioned_storage.py").read_text(encoding="utf-8")
+    z_start = wt_part.index("    def zones_config(self, controller_boot_id, camera_id=None, zones=None):")
+    z_end = wt_part.index("\n    def _archived_assignment(", z_start)
+    zones_config_method = wt_part[z_start:z_end]
+
+    for rel, hash_key in (
+        ("overlay/application/src/services/edge_shared_owner/partitioned_storage.py",
+         "src/services/edge_shared_owner/partitioned_storage.py"),
+        ("overlay/integration/partitioned_storage.py", None),
+    ):
+        part_path = package / rel
+        part_text = part_path.read_text(encoding="utf-8")
+        part_text = _replace_once(
+            part_text,
+            "from src.services.edge_orchestrator import RegistryError, _fields, _identifier, _number\n",
+            "from src.services.edge_orchestrator import RegistryError, _fields, _identifier, _number, _utc\n",
+            f"{rel}:import_utc",
+        )
+        part_text = _replace_once(
+            part_text,
+            "    _uuid,\n    validate_result,\n",
+            "    _uuid,\n    validate_camera_zones,\n    validate_result,\n",
+            f"{rel}:import_validate_zones",
+        )
+        part_text = _replace_once(
+            part_text,
+            "                    existing_workloads='unchanged')\n\n    def direct_batch_authority(",
+            "                    existing_workloads='unchanged')\n\n"
+            + zones_config_method
+            + "\n\n    def direct_batch_authority(",
+            f"{rel}:zones_config",
+        )
+        _check_py38_syntax(part_text, rel)
+        part_path.write_text(part_text, encoding="utf-8")
+        if hash_key is not None:
+            hashes[hash_key] = sha(part_path)
+
+    # 2) owner_http_store.py: zones_config 위임 메서드 추가
+    owner_path = package / "overlay/application/src/services/edge_shared_owner/owner_http_store.py"
+    owner_text = owner_path.read_text(encoding="utf-8")
+    owner_text = _replace_once(
+        owner_text,
+        "    def automatic_mode(self, body=None):\n"
+        "        self._control()\n"
+        "        return self._call(self.store.automatic_mode, self.boot_id, body)\n",
+        "    def automatic_mode(self, body=None):\n"
+        "        self._control()\n"
+        "        return self._call(self.store.automatic_mode, self.boot_id, body)\n\n"
+        "    def zones_config(self, camera_id=None, zones=None):\n"
+        "        self._control()\n"
+        "        return self._call(self.store.zones_config, self.boot_id, camera_id, zones)\n",
+        "owner_http_store.py:zones_config",
+    )
+    _check_py38_syntax(owner_text, "src/services/edge_shared_owner/owner_http_store.py")
+    owner_path.write_text(owner_text, encoding="utf-8")
+    hashes["src/services/edge_shared_owner/owner_http_store.py"] = sha(owner_path)
+
+    # 3) edge_controller_api.py: LiveDetectionCache(zone_counts 포함) + /v1/zones·/v1/nodes/<id>/zones 라우트 추가
+    wt_ctrl = (DEPLOY.parent / "src/services/edge_controller_api.py").read_text(encoding="utf-8")
+    wt_cache_start = wt_ctrl.index("class LiveDetectionCache:")
+    wt_cache_end = wt_ctrl.index("\n\nclass EdgeControllerHandler(", wt_cache_start)
+    wt_cache_src = wt_ctrl[wt_cache_start:wt_cache_end]
+
+    ctrl_path = package / "overlay/application/src/services/edge_controller_api.py"
+    ctrl_text = ctrl_path.read_text(encoding="utf-8")
+    old_cache_start = ctrl_text.index("class LiveDetectionCache:")
+    old_cache_end = ctrl_text.index("\n\nclass EdgeControllerHandler(", old_cache_start)
+    ctrl_text = ctrl_text[:old_cache_start] + wt_cache_src + ctrl_text[old_cache_end:]
+    ctrl_text = _replace_once(
+        ctrl_text,
+        '            or self.path == "/v1/detections"\n'
+        '            or self.path.startswith("/v1/orchestration/automatic-mode")\n',
+        '            or self.path == "/v1/detections"\n'
+        '            or self.path == "/v1/zones"\n'
+        '            or self.path.startswith("/v1/zones/")\n'
+        '            or self.path.endswith("/zones")\n'
+        '            or self.path.startswith("/v1/orchestration/automatic-mode")\n',
+        "edge_controller_api.py:zones_headers",
+    )
+    ctrl_text = _replace_once(
+        ctrl_text,
+        '            detections_push = re.fullmatch(r"/v1/nodes/([A-Za-z0-9_.-]+)/detections", self.path)\n',
+        '            detections_push = re.fullmatch(r"/v1/nodes/([A-Za-z0-9_.-]+)/detections", self.path)\n'
+        '            zones_node = re.fullmatch(r"/v1/nodes/([A-Za-z0-9_.-]+)/zones", self.path)\n'
+        '            zone_cam = re.fullmatch(r"/v1/zones/([A-Za-z0-9_.-]+)", self.path)\n',
+        "edge_controller_api.py:zones_regex",
+    )
+    ctrl_text = _replace_once(
+        ctrl_text,
+        '            elif method == "GET" and self.path == "/v1/detections":\n'
+        '                self._authorize()\n'
+        '                response = self.server.live_detections.snapshot(store)\n',
+        '            elif method == "GET" and self.path == "/v1/detections":\n'
+        '                self._authorize()\n'
+        '                response = self.server.live_detections.snapshot(store)\n'
+        '            elif method == "GET" and self.path == "/v1/zones":\n'
+        '                self._authorize()\n'
+        '                if not hasattr(store, "zones_config"):\n'
+        '                    raise RegistryError(503, "zones_config_unavailable")\n'
+        '                response = store.zones_config()\n'
+        '            elif method == "GET" and zones_node:\n'
+        '                # 노드 에이전트는 reader 토큰 대신 자기 노드 토큰으로 공용 구역 설정을 조회한다.\n'
+        '                self._authorize(zones_node[1])\n'
+        '                if not hasattr(store, "zones_config"):\n'
+        '                    raise RegistryError(503, "zones_config_unavailable")\n'
+        '                response = store.zones_config()\n'
+        '            elif method == "GET" and zone_cam:\n'
+        '                self._authorize()\n'
+        '                if not hasattr(store, "zones_config"):\n'
+        '                    raise RegistryError(503, "zones_config_unavailable")\n'
+        '                response = store.zones_config(zone_cam[1])\n'
+        '            elif method == "POST" and zone_cam:\n'
+        '                # 구역 수정은 운영자(automatic_mode) 또는 control 역할 토큰만 허용한다.\n'
+        '                try:\n'
+        '                    self._authorize_token(self.server.role_tokens.get("automatic_mode"))\n'
+        '                except RegistryError as err:\n'
+        '                    if err.status != 401:\n'
+        '                        raise\n'
+        '                    self._authorize_token(self.server.role_tokens.get("control"))\n'
+        '                if not hasattr(store, "zones_config"):\n'
+        '                    raise RegistryError(503, "zones_config_unavailable")\n'
+        '                body = self._body()\n'
+        '                if not isinstance(body, dict) or "zones" not in body:\n'
+        '                    raise RegistryError(400, "invalid_zones_payload")\n'
+        '                response = store.zones_config(zone_cam[1], body["zones"])\n',
+        "edge_controller_api.py:zones_routes",
+    )
+    _check_py38_syntax(ctrl_text, "src/services/edge_controller_api.py")
+    ctrl_path.write_text(ctrl_text, encoding="utf-8")
+    hashes["src/services/edge_controller_api.py"] = sha(ctrl_path)
+
+    # 4) edge_service.py: _push_zones, apply_zones, zone_counts, POST /v1/node/zones 추가
+    wt_svc = (DEPLOY.parent / "src/services/edge_service.py").read_text(encoding="utf-8")
+    pz_start = wt_svc.index("def _push_zones(port, camera_id, zones):")
+    pz_end = wt_svc.index("\n\nclass EdgeServiceSupervisor:", pz_start)
+    push_zones_src = wt_svc[pz_start:pz_end]
+
+    az_start = wt_svc.index("    def apply_zones(self, payload):")
+    az_end = wt_svc.index("\n\n    def capture_observation(", az_start)
+    apply_zones_src = wt_svc[az_start:az_end]
+
+    svc_path = package / "overlay/application/src/services/edge_service.py"
+    svc_text = svc_path.read_text(encoding="utf-8")
+    svc_text = _replace_once(
+        svc_text,
+        "\n\nclass EdgeServiceSupervisor:",
+        "\n\n" + push_zones_src + "\n\nclass EdgeServiceSupervisor:",
+        "edge_service.py:push_zones",
+    )
+    svc_text = _replace_once(
+        svc_text,
+        '            "detections": entry.get("detections") if isinstance(entry.get("detections"), list) else [],\n'
+        '        }\n\n'
+        '    def capture_observation(',
+        '            "detections": entry.get("detections") if isinstance(entry.get("detections"), list) else [],\n'
+        '            "zone_counts": entry.get("zone_counts") if isinstance(entry.get("zone_counts"), dict) else {},\n'
+        '        }\n\n'
+        + apply_zones_src
+        + '\n\n    def capture_observation(',
+        "edge_service.py:apply_zones",
+    )
+    svc_text = _replace_once(
+        svc_text,
+        '            elif method == "GET" and self.path == "/v1/node/detections":\n'
+        '                self._authorize()\n'
+        '                result = self.server.supervisor.live_detections()\n',
+        '            elif method == "GET" and self.path == "/v1/node/detections":\n'
+        '                self._authorize()\n'
+        '                result = self.server.supervisor.live_detections()\n'
+        '            elif method == "POST" and self.path == "/v1/node/zones":\n'
+        '                # 동일 호스트의 노드 에이전트(로컬 주소) 또는 control 토큰만 구역 동기화를 허용한다.\n'
+        '                try:\n'
+        '                    self._authorize(self.server.supervisor.node_id)\n'
+        '                except RegistryError as err:\n'
+        '                    if err.status != 401:\n'
+        '                        raise\n'
+        '                    peer_ip = self.client_address[0] if self.client_address else ""\n'
+        '                    sock = getattr(self, "connection", None) or getattr(self, "request", None)\n'
+        '                    local_ip = sock.getsockname()[0] if sock and hasattr(sock, "getsockname") else ""\n'
+        '                    server_ip = self.server.server_address[0] if self.server.server_address else ""\n'
+        '                    if peer_ip not in ("127.0.0.1", "::1", server_ip, local_ip):\n'
+        '                        raise\n'
+        '                    self._authorize()\n'
+        '                result = self.server.supervisor.apply_zones(self._body())\n',
+        "edge_service.py:node_zones_route",
+    )
+    _check_py38_syntax(svc_text, "src/services/edge_service.py")
+    svc_path.write_text(svc_text, encoding="utf-8")
+    hashes["src/services/edge_service.py"] = sha(svc_path)
+
+    # 5) deepstream_processor.py: 무중단 apply_live_zones + 프레임당 1회 _evaluate_frame_zones + zone_counts 전달
+    wt_ds = (DEPLOY.parent / "src/core/deepstream_processor.py").read_text(encoding="utf-8")
+    alz_start = wt_ds.index("    def _get_zones_lock(self) -> Any:")
+    alz_end = wt_ds.index("\n    def update_zones(", alz_start)
+    apply_live_zones_src = wt_ds[alz_start:alz_end]
+
+    efz_start = wt_ds.index("    def _evaluate_frame_zones(")
+    efz_end = wt_ds.index("\n    def _observe_prepared_pose_events(", efz_start)
+    evaluate_frame_zones_src = wt_ds[efz_start:efz_end]
+
+    ds_path = package / "overlay/application/src/core/deepstream_processor.py"
+    ds_text = ds_path.read_text(encoding="utf-8")
+    ds_text = _replace_once(
+        ds_text,
+        "\n    def update_zones(\n",
+        "\n" + apply_live_zones_src + "\n\n    def update_zones(\n",
+        "deepstream_processor.py:apply_live_zones",
+    )
+    ds_text = _replace_once(
+        ds_text,
+        '    def _apply_existing_event_pipeline(\n'
+        '        self, camera_name: str, events: List[DetectionEvent]\n'
+        '    ) -> None:\n'
+        '        """기존 트래킹/필터/구역/얼굴 후처리 파이프라인을 적용한다."""\n'
+        '        ds_apply_existing_event_pipeline(\n'
+        '            camera_name=camera_name,\n'
+        '            events=events,\n'
+        '            assign_synthetic_object_ids=self._assign_synthetic_object_ids,\n'
+        '            track_manager=self.track_manager,\n'
+        '            violation_filter=self.violation_filter,\n'
+        '            submit_face_work=self._submit_face_work,\n'
+        '            zone_manager=self.zone_manager,\n'
+        '            enqueue_zone_events_cb=self._enqueue_zone_events,\n'
+        '            enqueue_event=self._enqueue_event_or_defer_fall_aux,\n'
+        '            add_filtered_event_count=lambda delta: self._increment_stat(\n'
+        '                "events_filtered", delta\n'
+        '            ),\n'
+        '            observe_prepared_events=self._observe_prepared_pose_events,\n'
+        '        )\n',
+        '    def _apply_existing_event_pipeline(\n'
+        '        self, camera_name: str, events: List[DetectionEvent], *, skip_zones: bool = False\n'
+        '    ) -> List[DetectionEvent]:\n'
+        '        """기존 트래킹/필터/구역/얼굴 후처리 파이프라인을 적용한다."""\n'
+        '        return ds_apply_existing_event_pipeline(\n'
+        '            camera_name=camera_name,\n'
+        '            events=events,\n'
+        '            assign_synthetic_object_ids=self._assign_synthetic_object_ids,\n'
+        '            track_manager=self.track_manager,\n'
+        '            violation_filter=self.violation_filter,\n'
+        '            submit_face_work=self._submit_face_work,\n'
+        '            zone_manager=self.zone_manager,\n'
+        '            enqueue_zone_events_cb=self._enqueue_zone_events,\n'
+        '            enqueue_event=self._enqueue_event_or_defer_fall_aux,\n'
+        '            add_filtered_event_count=lambda delta: self._increment_stat(\n'
+        '                "events_filtered", delta\n'
+        '            ),\n'
+        '            observe_prepared_events=self._observe_prepared_pose_events,\n'
+        '            skip_zones=skip_zones,\n'
+        '        )\n\n'
+        + evaluate_frame_zones_src
+        + '\n',
+        "deepstream_processor.py:evaluate_frame_zones",
+    )
+    ds_text = _replace_once(
+        ds_text,
+        '    def _record_live_detections(\n'
+        '        self,\n'
+        '        camera_name: str,\n'
+        '        events: List[DetectionEvent],\n'
+        '        *,\n'
+        '        infer_done: bool = True,\n'
+        '    ) -> None:\n',
+        '    def _record_live_detections(\n'
+        '        self,\n'
+        '        camera_name: str,\n'
+        '        events: List[DetectionEvent],\n'
+        '        *,\n'
+        '        infer_done: bool = True,\n'
+        '        zone_counts: Optional[Dict[str, int]] = None,\n'
+        '    ) -> None:\n',
+        "deepstream_processor.py:record_sig",
+    )
+    ds_text = _replace_once(
+        ds_text,
+        '            "frame_height": int(frame_height),\n'
+        '            "detections": items,\n'
+        '        }\n',
+        '            "frame_height": int(frame_height),\n'
+        '            "detections": items,\n'
+        '            "zone_counts": dict(zone_counts or {}),\n'
+        '        }\n',
+        "deepstream_processor.py:record_zone_counts",
+    )
+    ds_text = _replace_once(
+        ds_text,
+        '        raw_emit = self._apply_existing_event_pipeline if emit is None else emit\n'
+        '        frame_events: List[DetectionEvent] = []\n\n'
+        '        def _collect_emit(cam: str, evs: List[DetectionEvent]) -> None:\n'
+        '            if evs:\n'
+        '                frame_events.extend(evs)\n'
+        '            raw_emit(cam, evs)\n',
+        '        raw_emit = self._apply_existing_event_pipeline if emit is None else emit\n'
+        '        use_unified_zones = emit is None\n'
+        '        frame_events: List[DetectionEvent] = []\n'
+        '        zone_inputs: List[DetectionEvent] = []\n\n'
+        '        def _collect_emit(cam: str, evs: List[DetectionEvent]) -> None:\n'
+        '            if evs:\n'
+        '                frame_events.extend(evs)\n'
+        '            if use_unified_zones:\n'
+        '                filtered = self._apply_existing_event_pipeline(cam, evs, skip_zones=True)\n'
+        '                if filtered:\n'
+        '                    zone_inputs.extend(filtered)\n'
+        '            else:\n'
+        '                raw_emit(cam, evs)\n',
+        "deepstream_processor.py:unified_collect",
+    )
+    ds_text = _replace_once(
+        ds_text,
+        '        self._record_live_detections(\n'
+        '            camera_name,\n'
+        '            frame_events,\n'
+        '            infer_done=bool(getattr(frame_meta, "bInferDone", True)),\n'
+        '        )\n',
+        '        infer_done = bool(getattr(frame_meta, "bInferDone", True))\n'
+        '        zone_counts = (\n'
+        '            self._evaluate_frame_zones(camera_name, zone_inputs, infer_done=infer_done)\n'
+        '            if use_unified_zones\n'
+        '            else {}\n'
+        '        )\n'
+        '        self._record_live_detections(\n'
+        '            camera_name,\n'
+        '            frame_events,\n'
+        '            infer_done=infer_done,\n'
+        '            zone_counts=zone_counts,\n'
+        '        )\n',
+        "deepstream_processor.py:emit_zone_counts",
+    )
+    ulzc_start = wt_ds.index("    def _update_live_zone_counts(")
+    ulzc_end = wt_ds.index("\n    def get_live_detections(", ulzc_start)
+    update_live_zone_counts_src = wt_ds[ulzc_start:ulzc_end]
+
+    ds_text = _replace_once(
+        ds_text,
+        "\n    def get_live_detections(",
+        "\n" + update_live_zone_counts_src + "\n\n    def get_live_detections(",
+        "deepstream_processor.py:update_live_zone_counts",
+    )
+    ds_text = _replace_once(
+        ds_text,
+        '        previous_frames = self._frames_processed\n'
+        '        self._frames_processed, self._tensor_probe_warned = process_batch_frames(\n'
+        '            batch_meta=batch_meta,\n'
+        '            pyds_module=pyds,\n'
+        '            pad_to_camera=self._pad_to_camera,\n'
+        '            frames_processed=self._frames_processed,\n'
+        '            tensor_probe_warned=self._tensor_probe_warned,\n'
+        '            cleanup_interval=1000,\n'
+        '            cleanup_callback=self._cleanup_event_filters,\n'
+        '            emit_tensor_events_for_frame=self._emit_tensor_events,\n'
+        '            object_meta_events_for_frame=self._object_meta_events_from_frame,\n'
+        '            apply_existing_event_pipeline=self._apply_existing_event_pipeline,\n'
+        '            tensor_warn_log=self._log_tensor_probe_waiting,\n'
+        '            prepare_frame=self._context_worker.stamp_frame,\n'
+        '            finish_frame=self._context_worker.finish_frame,\n'
+        '        )\n',
+        '        previous_frames = self._frames_processed\n'
+        '        # 배치 프레임에서 pose·helmet·object_meta 그룹을 모두 병합·필터링한 뒤 finish_frame 시점에\n'
+        '        # ZoneManager를 프레임당 정확히 1회만 호출해 이중 호출에 의한 진입/이탈 폭주와 인파 카운트 초기화를 막는다.\n'
+        '        frame_zone_inputs: Dict[str, List[DetectionEvent]] = {}\n'
+        '        frame_infer_done: Dict[str, bool] = {}\n\n'
+        '        def _prepare_frame_with_zones(frame_meta: Any, camera_name: str) -> None:\n'
+        '            frame_zone_inputs[camera_name] = []\n'
+        '            frame_infer_done[camera_name] = bool(getattr(frame_meta, "bInferDone", True))\n'
+        '            self._context_worker.stamp_frame(frame_meta, camera_name)\n\n'
+        '        def _apply_pipeline_defer_zones(camera_name: str, events: List[DetectionEvent]) -> None:\n'
+        '            filtered = self._apply_existing_event_pipeline(camera_name, events, skip_zones=True)\n'
+        '            if filtered:\n'
+        '                frame_zone_inputs.setdefault(camera_name, []).extend(filtered)\n\n'
+        '        def _finish_frame_with_zones(frame_meta: Any, camera_name: str) -> None:\n'
+        '            try:\n'
+        '                inputs = frame_zone_inputs.pop(camera_name, [])\n'
+        '                infer_done = frame_infer_done.pop(camera_name, bool(getattr(frame_meta, "bInferDone", True)))\n'
+        '                counts = self._evaluate_frame_zones(camera_name, inputs, infer_done=infer_done)\n'
+        '                self._update_live_zone_counts(camera_name, counts)\n'
+        '            finally:\n'
+        '                self._context_worker.finish_frame(frame_meta, camera_name)\n\n'
+        '        self._frames_processed, self._tensor_probe_warned = process_batch_frames(\n'
+        '            batch_meta=batch_meta,\n'
+        '            pyds_module=pyds,\n'
+        '            pad_to_camera=self._pad_to_camera,\n'
+        '            frames_processed=self._frames_processed,\n'
+        '            tensor_probe_warned=self._tensor_probe_warned,\n'
+        '            cleanup_interval=1000,\n'
+        '            cleanup_callback=self._cleanup_event_filters,\n'
+        '            emit_tensor_events_for_frame=self._emit_tensor_events,\n'
+        '            object_meta_events_for_frame=self._object_meta_events_from_frame,\n'
+        '            apply_existing_event_pipeline=_apply_pipeline_defer_zones,\n'
+        '            tensor_warn_log=self._log_tensor_probe_waiting,\n'
+        '            prepare_frame=_prepare_frame_with_zones,\n'
+        '            finish_frame=_finish_frame_with_zones,\n'
+        '        )\n',
+        "deepstream_processor.py:process_batch_frames_zones",
+    )
+    _check_py38_syntax(ds_text, "src/core/deepstream_processor.py")
+    ds_path.write_text(ds_text, encoding="utf-8")
+    hashes["src/core/deepstream_processor.py"] = sha(ds_path)
+
+
+def build_four_pole_zones_candidate(base, output):
+    """검증된 fps7 기준 위에 4폴 위험구역·인파분석(MiniPC↔etcd↔Jetson DeepStream) 종단간 연동을 조립한다."""
+    manifest = "SHA256SUMS.txt"
+    parent_name = NEW + "-fps5"
+    package_name = NEW + "-fps8"
+    old_dest = "four-pole-20261209-fps5"
+    new_dest = "four-pole-20261209-fps8"
+    check_input(base, output, FPS7_SHA)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        scratch = Path(tmp)
+        stage = scratch / "usb"
+        shutil.copytree(base, stage)
+        archive = stage / (parent_name + ".tar.gz")
+        with tarfile.open(archive) as tar:
+            tar.extractall(scratch, filter="data")
+        archive.unlink()
+        package = (scratch / parent_name).rename(scratch / package_name)
+        runtime = package / "RUNTIME_PY_SHA256SUMS"
+        old_hash = sha(runtime)
+        hashes = {
+            name: digest
+            for digest, name in (line.split("  ", 1) for line in runtime.read_text().splitlines())
+        }
+        _patch_fps8_overlays(package, hashes)
+        runtime.write_text("".join(f"{digest}  {name}\n" for name, digest in sorted(hashes.items())))
+        version_file = package / "VERSION.json"
+        version = json.loads(version_file.read_text())
+        version.update(version=package_name, package_name=package_name, base_usb_manifest_sha256=FPS7_SHA)
+        version_file.write_text(json.dumps(version, indent=2) + "\n")
+        seal(package, "PACKAGE_SHA256SUMS")
+        pack(package, stage / (package_name + ".tar.gz"))
+
+        refresh_minipc(
+            stage,
+            scratch,
+            files=(
+                "archive_api.py",
+                "archive.html",
+                "archive.js",
+                "console-design.css",
+                "edge-console.mjs",
+                "live-console.mjs",
+                "public-demo.html",
+            ),
+            release=WEB_FPS8,
+        )
+        for file in ("README.md", "field-setup/site.env", "field-setup/site.env.example", "field-setup/field_setup.py"):
+            path = stage / file
+            text = path.read_text(encoding="utf-8").replace(parent_name, package_name).replace(old_dest, new_dest)
+            if file == "README.md":
+                text = _replace_once(text, WEB_FPS7, WEB_FPS8, "README.md:web_release_fps8")
+                text = text.replace(old_hash, sha(runtime))
+                note = (
+                    "미니PC 단독 관제에 `카메라·구역` 탭(위험구역·객체감시·인파분석 인원 임계값 편집 및 라이브 다각형·인원 오버레이)을 복구하고, "
+                    "4폴 공용 etcd(`zones-config`)→Jetson `edge_node_agent`→`edge_service`→DeepStream `ZoneManager` 무중단 실시간 동기화와 "
+                    "프레임당 1회 구역 판정·`zone_counts` 전달을 연동했다."
+                )
+                text = _replace_once(
+                    text,
+                    "## 설치 전 현장점검",
+                    note + "\n\n## 설치 전 현장점검",
+                    "README.md:fps8_note",
+                )
+            path.write_text(text, encoding="utf-8")
+        seal(stage, manifest)
+        stage.rename(output)
+    return sha(output / manifest)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
@@ -822,9 +1329,12 @@ if __name__ == "__main__":
     variants.add_argument("--fps5-candidate", action="store_true", help="fps4에서 실시간 객체감시 오버레이·보관함 지연 해소판을 만든다")
     variants.add_argument("--fps6-candidate", action="store_true", help="fps5 Jetson 바이트를 유지한 채 미니PC 단독 관제 UI 보정판을 만든다")
     variants.add_argument("--fps7-candidate", action="store_true", help="fps6에서 미니PC 단독 센서 수신·TLV 재활용·MQTT 브리지판을 만든다")
+    variants.add_argument("--fps8-candidate", action="store_true", help="fps7에서 4폴 위험구역·인파분석(MiniPC↔etcd↔DeepStream) 종단간 연동판을 만든다")
     args = parser.parse_args()
     base = args.base.resolve(strict=True)
-    if args.fps7_candidate:
+    if args.fps8_candidate:
+        print(build_four_pole_zones_candidate(base, args.output))
+    elif args.fps7_candidate:
         print(build_minipc_sensor_bundle(base, args.output))
     elif args.fps6_candidate:
         print(build_minipc_ui_fix(base, args.output))

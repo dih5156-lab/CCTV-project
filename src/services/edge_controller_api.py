@@ -87,6 +87,12 @@ class LiveDetectionCache:
                 "box": coords,
                 "object_id": obj_id,
             })
+        raw_counts = item.get("zone_counts")
+        zone_counts = {}
+        if isinstance(raw_counts, dict) and len(raw_counts) <= 16:
+            for zid, cnt in raw_counts.items():
+                if isinstance(zid, str) and 1 <= len(zid) <= 64 and type(cnt) is int and 0 <= cnt <= 10000:
+                    zone_counts[zid] = cnt
         return {
             "node_id": node_id,
             "camera_id": camera_id,
@@ -98,6 +104,7 @@ class LiveDetectionCache:
             "frame_width": frame_width,
             "frame_height": frame_height,
             "detections": cleaned,
+            "zone_counts": zone_counts,
         }
 
     def update(self, node_id: str, payload: object) -> dict:
@@ -173,6 +180,7 @@ class LiveDetectionCache:
                 "frame_width": entry["frame_width"],
                 "frame_height": entry["frame_height"],
                 "detections": entry["detections"],
+                "zone_counts": dict(entry.get("zone_counts") or {}),
             }
         return {"cameras": result, "queried_at": _utc(time.time())}
 
@@ -184,6 +192,9 @@ class EdgeControllerHandler(EdgeRegistryHandler):
         if (
             self.path.endswith("/preview")
             or self.path == "/v1/detections"
+            or self.path == "/v1/zones"
+            or self.path.startswith("/v1/zones/")
+            or self.path.endswith("/zones")
             or self.path.startswith("/v1/orchestration/automatic-mode")
         ):
             self.send_header("Cache-Control", "no-store")
@@ -219,6 +230,8 @@ class EdgeControllerHandler(EdgeRegistryHandler):
             )
             result = re.fullmatch(r"/v1/nodes/([A-Za-z0-9_.-]+)/results", self.path)
             detections_push = re.fullmatch(r"/v1/nodes/([A-Za-z0-9_.-]+)/detections", self.path)
+            zones_node = re.fullmatch(r"/v1/nodes/([A-Za-z0-9_.-]+)/zones", self.path)
+            zone_cam = re.fullmatch(r"/v1/zones/([A-Za-z0-9_.-]+)", self.path)
             receipt = re.fullmatch(
                 r"/v1/nodes/([A-Za-z0-9_.-]+)/receipts/([A-Za-z0-9_.-]+)", self.path
             )
@@ -273,6 +286,36 @@ class EdgeControllerHandler(EdgeRegistryHandler):
             elif method == "GET" and self.path == "/v1/detections":
                 self._authorize()
                 response = self.server.live_detections.snapshot(store)
+            elif method == "GET" and self.path == "/v1/zones":
+                self._authorize()
+                if not hasattr(store, "zones_config"):
+                    raise RegistryError(503, "zones_config_unavailable")
+                response = store.zones_config()
+            elif method == "GET" and zones_node:
+                # 노드 에이전트는 reader 토큰 대신 자기 노드 토큰으로 공용 구역 설정을 조회한다.
+                self._authorize(zones_node[1])
+                if not hasattr(store, "zones_config"):
+                    raise RegistryError(503, "zones_config_unavailable")
+                response = store.zones_config()
+            elif method == "GET" and zone_cam:
+                self._authorize()
+                if not hasattr(store, "zones_config"):
+                    raise RegistryError(503, "zones_config_unavailable")
+                response = store.zones_config(zone_cam[1])
+            elif method == "POST" and zone_cam:
+                # 구역 수정은 운영자(automatic_mode) 또는 control 역할 토큰만 허용한다.
+                try:
+                    self._authorize_token(self.server.role_tokens.get("automatic_mode"))
+                except RegistryError as err:
+                    if err.status != 401:
+                        raise
+                    self._authorize_token(self.server.role_tokens.get("control"))
+                if not hasattr(store, "zones_config"):
+                    raise RegistryError(503, "zones_config_unavailable")
+                body = self._body()
+                if not isinstance(body, dict) or "zones" not in body:
+                    raise RegistryError(400, "invalid_zones_payload")
+                response = store.zones_config(zone_cam[1], body["zones"])
             elif method == "GET" and receipt:
                 self._authorize(receipt[1])
                 response = store.receipt(receipt[1], receipt[2])

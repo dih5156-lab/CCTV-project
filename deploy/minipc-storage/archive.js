@@ -10,6 +10,11 @@
     head: {label: "안전모 미착용", tone: "warn"},
     helmet: {label: "안전모 착용", tone: "good"},
     person: {label: "사람", tone: "neutral"},
+    zone_entered: {label: "위험구역 진입", tone: "danger"},
+    zone_dwelling: {label: "위험구역 체류", tone: "danger"},
+    zone_exited: {label: "위험구역 이탈", tone: "neutral"},
+    zone_object_detected: {label: "객체감시 경보", tone: "warn"},
+    crowd_warning: {label: "인파 경고", tone: "danger"},
   };
   let token = "", offset = 0, total = 0, generation = 0, controller = null, busy = false;
   let filters = {camera: "", type: ""};

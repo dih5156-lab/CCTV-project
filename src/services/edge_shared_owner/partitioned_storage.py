@@ -8,11 +8,18 @@ import os
 import re
 from pathlib import Path
 
-from src.services.edge_orchestrator import RegistryError, _fields, _identifier, _number
+from src.services.edge_orchestrator import (
+    RegistryError,
+    _fields,
+    _identifier,
+    _number,
+    _utc,
+)
 from src.services.edge_ownership import (
     EdgeOwnershipStore,
     _encode,
     _uuid,
+    validate_camera_zones,
     validate_result,
 )
 
@@ -354,6 +361,43 @@ class PartitionedStore:
         return dict(enabled=enabled, revision=str(mode_revision), controller_boot_id=controller_boot_id,
                     scope='shared automatic reservations', execution_state='not_checked',
                     existing_workloads='unchanged')
+
+    def zones_config(self, controller_boot_id, camera_id=None, zones=None):
+        """4폴 공용 etcd 단일 키(zones-config)에 카메라별 구역·인파 설정을 CAS로 보관·조회한다."""
+        for _ in range(5):
+            control, control_revision = self.read('control')
+            if (type(control) is not dict or control.get('controller_boot_id') != controller_boot_id
+                    or type(control.get('state')) is not dict
+                    or control['state'].get('controller_boot_id') != controller_boot_id):
+                raise RegistryError(409, 'stale_controller_boot')
+            doc, doc_revision = self.read('zones-config')
+            cameras = dict(doc.get('cameras') or {}) if isinstance(doc, dict) else {}
+            if zones is None:
+                if camera_id is not None:
+                    cam = _identifier(camera_id)
+                    entry = cameras.get(cam) if isinstance(cameras.get(cam), dict) else {}
+                    return {
+                        'camera_id': cam,
+                        'zones': list(entry.get('zones') or []),
+                        'version': int(entry.get('version') or 0),
+                        'updated_at': entry.get('updated_at'),
+                    }
+                return {'cameras': cameras, 'queried_at': _utc(self.clock())}
+            cam = _identifier(camera_id)
+            cleaned = validate_camera_zones(zones)
+            prev = cameras.get(cam) if isinstance(cameras.get(cam), dict) else {}
+            next_ver = int(prev.get('version') or 0) + 1
+            now_iso = _utc(self.clock())
+            updated_entry = {'zones': cleaned, 'version': next_ver, 'updated_at': now_iso}
+            cameras[cam] = updated_entry
+            next_doc = {'controller_boot_id': controller_boot_id, 'cameras': cameras}
+            committed = self._commit(
+                {'control': control_revision, 'zones-config': doc_revision},
+                {'zones-config': next_doc},
+            )
+            if committed is not None:
+                return {'camera_id': cam, **updated_entry}
+        raise RegistryError(409, 'zones_config_conflict')
 
     def _archived_assignment(self, assignment_id):
         row, rev = self.read('assignments/' + _uuid(assignment_id))

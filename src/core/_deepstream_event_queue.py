@@ -71,10 +71,11 @@ def apply_existing_event_pipeline(
     enqueue_event: Callable[[DetectionEvent, str], bool],
     add_filtered_event_count: Callable[[int], None],
     observe_prepared_events: Callable[[str, List[DetectionEvent]], None] | None = None,
-) -> None:
+    skip_zones: bool = False,
+) -> List[DetectionEvent]:
     """DeepStream raw/tensor 이벤트에 tracking/filtering/zone 후처리를 적용한다."""
     if not events:
-        return
+        return []
 
     prepared_events = assign_synthetic_object_ids(camera_name, list(events))
     if observe_prepared_events is not None:
@@ -88,13 +89,15 @@ def apply_existing_event_pipeline(
 
     submit_face_work(camera_name, filtered_events)
 
-    zone_events: List[ZoneEvent] = []
-    if zone_manager is not None:
-        try:
-            zone_events = zone_manager.check_zones(camera_name, filtered_events)
-        except Exception as exc:
-            logger.warning("[%s] DeepStream 구역 감지 오류: %s", camera_name, exc)
-    enqueue_zone_events_cb(camera_name, zone_events)
+    if not skip_zones:
+        zone_events: List[ZoneEvent] = []
+        if zone_manager is not None:
+            try:
+                zone_events = zone_manager.check_zones(camera_name, filtered_events)
+            except Exception as exc:
+                logger.warning("[%s] DeepStream 구역 감지 오류: %s", camera_name, exc)
+        enqueue_zone_events_cb(camera_name, zone_events)
 
     for event in filtered_events:
         enqueue_event(event, camera_name)
+    return filtered_events

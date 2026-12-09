@@ -34,15 +34,39 @@ export function liveOwnershipSummary(owner, fpsValue = null) {
 }
 
 const DETECTION_STYLES = {
-  fall_detected: {label: '낙상 감지', color: '#ff2d95', lineWidth: 3},
-  head: {label: '헬멧 미착용', color: '#ff3b30', lineWidth: 2.5},
-  helmet: {label: '헬멧 착용', color: '#22c55e', lineWidth: 2},
-  person: {label: '사람', color: '#38bdf8', lineWidth: 2},
+  fall_detected: {label: '낙상 감지', color: '#ff2d95', lineWidth: 3, priority: 4},
+  head: {label: '헬멧 미착용', color: '#ff3b30', lineWidth: 2.5, priority: 3},
+  helmet: {label: '헬멧 착용', color: '#22c55e', lineWidth: 2, priority: 2},
+  person: {label: '사람', color: '#38bdf8', lineWidth: 2, priority: 0},
+};
+
+const ZONE_MODE_STYLES = {
+  danger: {stroke: '#ef4444', fill: 'rgba(239, 68, 68, 0.16)', pillBg: '#dc2626'},
+  object_watch: {stroke: '#f59e0b', fill: 'rgba(245, 158, 11, 0.16)', pillBg: '#d97706'},
+  crowd_count: {
+    stroke: '#c026d3',
+    fill: 'rgba(192, 38, 211, 0.14)',
+    pillBg: '#a21caf',
+    alertStroke: '#dc2626',
+    alertFill: 'rgba(220, 38, 38, 0.24)',
+    alertPillBg: '#dc2626',
+  },
 };
 
 export function detectionStyle(label) {
   const key = String(label || '').trim().toLowerCase();
-  return DETECTION_STYLES[key] || {label: key || '객체', color: '#f59e0b', lineWidth: 2};
+  return DETECTION_STYLES[key] || {label: key || '객체', color: '#f59e0b', lineWidth: 2, priority: 1};
+}
+
+export function pointInNormalizedPolygon(px, py, points) {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const [xi, yi] = points[i];
+    const [xj, yj] = points[j];
+    const intersect = ((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / ((yj - yi) || 1e-9) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
 }
 
 export function formatDetectionLabel(label, confidence) {
@@ -100,14 +124,17 @@ function clearOverlayCanvas(canvas) {
   if (ctx) ctx.clearRect(0, 0, canvas.width || 0, canvas.height || 0);
 }
 
-function drawDetectionsOnCanvas(canvas, iframe, entry, dpr = 1) {
+export function drawDetectionsOnCanvas(canvas, iframe, entry, dpr = 1, zones = []) {
   if (!canvas || typeof canvas.getContext !== 'function') return;
   const list = Array.isArray(entry?.detections) ? entry.detections : [];
-  if (!list.length) {
+  const zoneList = Array.isArray(zones) ? zones : [];
+  if (!list.length && !zoneList.length) {
     clearOverlayCanvas(canvas);
     return;
   }
-  const rect = resolveVideoDrawRect(iframe, canvas, entry.frame_width || 1920, entry.frame_height || 1080);
+  const fallbackW = Number(entry?.frame_width) > 0 ? Number(entry.frame_width) : 1920;
+  const fallbackH = Number(entry?.frame_height) > 0 ? Number(entry.frame_height) : 1080;
+  const rect = resolveVideoDrawRect(iframe, canvas, fallbackW, fallbackH);
   if (!rect) return;
   const scale = Math.max(1, Number(dpr) || 1);
   const pixelW = Math.max(1, Math.round(rect.cw * scale));
@@ -124,7 +151,72 @@ function drawDetectionsOnCanvas(canvas, iframe, entry, dpr = 1) {
   const fontSize = rect.cw >= 640 ? 13 : 11;
   ctx.font = `600 ${fontSize}px Pretendard, "Malgun Gothic", system-ui, sans-serif`;
   ctx.textBaseline = 'top';
-  for (const det of list) {
+
+  const zoneCounts = entry && typeof entry.zone_counts === 'object' && entry.zone_counts ? entry.zone_counts : {};
+  // 구역 다각형과 인파 카운트를 배경 레이어로 먼저 그려 객체 탐지 박스가 가려지지 않게 한다.
+  for (const zone of zoneList) {
+    const rawPts = Array.isArray(zone?.polygon) ? zone.polygon : [];
+    if (rawPts.length < 3) continue;
+    const srcW = Number(zone.frame_width) > 0 ? Number(zone.frame_width) : fallbackW;
+    const srcH = Number(zone.frame_height) > 0 ? Number(zone.frame_height) : fallbackH;
+    const normPts = rawPts.map(pt => [Number(pt[0] || 0) / srcW, Number(pt[1] || 0) / srcH]);
+    const canvasPts = normPts.map(([nx, ny]) => [rect.x + nx * rect.w, rect.y + ny * rect.h]);
+
+    const mode = String(zone.mode || 'danger');
+    const style = ZONE_MODE_STYLES[mode] || ZONE_MODE_STYLES.danger;
+    let count = null;
+    let exceeded = false;
+    let labelText = String(zone.name || zone.id || '구역');
+    if (mode === 'crowd_count') {
+      const threshold = Math.max(1, Number(zone.count_threshold || 5));
+      if (typeof zoneCounts[zone.id] === 'number' && Number.isFinite(zoneCounts[zone.id])) {
+        count = zoneCounts[zone.id];
+      } else {
+        // 구버전 Jetson 혼용 구간에서는 실시간 사람 박스 하단 중심으로 대략 인원수를 보조 산출한다.
+        count = list.reduce((acc, det) => {
+          const lbl = String(det?.label || '').toLowerCase();
+          if ((lbl !== 'person' && lbl !== 'fall_detected') || !Array.isArray(det?.box) || det.box.length !== 4) {
+            return acc;
+          }
+          const cx = det.box[0] + det.box[2] / 2;
+          const by = det.box[1] + det.box[3];
+          return acc + (pointInNormalizedPolygon(cx, by, normPts) ? 1 : 0);
+        }, 0);
+      }
+      exceeded = count >= threshold;
+      labelText = `${labelText} · ${count}/${threshold}명`;
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(canvasPts[0][0], canvasPts[0][1]);
+    for (let i = 1; i < canvasPts.length; i++) {
+      ctx.lineTo(canvasPts[i][0], canvasPts[i][1]);
+    }
+    ctx.closePath();
+    ctx.fillStyle = exceeded && style.alertFill ? style.alertFill : style.fill;
+    ctx.fill();
+    ctx.strokeStyle = exceeded && style.alertStroke ? style.alertStroke : style.stroke;
+    ctx.lineWidth = exceeded ? 3 : 2;
+    ctx.stroke();
+
+    const padX = 6;
+    const padY = 2;
+    const textW = Math.ceil(ctx.measureText(labelText).width);
+    const pillW = textW + padX * 2;
+    const pillH = fontSize + padY * 2;
+    const pillX = Math.max(rect.x, Math.min(rect.x + rect.w - pillW, canvasPts[0][0]));
+    const pillY = Math.max(rect.y, Math.min(rect.y + rect.h - pillH, canvasPts[0][1] - pillH - 2));
+    ctx.fillStyle = exceeded && style.alertPillBg ? style.alertPillBg : style.pillBg;
+    ctx.fillRect(pillX, pillY, pillW, pillH);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(labelText, pillX + padX, pillY + padY);
+  }
+
+  // 중요 경보(낙상·헬멧 미착용)가 일반 사람 박스 아래에 묻히지 않도록 낮은 우선순위부터 그린다.
+  const ordered = [...list].sort(
+    (a, b) => (detectionStyle(a?.label).priority ?? 1) - (detectionStyle(b?.label).priority ?? 1)
+  );
+  for (const det of ordered) {
     const box = det?.box;
     if (!Array.isArray(box) || box.length !== 4) continue;
     const x = rect.x + box[0] * rect.w;
@@ -160,6 +252,7 @@ export function mountLiveConsole(doc, {
   nodePollMs = 5000,
   previewPollMs = 2000,
   detectionPollMs = 300,
+  zonePollMs = 5000,
   streamTimeoutMs = 12000,
 } = {}) {
   const form = doc.querySelector('[data-live-login]');
@@ -203,6 +296,8 @@ export function mountLiveConsole(doc, {
   let nodeExpiry = null;
   let detectionTimer = null;
   let detectionAbort = null;
+  let zoneTimer = null;
+  let zoneAbort = null;
   let activeAbort = null;
   let modalCameraId = '';
   let suspendedGridGeneration = null;
@@ -227,6 +322,7 @@ export function mountLiveConsole(doc, {
   let gridQuality = readSavedQuality();
   let overlayEnabled = readSavedOverlay();
   let latestDetections = {};
+  let latestZones = {};
 
   // 카메라별 상태(모드, 타이머, blob URL, 프레임 순번)를 분리 관리해 전환·해제 시 누수를 막는다.
   const cardStates = new Map();
@@ -275,6 +371,15 @@ export function mountLiveConsole(doc, {
     clearOverlayCanvas(modalOverlayCanvas);
   }
 
+  function overlaySupported() {
+    return doc.body.dataset.nodeStatus === 'enabled' || doc.body.dataset.standaloneConsole === 'enabled';
+  }
+
+  function zonesForCamera(camId) {
+    const entry = latestZones[camId];
+    return Array.isArray(entry?.zones) ? entry.zones : [];
+  }
+
   function renderAllOverlays() {
     const dpr = doc.defaultView?.devicePixelRatio || 1;
     if (!overlayEnabled || !token) {
@@ -282,19 +387,23 @@ export function mountLiveConsole(doc, {
       return;
     }
     for (const [camId, camState] of cardStates.entries()) {
-      const entry = latestDetections[camId];
-      const active = camState.mode === 'webrtc' && !camState.streamFailed && entry && Number(entry.age_seconds ?? 0) <= 2.5;
-      if (active && suspendedGridGeneration !== generation) {
-        drawDetectionsOnCanvas(camState.overlayCanvas, camState.iframe, entry, dpr);
+      const rawEntry = latestDetections[camId];
+      const freshEntry = rawEntry && Number(rawEntry.age_seconds ?? 0) <= 2.5 ? rawEntry : null;
+      const zones = zonesForCamera(camId);
+      const canDraw = camState.mode === 'webrtc' && !camState.streamFailed && (freshEntry || zones.length > 0);
+      if (canDraw && suspendedGridGeneration !== generation) {
+        drawDetectionsOnCanvas(camState.overlayCanvas, camState.iframe, freshEntry, dpr, zones);
       } else {
         clearOverlayCanvas(camState.overlayCanvas);
       }
     }
     if (modalCameraId && modalOverlayCanvas) {
       const modalState = cardStates.get(modalCameraId);
-      const entry = latestDetections[modalCameraId];
-      if (modalState?.mode === 'webrtc' && entry && Number(entry.age_seconds ?? 0) <= 2.5) {
-        drawDetectionsOnCanvas(modalOverlayCanvas, modalFrame, entry, dpr);
+      const rawEntry = latestDetections[modalCameraId];
+      const freshEntry = rawEntry && Number(rawEntry.age_seconds ?? 0) <= 2.5 ? rawEntry : null;
+      const zones = zonesForCamera(modalCameraId);
+      if (modalState?.mode === 'webrtc' && (freshEntry || zones.length > 0)) {
+        drawDetectionsOnCanvas(modalOverlayCanvas, modalFrame, freshEntry, dpr, zones);
       } else {
         clearOverlayCanvas(modalOverlayCanvas);
       }
@@ -305,7 +414,7 @@ export function mountLiveConsole(doc, {
 
   function syncOverlayControls() {
     if (!overlayToggleBtn) return;
-    const enabled = Boolean(token) && doc.body.dataset.nodeStatus === 'enabled';
+    const enabled = Boolean(token) && overlaySupported();
     overlayToggleBtn.hidden = !enabled;
     overlayToggleBtn.setAttribute('aria-pressed', String(overlayEnabled));
     overlayToggleBtn.textContent = overlayEnabled ? '객체감시 ON' : '객체감시 OFF';
@@ -320,13 +429,20 @@ export function mountLiveConsole(doc, {
     detectionTimer = null;
     detectionAbort?.abort();
     detectionAbort = null;
+    clearTimeout(zoneTimer);
+    zoneTimer = null;
+    zoneAbort?.abort();
+    zoneAbort = null;
     if (!next) {
       latestDetections = {};
       clearAllOverlays();
       return;
     }
-    if (token && overlayToggleBtn && doc.body.dataset.nodeStatus === 'enabled') {
-      pollLiveDetections(generation);
+    if (token && overlayToggleBtn && overlaySupported()) {
+      pollLiveZones(generation);
+      if (doc.body.dataset.nodeStatus === 'enabled') {
+        pollLiveDetections(generation);
+      }
     }
   }
 
@@ -424,14 +540,19 @@ export function mountLiveConsole(doc, {
     clearTimeout(nodeTimer);
     clearTimeout(nodeExpiry);
     clearTimeout(detectionTimer);
+    clearTimeout(zoneTimer);
     detectionAbort?.abort();
+    zoneAbort?.abort();
     activeAbort?.abort();
     nodeTimer = null;
     nodeExpiry = null;
     detectionTimer = null;
     detectionAbort = null;
+    zoneTimer = null;
+    zoneAbort = null;
     activeAbort = null;
     latestDetections = {};
+    latestZones = {};
     clearAllOverlays();
     closeModal();
     setTopStatus(label, label.includes('실패') ? 'bad' : '');
@@ -871,6 +992,41 @@ export function mountLiveConsole(doc, {
     }
   }
 
+  async function pollLiveZones(currentGen) {
+    if (generation !== currentGen || !token || !overlayEnabled || !overlayToggleBtn || !overlaySupported()) {
+      return;
+    }
+    const abort = new AbortController();
+    zoneAbort = abort;
+    try {
+      const resp = await fetcher('/api/v1/live/zones', {
+        signal: abort.signal,
+        cache: 'no-store',
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: {Authorization: `Bearer ${token}`},
+      });
+      if (generation !== currentGen) return;
+      if (resp.status === 401) {
+        stop('인증 실패', '인증에 실패했습니다. 조회 토큰을 다시 입력해야 합니다.');
+        return;
+      }
+      if (resp.ok) {
+        const data = await resp.json();
+        if (generation !== currentGen) return;
+        latestZones = data && typeof data.cameras === 'object' && data.cameras ? data.cameras : {};
+        renderAllOverlays();
+      }
+    } catch {
+      // 구역 조회 실패 시 직전 캐시를 유지하고 다음 주기에 재시도한다.
+    } finally {
+      if (zoneAbort === abort) zoneAbort = null;
+      if (generation === currentGen && token && overlayEnabled && overlayToggleBtn && overlaySupported()) {
+        zoneTimer = setTimeout(() => pollLiveZones(currentGen), zonePollMs);
+      }
+    }
+  }
+
   async function pollLiveDetections(currentGen) {
     if (generation !== currentGen || !token || !overlayEnabled || !overlayToggleBtn || doc.body.dataset.nodeStatus !== 'enabled') {
       return;
@@ -909,7 +1065,7 @@ export function mountLiveConsole(doc, {
     } catch {
       if (generation === currentGen) {
         latestDetections = {};
-        clearAllOverlays();
+        renderAllOverlays();
       }
     } finally {
       if (detectionAbort === abort) detectionAbort = null;
@@ -1028,6 +1184,9 @@ export function mountLiveConsole(doc, {
           pollLiveDetections(currentGen);
         }
       }
+      if (overlayToggleBtn && overlayEnabled && overlaySupported()) {
+        pollLiveZones(currentGen);
+      }
     } catch {
       if (generation === currentGen) {
         stop('조회 실패', '라이브 채널 구성을 불러오지 못했습니다. 서버 설정과 네트워크를 확인하세요.');
@@ -1117,8 +1276,17 @@ export function mountLiveConsole(doc, {
     }
   }
 
+  function refreshZones() {
+    if (!token || !overlayEnabled || !overlayToggleBtn || !overlaySupported()) return;
+    clearTimeout(zoneTimer);
+    zoneTimer = null;
+    zoneAbort?.abort();
+    zoneAbort = null;
+    pollLiveZones(generation);
+  }
+
   renderEmpty('연결 전', '상단 관제 인증에 조회 토큰을 입력하면 4채널 실시간 화면을 불러옵니다.');
-  const api = {connect, stop, updateCameraLocation};
+  const api = {connect, stop, updateCameraLocation, refreshZones};
   if (doc.defaultView) doc.defaultView.__cctvLiveController = api;
   return api;
 }

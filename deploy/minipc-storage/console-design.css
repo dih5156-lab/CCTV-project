@@ -261,7 +261,6 @@ body[data-standalone-console="enabled"] #nav .nav-label { display: none; }
 body[data-standalone-console="enabled"] .topbar .tool-menu,
 body[data-standalone-console="enabled"] .system-diagnostics,
 body[data-standalone-console="enabled"] [data-jump="events"],
-body[data-standalone-console="enabled"] [data-jump="cameras"],
 body[data-standalone-console="enabled"] [data-jump="control"] { display: none; }
 body[data-operator-auto="enabled"] #console-unified-auth details { display: none; }
 

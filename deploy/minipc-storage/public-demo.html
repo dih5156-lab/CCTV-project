@@ -869,6 +869,18 @@
       stroke-width: 3;
       vector-effect: non-scaling-stroke;
     }
+    .zone-poly.mode-danger {
+      fill: rgba(239, 68, 68, 0.2);
+      stroke: #ef4444;
+    }
+    .zone-poly.mode-object_watch {
+      fill: rgba(245, 158, 11, 0.2);
+      stroke: #f59e0b;
+    }
+    .zone-poly.mode-crowd_count {
+      fill: rgba(192, 38, 211, 0.18);
+      stroke: #c026d3;
+    }
     .zone-draft {
       fill: var(--overlay-40);
       stroke: var(--warn);
@@ -2004,39 +2016,40 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
             </div>
           </div>
 <div class="panel">
-            <div class="panel-head"><h2>구역 요약</h2><span class="badge blue">cameras.json</span></div>
+            <div class="panel-head"><h2>구역 요약</h2><span class="badge blue" id="zone-storage-badge">카메라·구역 동기화</span></div>
             <div class="panel-body" id="zone-summary">로딩 중</div>
           </div>
 </div>
 <div class="panel">
             <div class="panel-head">
-              <h2>위험구역 그리기</h2>
+              <h2>위험구역 · 인원수(인파) 구역 그리기</h2>
               <div class="toolbar">
                 <button id="load-zone-editor">불러오기</button>
                 <button id="finish-zone" class="primary">구역 추가</button>
               </div>
             </div>
             <div class="panel-body zone-editor">
-              <div class="form-grid" style="grid-template-columns:1fr 1fr 1fr">
-                <div class="field"><label>카메라</label><select id="zone-camera"></select></div>
-                <div class="field"><label>구역 이름</label><input id="zone-name" value="위험 구역"></div>
-                <div class="field"><label>모드</label><select id="zone-mode"><option value="danger">위험구역</option><option value="object_watch">객체감시</option><option value="crowd_count">인파분석</option></select></div>
+              <div class="form-grid" style="grid-template-columns:repeat(auto-fit, minmax(170px, 1fr))">
+                <div class="field"><label for="zone-camera">카메라</label><select id="zone-camera"></select></div>
+                <div class="field"><label for="zone-name">구역 이름</label><input id="zone-name" value="위험 구역"></div>
+                <div class="field"><label for="zone-mode">모드</label><select id="zone-mode"><option value="danger">위험구역</option><option value="object_watch">객체감시</option><option value="crowd_count">인파분석 (인원수)</option></select></div>
+                <div class="field" id="zone-crowd-threshold-wrap" hidden><label for="zone-crowd-threshold">인원 임계값 (명)</label><input id="zone-crowd-threshold" type="number" min="1" max="500" value="5" inputmode="numeric"></div>
               </div>
               <div class="zone-stage" id="zone-stage">
                 <iframe id="zone-frame" title="구역 편집 WebRTC 화면" allow="autoplay; fullscreen; picture-in-picture"></iframe>
                 <img id="zone-image" alt="zone editor camera preview">
-                <svg role="img" aria-label="위험구역 편집 영역" id="zone-svg" viewbox="0 0 1280 720" preserveaspectratio="none"></svg>
+                <svg role="img" aria-label="위험구역 편집 영역" id="zone-svg" viewbox="0 0 1920 1080" preserveaspectratio="none"></svg>
                 <div class="zone-status" id="zone-status"></div>
               </div>
               <div class="checks">
                 <button id="undo-zone-point">마지막 점 취소</button>
                 <button id="cancel-zone-draft">그리기 취소</button>
                 <button id="save-zones" class="good">전체 저장</button>
-                <span class="muted">영상 위를 클릭해 3개 이상 점을 찍고 `구역 추가` 후 저장하세요.</span>
+                <span class="muted">영상 위를 클릭해 3개 이상 점을 찍고 `구역 추가` 후 저장하세요. 저장 시 미니PC·Jetson 4폴에 자동 반영됩니다.</span>
               </div>
             </div>
           </div>
-<details class="workspace-disclosure"><summary>등록 구역 목록</summary><div class="disclosure-body"><div class="panel">
+<details class="workspace-disclosure" open><summary>등록 구역 목록</summary><div class="disclosure-body"><div class="panel">
             <div class="panel-head"><h2>현재 구역</h2><button id="refresh-zone-list">목록 갱신</button></div>
             <div class="scroll">
               <table>
@@ -2463,7 +2476,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       return $("media-base").value.replace(/\/$/, "");
     }
     function zoneBase() {
-      return $("zone-base").value.replace(/\/$/, "");
+      const raw = ($("zone-base")?.value || "").replace(/\/$/, "");
+      return raw || `${location.origin}/zone-api`;
     }
     function faceBase() {
       return $("face-base").value.replace(/\/$/, "");
@@ -3337,10 +3351,18 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const standaloneEnabled = document.body.dataset.standaloneConsole === "enabled";
       const allowedInArchive = edgeEnabled
         || name === "archive"
-        || (standaloneEnabled && (name === "overview" || name === "settings" || name === "sensors"))
+        || (standaloneEnabled && (name === "overview" || name === "settings" || name === "sensors" || name === "cameras"))
         || (name === "system" && systemEnabled)
         || (name === "live" && liveEnabled);
       if (ARCHIVE_ONLY && !allowedInArchive) return;
+      // 구역 편집 탭을 떠날 때 숨겨진 5번째 WebRTC 디코더가 남지 않도록 편집 프레임을 비운다.
+      if (name !== "cameras") {
+        const zoneFrame = $("zone-frame");
+        if (zoneFrame && (zoneFrame.getAttribute?.("src") || zoneFrame.src)) {
+          try { zoneFrame.src = "about:blank"; } catch {}
+          zoneFrame.removeAttribute?.("src");
+        }
+      }
       document.querySelectorAll(".tab").forEach((el) => el.classList.remove("active"));
       document.querySelectorAll(".nav button").forEach((el) => {
         const active = el.dataset.tab === name;
@@ -3359,8 +3381,11 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       $("page-desc").textContent = pageCopy[name][1];
       rememberNav();
       if (!ARCHIVE_ONLY && name === "live") renderCameraPreview();
-      // 현장 단독 모드에서도 센서 수신 로그 탭 전환 시 미니PC 자체 /api/v1/sensor-readings를 조회한다.
+      // 현장 단독 모드에서도 센서·카메라 구역 탭 전환 시 미니PC 자체 API를 즉시 조회한다.
       if (ARCHIVE_ONLY && standaloneEnabled && name === "sensors" && apiKey()) loadSensorReadings();
+      if (ARCHIVE_ONLY && standaloneEnabled && name === "cameras" && apiKey()) {
+        loadCameras().then(() => loadZoneEditor()).catch(() => {});
+      }
       if (ARCHIVE_ONLY && !edgeEnabled) return;
       if (ARCHIVE_ONLY && edgeEnabled && !apiKey()) return;
       if (name === "overview" && ARCHIVE_ONLY && edgeEnabled) refreshEdgeOverview();
@@ -3406,6 +3431,67 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
     }
 
     async function loadCameras() {
+      const standaloneOnly = ARCHIVE_ONLY
+        && document.body.dataset.standaloneConsole === "enabled"
+        && document.body.dataset.edgeGateway !== "enabled";
+      if (standaloneOnly) {
+        // 현장 단독 모드에서는 .176 Public API 대신 미니PC 자체 카메라·구역 API를 합쳐 표시한다.
+        try {
+          const authHeaders = headers({});
+          const [camRes, zoneRes] = await Promise.all([
+            fetch("/api/v1/live/cameras", { headers: authHeaders, cache: "no-store" }),
+            fetch("/api/v1/live/zones", { headers: authHeaders, cache: "no-store" }),
+          ]);
+          if (camRes.status === 401 || camRes.status === 403 || zoneRes.status === 401 || zoneRes.status === 403) {
+            clearSensitiveViewOnAuthFailure();
+            throw new Error("인증 실패");
+          }
+          if (!camRes.ok) throw new Error("카메라 조회 실패 (HTTP " + camRes.status + ")");
+          const camBody = await camRes.json();
+          const zoneBody = zoneRes.ok ? await zoneRes.json() : { cameras: {}, cluster_synced: false };
+          const zoneMap = (zoneBody && typeof zoneBody.cameras === "object" && zoneBody.cameras) || {};
+          const rawList = Array.isArray(camBody.cameras) ? camBody.cameras : [];
+          state.cameraLoadError = "";
+          state.cameras = rawList.map((cam) => {
+            const camId = String(cam.camera_id || cam.id || "");
+            const zoneEntry = zoneMap[camId];
+            return {
+              id: camId,
+              name: cam.name || camId,
+              location: cam.location || "",
+              url: cam.webrtc_path || "",
+              webrtc_path: cam.webrtc_path || "",
+              stream_available: Boolean(cam.webrtc_path),
+              zones: Array.isArray(zoneEntry?.zones) ? zoneEntry.zones : [],
+            };
+          });
+          const storageBadge = $("zone-storage-badge");
+          if (storageBadge) {
+            storageBadge.textContent = zoneBody.cluster_synced ? "Jetson 클러스터 연동" : "미니PC 로컬 저장";
+            storageBadge.className = zoneBody.cluster_synced ? "badge good" : "badge blue";
+          }
+        } catch (error) {
+          state.cameras = [];
+          state.cameraLoadError = error.message || "연결 실패";
+          fillCameraSelects();
+          $("camera-rows").innerHTML = `<tr><td colspan="5">${emptyState("카메라 목록 조회 실패", "미니PC 관제 인증 또는 연결 상태를 확인하세요.", "bad")}</td></tr>`;
+          renderZoneSummary();
+          showToast("카메라 목록 조회 실패: " + state.cameraLoadError);
+          return { data: [] };
+        }
+        fillCameraSelects();
+        $("camera-rows").innerHTML = state.cameras.length ? state.cameras.map((camera) => `
+          <tr>
+            <td><code>${escapeHtml(camera.id)}</code></td>
+            <td>${escapeHtml(camera.name || "-")}</td>
+            <td><code>${escapeHtml(camera.url || "-")}</code></td>
+            <td>${(camera.zones || []).length}개<br>${badge(camera.stream_available ? "스트림 설정됨" : "스트림 미연결", camera.stream_available ? "good" : "warn")}</td>
+            <td><button type="button" data-select-zone-camera="${escapeHtml(camera.id)}">구역 편집</button></td>
+          </tr>
+        `).join("") : '<tr><td colspan="5" class="muted">등록된 카메라 없음</td></tr>';
+        renderZoneSummary();
+        return { data: state.cameras };
+      }
       let cameraResponse = null;
       try {
         cameraResponse = await request("/api/v1/cameras");
@@ -3672,14 +3758,32 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
     function updateZoneFrameSize() {
       const image = $("zone-image");
       const useWebRtcSize = state.zoneImageMode === "webrtc";
-      const width = useWebRtcSize ? 1280 : (image.naturalWidth || 1280);
-      const height = useWebRtcSize ? 720 : (image.naturalHeight || 720);
+      // Jetson DeepStream streammux 해상도(1920x1080)와 편집 좌표계를 일치시킨다.
+      const width = useWebRtcSize ? 1920 : (image.naturalWidth || 1920);
+      const height = useWebRtcSize ? 1080 : (image.naturalHeight || 1080);
       state.zoneEditor.frameWidth = width;
       state.zoneEditor.frameHeight = height;
       $("zone-svg").setAttribute("viewBox", `0 0 ${width} ${height}`);
     }
     function handleZoneImageLoaded() {
       $("zone-stage").classList.remove("loading", "error");
+      if (state.zoneImageMode === "webrtc") {
+        // 동일 출처 WebRTC 영상의 여백을 제거해 SVG 다각형 좌표가 화면과 정확히 일치하게 맞춘다.
+        try {
+          const fdoc = $("zone-frame").contentDocument;
+          const video = fdoc?.querySelector?.("video");
+          if (video?.style) {
+            video.style.width = "100%";
+            video.style.height = "100%";
+            video.style.objectFit = "fill";
+            video.style.background = "#000";
+          }
+          if (fdoc?.body?.style) {
+            fdoc.body.style.margin = "0";
+            fdoc.body.style.background = "#000";
+          }
+        } catch {}
+      }
       $("zone-status").textContent = state.zoneImageMode === "webrtc"
         ? "라이브와 같은 WebRTC/H.264 화면입니다. 점 3개 이상 선택 후 구역 추가를 누르세요."
         : state.zoneImageFallbackUsed
@@ -3700,34 +3804,64 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       if (mode === "crowd_count") return "bad";
       return "blue";
     }
+    function syncZoneModeFields() {
+      const wrap = $("zone-crowd-threshold-wrap");
+      if (wrap) wrap.hidden = $("zone-mode")?.value !== "crowd_count";
+    }
+    function displayZonePolygon(zone) {
+      const pts = Array.isArray(zone?.polygon) ? zone.polygon : [];
+      const targetW = state.zoneEditor.frameWidth || 1920;
+      const targetH = state.zoneEditor.frameHeight || 1080;
+      const srcW = Number(zone?.frame_width || 0);
+      const srcH = Number(zone?.frame_height || 0);
+      if (srcW > 0 && srcH > 0 && (srcW !== targetW || srcH !== targetH)) {
+        const sx = targetW / srcW;
+        const sy = targetH / srcH;
+        return pts.map((pt) => [Math.round(Number(pt[0] || 0) * sx), Math.round(Number(pt[1] || 0) * sy)]);
+      }
+      return pts;
+    }
     function polygonPoints(points) {
       return (points || []).map((point) => `${Number(point[0] || 0)},${Number(point[1] || 0)}`).join(" ");
     }
     function renderZoneEditor() {
       updateZoneFrameSize();
+      syncZoneModeFields();
       const zones = state.zoneEditor.zones || [];
       const draft = state.zoneEditor.draft || [];
       $("zone-svg").innerHTML = [
-        ...zones.map((zone) => `
-          <polygon class="zone-poly" points="${polygonPoints(zone.polygon)}"></polygon>
-          ${(zone.polygon || []).map((point) => `<circle class="zone-point" cx="${point[0]}" cy="${point[1]}" r="5"></circle>`).join("")}
-          <text class="zone-label" x="${Number(zone.polygon?.[0]?.[0] || 8)}" y="${Math.max(18, Number(zone.polygon?.[0]?.[1] || 26) - 8)}">${escapeHtml(zone.name || zone.id)}</text>
-        `),
+        ...zones.map((zone) => {
+          const pts = displayZonePolygon(zone);
+          const modeClass = `mode-${escapeHtml(zone.mode || "danger")}`;
+          const label = zone.mode === "crowd_count"
+            ? `${zone.name || zone.id} (${Number(zone.count_threshold || 5)}명)`
+            : (zone.name || zone.id);
+          return `
+            <polygon class="zone-poly ${modeClass}" points="${polygonPoints(pts)}"></polygon>
+            ${pts.map((point) => `<circle class="zone-point" cx="${point[0]}" cy="${point[1]}" r="6"></circle>`).join("")}
+            <text class="zone-label" x="${Number(pts?.[0]?.[0] || 12)}" y="${Math.max(24, Number(pts?.[0]?.[1] || 32) - 10)}">${escapeHtml(label)}</text>
+          `;
+        }),
         draft.length ? `
           <polyline class="zone-draft" fill="none" points="${polygonPoints(draft)}"></polyline>
           ${draft.length >= 3 ? `<polygon class="zone-draft" points="${polygonPoints(draft)}"></polygon>` : ""}
-          ${draft.map((point) => `<circle class="zone-point" cx="${point[0]}" cy="${point[1]}" r="5"></circle>`).join("")}
+          ${draft.map((point) => `<circle class="zone-point" cx="${point[0]}" cy="${point[1]}" r="6"></circle>`).join("")}
         ` : "",
       ].join("");
-      $("zone-rows").innerHTML = zones.length ? zones.map((zone) => `
-        <tr>
-          <td><code>${escapeHtml(zone.id)}</code></td>
-          <td>${escapeHtml(zone.name || "-")}</td>
-          <td>${badge(zoneModeLabel(zone.mode), zoneModeTone(zone.mode))}</td>
-          <td>${(zone.polygon || []).length}점</td>
-          <td><button class="warn" type="button" data-delete-zone="${escapeHtml(zone.id)}">삭제</button></td>
-        </tr>
-      `).join("") : '<tr><td colspan="5" class="muted">등록 구역 없음</td></tr>';
+      $("zone-rows").innerHTML = zones.length ? zones.map((zone) => {
+        const modeText = zone.mode === "crowd_count"
+          ? `인파분석 (기준 ${Number(zone.count_threshold || 5)}명)`
+          : zoneModeLabel(zone.mode);
+        return `
+          <tr>
+            <td><code>${escapeHtml(zone.id)}</code></td>
+            <td>${escapeHtml(zone.name || "-")}</td>
+            <td>${badge(modeText, zoneModeTone(zone.mode))}</td>
+            <td>${(zone.polygon || []).length}점</td>
+            <td><button class="warn" type="button" data-delete-zone="${escapeHtml(zone.id)}">삭제</button></td>
+          </tr>
+        `;
+      }).join("") : '<tr><td colspan="5" class="muted">등록 구역 없음</td></tr>';
     }
     function zoneSvgPoint(event) {
       updateZoneFrameSize();
@@ -3761,13 +3895,16 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         type: "polygon",
         polygon: draft.map((point) => [point[0], point[1]]),
         mode,
+        frame_width: state.zoneEditor.frameWidth || 1920,
+        frame_height: state.zoneEditor.frameHeight || 1080,
       };
       if (mode === "object_watch") {
         zone.watch_classes = ["person"];
         zone.alert_cooldown = 30.0;
       } else if (mode === "crowd_count") {
+        const parsedThr = Number.parseInt($("zone-crowd-threshold")?.value || "5", 10);
         zone.count_classes = ["person"];
-        zone.count_threshold = 5;
+        zone.count_threshold = Number.isFinite(parsedThr) ? Math.max(1, Math.min(500, parsedThr)) : 5;
         zone.alert_cooldown = 30.0;
       }
       state.zoneEditor.zones.push(zone);
@@ -3795,17 +3932,33 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         showToast("카메라를 선택하세요.");
         return;
       }
-      await zoneRequest(`/cameras/${encodeURIComponent(cameraId)}/zones`, {
+      const resp = await zoneRequest(`/cameras/${encodeURIComponent(cameraId)}/zones`, {
         method: "POST",
         body: JSON.stringify({ zones: state.zoneEditor.zones }),
       });
-      showToast("위험구역 저장 완료");
+      const standaloneOnly = ARCHIVE_ONLY
+        && document.body.dataset.standaloneConsole === "enabled"
+        && document.body.dataset.edgeGateway !== "enabled";
+      if (standaloneOnly) {
+        showToast(
+          resp?.cluster_synced
+            ? "구역 저장 완료 · Jetson 클러스터에 즉시 반영했습니다."
+            : "미니PC 로컬 저장 완료 (Jetson 연결 시 자동 반영됩니다.)"
+        );
+      } else {
+        showToast("위험구역 저장 완료");
+      }
+      window.__cctvLiveController?.refreshZones?.();
       await Promise.allSettled([loadCameras(), loadZoneEditor()]);
     }
     function modalCamera() {
       return state.cameras.find((camera) => String(camera.id) === String(state.selectedModalCameraId));
     }
     function cameraWebRtcUrl(cameraId) {
+      const cam = state.cameras.find((item) => String(item.id) === String(cameraId));
+      if (cam?.webrtc_path) {
+        return cam.webrtc_path.startsWith("http") ? cam.webrtc_path : `${location.origin}${cam.webrtc_path}`;
+      }
       return `${location.origin}/webrtc/${encodeURIComponent(cameraId)}/`;
     }
     function openCameraModal(cameraId, trigger = document.activeElement) {
@@ -5096,6 +5249,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       $("cancel-zone-draft").addEventListener("click", cancelZoneDraft);
       $("save-zones").addEventListener("click", (event) => runAction(event.currentTarget, "저장 중", saveZones));
       $("zone-camera").addEventListener("change", loadZoneEditor);
+      $("zone-mode").addEventListener("change", syncZoneModeFields);
+      syncZoneModeFields();
       $("zone-image").addEventListener("load", handleZoneImageLoaded);
       $("zone-image").addEventListener("error", handleZoneImageError);
       $("zone-frame").addEventListener("load", handleZoneImageLoaded);
@@ -5168,7 +5323,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
           return;
         }
         const allowed = edgeEnabled
-          || (standaloneEnabled && (button.dataset.tab === "overview" || button.dataset.tab === "settings" || button.dataset.tab === "sensors"))
+          || (standaloneEnabled && (button.dataset.tab === "overview" || button.dataset.tab === "settings" || button.dataset.tab === "sensors" || button.dataset.tab === "cameras"))
           || button.dataset.tab === "archive"
           || (button.dataset.tab === "system" && systemEnabled)
           || (button.dataset.tab === "live" && liveEnabled);
@@ -5176,8 +5331,11 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         if (button.disabled) button.title = "미니PC 연결 준비 중";
         else button.addEventListener("click", () => switchTab(button.dataset.tab));
       });
-      // 현장 단독 모드에서도 센서 수신 로그 조회·시연 전송 버튼과 필터 엔터 키를 직접 연결한다.
+      // 현장 단독 모드에서도 센서·카메라 구역 편집 버튼과 빠른 이동([data-jump])을 직접 연결한다.
       if (standaloneEnabled && !edgeEnabled) {
+        document.querySelectorAll("[data-jump]").forEach((button) => {
+          button.addEventListener("click", () => switchTab(button.dataset.jump));
+        });
         $("refresh-sensors").addEventListener("click", (event) => runAction(event.currentTarget, "조회 중", loadSensorReadings));
         $("send-demo-sensor").addEventListener("click", (event) => runAction(event.currentTarget, "전송 중", sendDemoSensor));
         ["sensor-device", "sensor-table"].forEach((id) => {
@@ -5189,6 +5347,37 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
           });
         });
         $("sensor-limit").addEventListener("change", () => { if (apiKey()) loadSensorReadings(); });
+        $("refresh-cameras").addEventListener("click", (event) => runAction(event.currentTarget, "갱신 중", loadCameras));
+        $("load-zone-editor").addEventListener("click", (event) => runAction(event.currentTarget, "불러오는 중", loadZoneEditor));
+        $("refresh-zone-list").addEventListener("click", (event) => runAction(event.currentTarget, "갱신 중", loadZoneEditor));
+        $("finish-zone").addEventListener("click", finishZoneDraft);
+        $("undo-zone-point").addEventListener("click", undoZonePoint);
+        $("cancel-zone-draft").addEventListener("click", cancelZoneDraft);
+        $("save-zones").addEventListener("click", (event) => runAction(event.currentTarget, "저장 중", saveZones));
+        $("zone-camera").addEventListener("change", loadZoneEditor);
+        $("zone-mode").addEventListener("change", syncZoneModeFields);
+        syncZoneModeFields();
+        $("zone-image").addEventListener("load", handleZoneImageLoaded);
+        $("zone-image").addEventListener("error", handleZoneImageError);
+        $("zone-frame").addEventListener("load", handleZoneImageLoaded);
+        $("zone-svg").addEventListener("click", (event) => {
+          state.zoneEditor.draft.push(zoneSvgPoint(event));
+          renderZoneEditor();
+        });
+        $("tab-cameras").addEventListener("click", (event) => {
+          const deleteZoneButton = event.target.closest("[data-delete-zone]");
+          if (deleteZoneButton) {
+            event.preventDefault();
+            deleteZoneLocal(deleteZoneButton.dataset.deleteZone);
+            return;
+          }
+          const selectZoneCameraButton = event.target.closest("[data-select-zone-camera]");
+          if (selectZoneCameraButton) {
+            event.preventDefault();
+            $("zone-camera").value = selectZoneCameraButton.dataset.selectZoneCamera;
+            loadZoneEditor();
+          }
+        });
       }
       $("live-jump-archive").addEventListener("click", () => switchTab("archive"));
       // 전체 관제 또는 현장 단독 관제는 개요로 시작하고 보관 전용의 기존 접근 제한은 유지한다.
@@ -5208,6 +5397,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       bindEvents: bindOperationalConsoleEvents,
       refreshOverview: refreshEdgeOverview,
       loadSensorReadings,
+      loadCameras,
+      loadZoneEditor,
       renderCameraInflows,
       switchTab,
       clearAuthViews: clearSensitiveViewOnAuthFailure,
