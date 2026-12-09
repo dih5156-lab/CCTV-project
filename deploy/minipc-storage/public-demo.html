@@ -1914,7 +1914,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
                 <div class="field"><label>Y 기울기</label><input id="demo-sensor-angle-y" value="0.8" inputmode="decimal"></div>
                 <div class="field"><label>이벤트 코드</label><input id="demo-sensor-code" value="0" inputmode="numeric"></div>
               </div>
-              <p class="muted">전송하면 Public API가 내부 `/api/sensor-readings`로 중계하고, 수신 로그에 표시합니다.</p>
+              <p class="muted">전송하면 미니PC 단독 `/api/v1/sensor-readings`(또는 연동된 Public API)로 기록되고 수신 로그에 표시됩니다.</p>
             </div>
           </div>
 </div></details>
@@ -3337,7 +3337,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const standaloneEnabled = document.body.dataset.standaloneConsole === "enabled";
       const allowedInArchive = edgeEnabled
         || name === "archive"
-        || (standaloneEnabled && (name === "overview" || name === "settings"))
+        || (standaloneEnabled && (name === "overview" || name === "settings" || name === "sensors"))
         || (name === "system" && systemEnabled)
         || (name === "live" && liveEnabled);
       if (ARCHIVE_ONLY && !allowedInArchive) return;
@@ -3359,6 +3359,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       $("page-desc").textContent = pageCopy[name][1];
       rememberNav();
       if (!ARCHIVE_ONLY && name === "live") renderCameraPreview();
+      // 현장 단독 모드에서도 센서 수신 로그 탭 전환 시 미니PC 자체 /api/v1/sensor-readings를 조회한다.
+      if (ARCHIVE_ONLY && standaloneEnabled && name === "sensors" && apiKey()) loadSensorReadings();
       if (ARCHIVE_ONLY && !edgeEnabled) return;
       if (ARCHIVE_ONLY && edgeEnabled && !apiKey()) return;
       if (name === "overview" && ARCHIVE_ONLY && edgeEnabled) refreshEdgeOverview();
@@ -4244,16 +4246,16 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         state.sensorReadings = body.items || [];
         $("stat-sensors").textContent = String(body.total ?? state.sensorReadings.length);
         renderSensorRows(state.sensorReadings);
-        updateOpsSummary();
+        if (!ARCHIVE_ONLY || document.body.dataset.edgeGateway === "enabled") updateOpsSummary();
       } catch (error) {
         if (error?.status === 401 || error?.status === 403) {
           showToast(error.message);
           return;
         }
         state.sensorReadings = [];
-        $("sensor-rows").innerHTML = `<tr><td colspan="6">${emptyState("센서 로그 조회 실패", "Public API 연결 상태를 확인하세요.", "bad")}</td></tr>`;
+        $("sensor-rows").innerHTML = `<tr><td colspan="6">${emptyState("센서 로그 조회 실패", "미니PC 센서 API 연결 상태를 확인하세요.", "bad")}</td></tr>`;
         $("stat-sensors").textContent = "-";
-        updateOpsSummary();
+        if (!ARCHIVE_ONLY || document.body.dataset.edgeGateway === "enabled") updateOpsSummary();
         showToast("TLV 로그 조회 실패: " + error.message);
       }
     }
@@ -4268,12 +4270,17 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
           <td>${sensorValueSummary(item.data || {})}${item.reason ? `<br><span class="muted">${escapeHtml(item.reason)}</span>` : ""}</td>
           <td>${sensorStatusBadge(item)}</td>
         </tr>
-      `).join("") : '<tr><td colspan="6" class="muted">TLV 수신 로그 없음 (웹 화면은 PostgreSQL 원본이 아닌 sensor_readings.jsonl 미러를 조회합니다)</td></tr>';
+      `).join("") : '<tr><td colspan="6" class="muted">수신된 센서 로그가 없습니다. MQTT 브리지 또는 아래 시연 입력으로 전송하면 즉시 표시됩니다.</td></tr>';
     }
     function sensorValueSummary(data) {
       const source = data && typeof data === "object" && !Array.isArray(data) ? data : {};
-      const preferred = ["temperature", "angle_x", "angle_y", "event_code", "humidity", "battery"];
-      const formatPart = (key, value) => `${escapeHtml(key)}=${escapeHtml(value)}`;
+      const preferred = [
+        "temperature", "temperature_c", "humidity", "humidity_pct",
+        "angle_x", "angle_x_deg", "angle_y", "angle_y_deg",
+        "fire_alarm", "event_code", "battery", "battery_level_pct",
+      ];
+      const formatVal = (value) => (typeof value === "number" && !Number.isInteger(value) ? value.toFixed(2) : value);
+      const formatPart = (key, value) => `${escapeHtml(key)}=${escapeHtml(formatVal(value))}`;
       const parts = preferred
         .filter((key) => source[key] !== undefined && source[key] !== null && source[key] !== "")
         .map((key) => formatPart(key, source[key]));
@@ -4312,7 +4319,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const result = body.data || {};
       showToast(result.status === "alert" ? `TLV 위험 이벤트 전송 완료: ${eventLabel(result.event_type)}` : "TLV 데모 로그 전송 완료");
       await loadSensorReadings();
-      await loadActionEvents();
+      if (!ARCHIVE_ONLY || document.body.dataset.edgeGateway === "enabled") await loadActionEvents();
     }
     async function loadAppearanceStatus() {
       const body = await request("/api/v1/appearances/status");
@@ -5161,7 +5168,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
           return;
         }
         const allowed = edgeEnabled
-          || (standaloneEnabled && (button.dataset.tab === "overview" || button.dataset.tab === "settings"))
+          || (standaloneEnabled && (button.dataset.tab === "overview" || button.dataset.tab === "settings" || button.dataset.tab === "sensors"))
           || button.dataset.tab === "archive"
           || (button.dataset.tab === "system" && systemEnabled)
           || (button.dataset.tab === "live" && liveEnabled);
@@ -5169,6 +5176,20 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         if (button.disabled) button.title = "미니PC 연결 준비 중";
         else button.addEventListener("click", () => switchTab(button.dataset.tab));
       });
+      // 현장 단독 모드에서도 센서 수신 로그 조회·시연 전송 버튼과 필터 엔터 키를 직접 연결한다.
+      if (standaloneEnabled && !edgeEnabled) {
+        $("refresh-sensors").addEventListener("click", (event) => runAction(event.currentTarget, "조회 중", loadSensorReadings));
+        $("send-demo-sensor").addEventListener("click", (event) => runAction(event.currentTarget, "전송 중", sendDemoSensor));
+        ["sensor-device", "sensor-table"].forEach((id) => {
+          $(id).addEventListener("keydown", (event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              loadSensorReadings();
+            }
+          });
+        });
+        $("sensor-limit").addEventListener("change", () => { if (apiKey()) loadSensorReadings(); });
+      }
       $("live-jump-archive").addEventListener("click", () => switchTab("archive"));
       // 전체 관제 또는 현장 단독 관제는 개요로 시작하고 보관 전용의 기존 접근 제한은 유지한다.
       switchTab(edgeEnabled || standaloneEnabled ? "overview" : "archive");
@@ -5186,6 +5207,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       initializeUrls: initializeServiceUrls,
       bindEvents: bindOperationalConsoleEvents,
       refreshOverview: refreshEdgeOverview,
+      loadSensorReadings,
       renderCameraInflows,
       switchTab,
       clearAuthViews: clearSensitiveViewOnAuthFailure,

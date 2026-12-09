@@ -1,5 +1,13 @@
 # 개발 진행 기록
 
+## 2026-12-09 · 브랜치 구분 확정(`v2026.12.09-fps6`) 및 `fps7` 미니PC 단독 센서 수신·TLV 파서 재활용·MQTT 브리지 완료
+
+- 출고 배포선과 구형 작업선을 비파괴로 분리·고정했다. `codex/ng-live-recovery-20261204`의 `fps6` 확정본 52파일을 커밋(`d4dd558d`)하고 **배포 브랜치 `codex/release-four-pole-20261209`** · 태그 **`v2026.12.09-fps6`** 를 생성했으며, 구형 기준선은 **`legacy/pre-20261209-main`** (`origin/main`)·**`legacy/260907-260911-base`** (`74d68737`)로 표식하고 원본 작업 폴더 미커밋 192건을 그대로 보존했다.
+- 배포 브랜치에서 전용 worktree(`.worktrees/minipc-sensor-mqtt-20261209`, 브랜치 `codex/minipc-sensor-mqtt-20261209`)를 분기해 미니PC 단독 센서 수신을 구현했다. 기존 `parser-python/tlv/`(v0/v1 LwM2M TLV 디코더 4파일)를 바이트 동일 재활용하고(`deploy/minipc-storage/tlv/`), 표준 라이브러리 전용 로컬 저장·분류·조회 모듈(`sensor_readings.py`), `archive_api.py` `GET/POST /api/v1/sensor-readings`, 무의존 MQTT v3.1.1 구독 브리지(`sensor_mqtt_bridge.py` + `cctv-minipc-sensor-mqtt.service` + `sensor-mqtt.env.example`), 단독 모드 `센서 수신 로그` 탭(`public-demo.html`, `edge-console.mjs`)을 추가했다.
+- `ruff`, Python 회귀 76건(신규 `test_minipc_sensor_readings.py` — `tlv/` 바이트 일치·JSON/Raw Base64 TLV 파싱·필터·로컬 모의 MQTT v3.1.1 QoS1 PUBACK E2E·번들 검증 포함), JS 회귀 24건을 통과했다.
+- `build_field_release.py --fps7-candidate`로 검증된 Jetson `fps5` 아카이브(`64bc2fd88710cf6b21b56fa35c9002c04e3a0d3712d14e24bf3dc72663d4642e`)를 바이트 그대로 유지한 채 미니PC 웹(`four-pole-web-20261209-fps7`, 39파일, `578da1dce3e6d6d223e5ed2545bd91c0eb3c3ea3b5add6ff8712b5b558cdaef9`)만 갱신한 `dist/poc-release-20261209-fps7-candidate`를 독립 2회 빌드해 `SHA256SUMS.txt` `6ab1af8840e23a6958e961f8d81f1e73d1c592bcd2a74a78b7b4fa8325cbd54f` 일치를 확인했다.
+- 시험 미니PC `.136`에 `four-pole-web-20261209-fps7`와 `cctv-minipc-sensor-mqtt.service`를 적용하고 실물 Firefox에서 6개 단독 탭(`개요·라이브·보관 사건·센서 수신 로그·시스템·설정`) 노출, Raw Base64 TLV(`t34954` 온도 21°C·습도 80%) 자동 파싱 및 UI 시연 입력 저장·표시를 스크린샷까지 확인했다. [fps7 해시](../../../../tmp_test_dirs/fps-release-20261209-JsiBFlSE/fps7-id.json)
+
 ## 2026-12-09 · `fps6` 단독 관제 CSS 보정·랩 Jetson C/A 실운영 승격·실시간 AI 박스 시각 검증 완료
 
 - 시험 미니PC `.136` 단독 모드 전환 직후 확인된 웹 레이아웃 깨짐의 원인이 `deploy/minipc-storage/public-demo.html` 내 `[data-edge-gateway="enabled"]` 전용 CSS 5건(`#tab-overview`·`#tab-settings` 숨김, `#tab-live .monitoring-layout` 1열 밀림, `[data-live-login]`·`[data-node-login]` 중복 노출, 사이드바 활성 메뉴 `order: -1` 상단 점프)에서 `[data-standalone-console="enabled"]`가 누락된 것임을 확인·수정했다. 구버전 제어기 혼합 시 `live-console.mjs` `/api/v1/live/detections` 폴링 3초 백오프와 회귀 테스트(`test_standalone_console_css_rules_match_unified_layout`)를 추가해 `ruff`, Python 72건, JS 24건 통과를 확인했다.

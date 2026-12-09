@@ -1,0 +1,19 @@
+[Unit]
+Description=CCTV MiniPC Standalone Sensor MQTT Bridge (sensor_mqtt_bridge.py)
+After=network.target cctv-minipc-console.service
+ConditionPathExists=%h/CCTV-Console-Secrets/sensor-mqtt.env
+ConditionPathExists=!%h/CCTV-Console-Secrets/CONSOLE_PAUSED
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B %h/CCTV-Console-UI/sensor_mqtt_bridge.py --env-file %h/CCTV-Console-Secrets/sensor-mqtt.env
+WorkingDirectory=%h/CCTV-Console-UI
+Restart=on-failure
+RestartSec=3
+UMask=0077
+TimeoutStopSec=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
+

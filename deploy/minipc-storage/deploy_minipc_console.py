@@ -50,7 +50,17 @@ RELEASE_FILES = (
     "CONSOLE_README.ko.md",
 )
 DESIGN_FILES = ("console-design.css", "fonts/PretendardVariable.woff2", "fonts/OFL.txt")
-RELEASE_FILES += DESIGN_FILES
+SENSOR_FILES = (
+    "sensor_readings.py",
+    "sensor_mqtt_bridge.py",
+    "cctv-minipc-sensor-mqtt.service",
+    "sensor-mqtt.env.example",
+    "tlv/__init__.py",
+    "tlv/parser.py",
+    "tlv/transformer_v0.py",
+    "tlv/transformer_v1.py",
+)
+RELEASE_FILES += DESIGN_FILES + SENSOR_FILES
 
 
 def sha256_file(path: Path) -> str:
@@ -104,9 +114,12 @@ def _safe_extract_verified(bundle_path: Path, staging_dir: Path) -> dict[str, ob
     # 경로 이탈(tar slip)과 손상된 파일을 막기 위해 일반 파일만 추출 후 SHA-256을 대조한다.
     with tarfile.open(bundle_path, "r:gz") as tar:
         names = tar.getnames()
-        # 구버전과 새 버전 모두 정확한 목록만 허용한다. 글꼴 때문에 임의 하위 경로를 열지 않는다.
-        files = RELEASE_FILES if set(names).intersection(DESIGN_FILES) else tuple(
-            name for name in RELEASE_FILES if name not in DESIGN_FILES)
+        # 구버전과 새 버전 모두 정확한 목록만 허용한다. 글꼴·센서 모듈 때문에 임의 하위 경로를 열지 않는다.
+        files = RELEASE_FILES
+        if not set(names).intersection(DESIGN_FILES):
+            files = tuple(name for name in files if name not in DESIGN_FILES)
+        if not set(names).intersection(SENSOR_FILES):
+            files = tuple(name for name in files if name not in SENSOR_FILES)
         # 이전 정식 릴리스에는 회사 CI가 없다.
         if "sawwave-ci.png" not in names:
             files = tuple(name for name in files if name != "sawwave-ci.png")

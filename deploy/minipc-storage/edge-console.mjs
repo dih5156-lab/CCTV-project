@@ -1755,7 +1755,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         "good",
         edgeEnabled
           ? "통합 연결됨 · 4채널 라이브 · 보관함 · 시스템 · 운영 탭 자동 등록 완료"
-          : "현장 단독 연결됨 · 개요 · 라이브 · 보관함 · 시스템 · 설정 자동 등록 완료"
+          : "현장 단독 연결됨 · 개요 · 라이브 · 보관함 · 센서 · 시스템 · 설정 자동 등록 완료"
       );
 
       if (doc.body.dataset.liveStreams === "enabled") connectLiveModule(token);
@@ -1784,6 +1784,9 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
         hooks.switchTab(activeNav.dataset.tab);
       }
 
+      if (!edgeEnabled && doc.getElementById("tab-sensors")?.classList?.contains("active")) {
+        hooks.loadSensorReadings?.();
+      }
       if (refreshTimer) clearInterval(refreshTimer);
       refreshTimer = setInterval(() => {
         if (!activeToken) return;
@@ -1798,7 +1801,11 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       // 미니PC WAL 색인 기반 경량 요약 API를 5초 간격으로 확인해 신규 낙상·안전모 미착용을 즉시 경보한다.
       if (alertPollTimer) clearInterval(alertPollTimer);
       alertPollTimer = setInterval(() => {
-        if (activeToken) loadArchiveSummary({ checkAlerts: true });
+        if (!activeToken) return;
+        loadArchiveSummary({ checkAlerts: true });
+        if (!edgeEnabled && doc.getElementById("tab-sensors")?.classList?.contains("active")) {
+          hooks.loadSensorReadings?.();
+        }
       }, 5000);
     } catch {
       setStatus("bad", "네트워크 오류 — 미니PC 서버 연결을 확인하세요");

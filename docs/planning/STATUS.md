@@ -1,5 +1,9 @@
 # 기존 성과·실행 기준선·이슈 현황
 
+## 2026-12-09 `fps7` 최종 출고 후보 확정 (단독 센서 수신·TLV 파서 재활용·무의존 MQTT 브리지 포함, 새 USB 기록 대기)
+
+최종 출고 후보는 `dist/poc-release-20261209-fps7-candidate`(`SHA256SUMS.txt` `6ab1af8840e23a6958e961f8d81f1e73d1c592bcd2a74a78b7b4fa8325cbd54f`, 브랜치 `codex/release-four-pole-20261209` · 태그 `v2026.12.09-fps7`)다. Jetson 패키지는 96/96(최저 9.90 FPS)·582/582건 1회 저장이 검증된 `fps5`(`64bc2fd88710`) 바이트 그대로 유지하며, 미니PC 콘솔(`four-pole-web-20261209-fps7`, `578da1dce3e6`, 39파일)에 현장 단독 모드 `센서 수신 로그` 탭, 로컬 `GET/POST /api/v1/sensor-readings`, `parser-python/tlv` 바이트 동일 재활용 디코더, 무의존 MQTT v3.1.1 브리지(`sensor_mqtt_bridge.py` + `cctv-minipc-sensor-mqtt.service`)를 내장했다. 시험 미니PC `.136` 실물 Firefox에서 Raw Base64 TLV(`t34954`)와 시연 입력 표시를 확인했으며, 백엔드 담당자 Docker 수신 시 `~/CCTV-Console-Secrets/sensor-mqtt.env` 1파일만 채워 즉시 구독 연동할 수 있다. 새 물리 USB 연결 시 복사·재읽기 SHA-256 검증만 남았다. [fps7 해시](../../../../tmp_test_dirs/fps-release-20261209-JsiBFlSE/fps7-id.json)
+
 ## 2026-12-09 `fps6` 최종 출고 후보 확정 (단독 웹 CSS 보정·랩 C/A 승격·실물 5탭/AI 박스 확인, 새 USB 기록 대기)
 
 최종 출고 후보는 `dist/poc-release-20261209-fps6-candidate`(`SHA256SUMS.txt` `7b4ba06becb8d89648303ea1e51eae1d59c27fff96f1119ae066119e37b3306b`)다. Jetson 패키지는 96/96(최저 9.90 FPS)·582/582건 1회 저장이 검증된 `fps5`(`64bc2fd88710`) 바이트 그대로 유지하며, 미니PC 콘솔(`four-pole-web-20261209-fps6`, `8e2be0768a13`)에 현장 단독 모드 CSS 보정 5건(개요·설정 공백 해소, 라이브 경고 기록 2열 배치, 중복 로그인 바 숨김, 사이드바 활성 메뉴 고정)과 구버전 제어기 3초 백오프를 반영했다. 랩 Jetson C·A 실운영 `fps5` 승격(`DS_ROTATE_180_CAMERAS=""`, prune 타이머 활성, `camera_100` A 자동 복귀)과 미니PC `.136` Firefox 5개 탭·실시간 1080p AI 탐지 박스 오버레이 실물 검수를 마쳤다. 새 물리 USB 연결 시 복사·재읽기 SHA-256 검증만 남았다. [fps6 해시](../../../../tmp_test_dirs/fps-release-20261209-JsiBFlSE/fps6-id.json)

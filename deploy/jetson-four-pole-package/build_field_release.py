@@ -19,6 +19,7 @@ MINI = "minipc-four-pole-poc-20261209-field"
 WEB = "four-pole-web-20261209-field"
 WEB_FPS5 = "four-pole-web-20261209-fps5"
 WEB_FPS6 = "four-pole-web-20261209-fps6"
+WEB_FPS7 = "four-pole-web-20261209-fps7"
 DEPLOY = Path(__file__).resolve().parents[1]
 BOOTFIX_SHA = "353343efa813347b2c4545f91d121f42058748e7a0d1abc208d60faf060941c2"
 FPS_PACKAGE = NEW + "-fps1"
@@ -27,6 +28,7 @@ FPS2_SHA = "b27686b04fbe63fe49589d163a8e391adad3d5774aeb59602db35d64c3064f5a"
 FPS3_SHA = "8908863c5677b4916d85f3be28b25fef78cc34221750a0d5e046bcccb573a5bb"
 FPS4_SHA = "661602f9467d4951e9ea7552c3456db059f7f7fc4ffc8e83087ea7faba501de2"
 FPS5_SHA = "4b4326e54623e0b6da14dd57905e6e25582d43be0a0930169d5ee40b478e1889"
+FPS6_SHA = "7b4ba06becb8d89648303ea1e51eae1d59c27fff96f1119ae066119e37b3306b"
 
 
 def sha(path):
@@ -106,9 +108,19 @@ def refresh_minipc(
     source = work / "console-source"
     rc2.extract(kit / "console.tar.gz", source)
     for filename in files:
-        shutil.copyfile(rc2.PRODUCT / filename, source / filename)
+        dst = source / filename
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(rc2.PRODUCT / filename, dst)
+    if "deploy_minipc_console.py" in files:
+        shutil.copyfile(rc2.PRODUCT / "deploy_minipc_console.py", kit / "deploy_minipc_console.py")
     with tarfile.open(kit / "console.tar.gz") as tar:
         rows = [(item.name, format(item.mode, "o"), 1796774400) for item in tar]
+    existing_names = {name for name, _, _ in rows}
+    additions = [(name, "644", 1796774400) for name in sorted(files) if name not in existing_names]
+    if additions:
+        meta_rows = [row for row in rows if row[0] in {"SHA256SUMS", "release-manifest.json"}]
+        body_rows = [row for row in rows if row[0] not in {"SHA256SUMS", "release-manifest.json"}]
+        rows = body_rows + additions + meta_rows
     rc2.build_console(work, source, kit, rows, release, 1796774400)
     shutil.copyfile(rc2.PRODUCT / "setup_poc_minipc.py", package / "setup_poc_minipc.py")
     prepare_text = (rc2.PRODUCT / "prepare_field.py").read_text(encoding="utf-8")
@@ -749,6 +761,55 @@ def build_minipc_ui_fix(base, output):
     return sha(output / manifest)
 
 
+def build_minipc_sensor_bundle(base, output):
+    """검증된 fps5 Jetson 바이트는 그대로 유지하고 미니PC 단독 센서 수신·TLV 파서·MQTT 브리지를 추가한다."""
+    manifest = "SHA256SUMS.txt"
+    check_input(base, output, FPS6_SHA)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        scratch = Path(tmp)
+        stage = scratch / "usb"
+        shutil.copytree(base, stage)
+        refresh_minipc(
+            stage,
+            scratch,
+            files=(
+                "archive_api.py",
+                "tls_reverse_proxy.py",
+                "deploy_minipc_console.py",
+                "console-design.css",
+                "edge-console.mjs",
+                "live-console.mjs",
+                "public-demo.html",
+                "sensor_readings.py",
+                "sensor_mqtt_bridge.py",
+                "cctv-minipc-sensor-mqtt.service",
+                "sensor-mqtt.env.example",
+                "tlv/__init__.py",
+                "tlv/parser.py",
+                "tlv/transformer_v0.py",
+                "tlv/transformer_v1.py",
+            ),
+            release=WEB_FPS7,
+        )
+        readme = stage / "README.md"
+        text = readme.read_text(encoding="utf-8")
+        text = _replace_once(text, WEB_FPS6, WEB_FPS7, "README.md:web_release_fps7")
+        note = (
+            "미니PC 현장 단독 관제에 `센서 수신 로그` 탭과 자체 `/api/v1/sensor-readings`(GET/POST)를 내장하고, "
+            "기존 `parser-python/tlv` 디코더 재활용(JSON·Raw Base64 TLV 모두 수용)과 무의존 MQTT v3.1.1 브리지(`sensor_mqtt_bridge.py`)를 포함했다."
+        )
+        text = _replace_once(
+            text,
+            "## 설치 전 현장점검",
+            note + "\n\n## 설치 전 현장점검",
+            "README.md:fps7_note",
+        )
+        readme.write_text(text, encoding="utf-8")
+        seal(stage, manifest)
+        stage.rename(output)
+    return sha(output / manifest)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
@@ -760,9 +821,12 @@ if __name__ == "__main__":
     variants.add_argument("--fps4-candidate", action="store_true", help="WAL+잠금 분리판에서 PTZ 정방향·1080p 라이브판을 만든다")
     variants.add_argument("--fps5-candidate", action="store_true", help="fps4에서 실시간 객체감시 오버레이·보관함 지연 해소판을 만든다")
     variants.add_argument("--fps6-candidate", action="store_true", help="fps5 Jetson 바이트를 유지한 채 미니PC 단독 관제 UI 보정판을 만든다")
+    variants.add_argument("--fps7-candidate", action="store_true", help="fps6에서 미니PC 단독 센서 수신·TLV 재활용·MQTT 브리지판을 만든다")
     args = parser.parse_args()
     base = args.base.resolve(strict=True)
-    if args.fps6_candidate:
+    if args.fps7_candidate:
+        print(build_minipc_sensor_bundle(base, args.output))
+    elif args.fps6_candidate:
         print(build_minipc_ui_fix(base, args.output))
     elif args.fps_candidate or args.shutdown_candidate or args.fps3_candidate or args.fps4_candidate or args.fps5_candidate:
         print(

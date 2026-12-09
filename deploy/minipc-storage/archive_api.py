@@ -36,6 +36,7 @@ import receive
 from edge_gateway import MAX_UPSTREAM_RESPONSE, EdgeGatewayProxy, is_edge_gateway_path
 from live_streams import LiveStreamProxy
 from node_status import identifier, project_nodes, project_ownership
+from sensor_readings import MAX_SENSOR_BODY_BYTES, SensorReadingStore
 
 PREFIX = "/api/v1/archive/events"
 # 실장비 다채널 스냅샷/크롭 포함 최근 100배치(~40~80MiB) 및 연속 운전 영수증 누적을 수용하되 상한은 유지한다.
@@ -62,6 +63,7 @@ _INFLOW_SOURCE = (
 )
 STORAGE_HEALTH_PATH = "/api/v1/system/storage-health"
 HARDWARE_SPECS_PATH = "/api/v1/system/hardware-specs"
+SENSOR_READINGS_PATH = "/api/v1/sensor-readings"
 KST = timezone(timedelta(hours=9))
 ALERT_EVENT_TYPES = ("fall_detected", "head")
 LIVE_CAMERAS_PATH = "/api/v1/live/cameras"
@@ -1104,6 +1106,8 @@ ENV_KEYS = frozenset({
     "ARCHIVE_OPERATOR_AUTO_CIDRS",
     "ARCHIVE_CAMERA_LOCATIONS_FILE",
     "ARCHIVE_INDEX_INTERVAL",
+    "ARCHIVE_SENSOR_LOG_FILE",
+    "ARCHIVE_SENSOR_DEVICE_MAP",
 })
 
 
@@ -1394,6 +1398,8 @@ class ArchiveAPI:
         auto_session_cidrs=None,
         camera_locations_file=None,
         operator_auto_cidrs=None,
+        sensor_log_file=None,
+        sensor_device_map=None,
     ):
         self.root = Path(root)
         if not self.root.is_absolute() or ".." in self.root.parts:
@@ -1428,6 +1434,13 @@ class ArchiveAPI:
         self._locations_lock = threading.Lock()
         self.hardware_specs_file = self.camera_locations_file.parent / "hardware-specs.json"
         self._hardware_lock = threading.Lock()
+        # 현장 단독 모드에서 외부 DB 없이 TLV·JSON 센서 로그를 보관·조회한다.
+        default_sensor_log = self.root.with_name(self.root.name + "-Search") / "sensor-readings.jsonl"
+        default_device_map = self.camera_locations_file.parent / "sensor-devices.json"
+        self.sensor_store = SensorReadingStore(
+            Path(sensor_log_file) if sensor_log_file else default_sensor_log,
+            Path(sensor_device_map) if sensor_device_map else default_device_map,
+        )
         self.asset_dir = _resolve_owned_release_file(Path(__file__)).parent
         self.automatic = AutomaticModeProxy(automatic_config, token) if automatic_config else None
         self.nodes = NodeStatusProxy(nodes_config, token) if nodes_config else None
@@ -1658,6 +1671,50 @@ class ArchiveAPI:
             os.chmod(self.hardware_specs_file, 0o600)
         return {"status": "ok", "device_id": dev_id, **entry, "devices": current}
 
+    def _handle_sensor_readings(self, environ, method, query):
+        """단독 미니PC의 센서 수신(POST)·조회(GET)를 기존 Public API 계약과 동일하게 처리한다."""
+        if environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+            raise APIError(400, "INVALID_REQUEST")
+        if method == "GET":
+            params = parse_qs(query, keep_blank_values=False)
+            allowed = {"limit", "offset", "device_id", "table"}
+            if not set(params).issubset(allowed) or any(len(v) != 1 for v in params.values()):
+                raise APIError(400, "INVALID_REQUEST")
+            try:
+                limit = int(params["limit"][0]) if "limit" in params else 50
+                offset = int(params["offset"][0]) if "offset" in params else 0
+            except ValueError:
+                raise APIError(400, "INVALID_REQUEST") from None
+            if not 1 <= limit <= 500 or not 0 <= offset <= 50000:
+                raise APIError(400, "INVALID_REQUEST")
+            device_id = params["device_id"][0].strip() if "device_id" in params else None
+            table = params["table"][0].strip() if "table" in params else None
+            if (device_id and len(device_id) > 128) or (table and len(table) > 64):
+                raise APIError(400, "INVALID_REQUEST")
+            return self.sensor_store.query(limit=limit, offset=offset, device_id=device_id, table=table)
+        if method == "POST":
+            if query:
+                raise APIError(400, "INVALID_REQUEST")
+            raw_len = str(environ.get("CONTENT_LENGTH") or "0").strip()
+            if not re.fullmatch(r"[0-9]{1,6}", raw_len):
+                raise APIError(400, "INVALID_REQUEST")
+            length = int(raw_len)
+            if length <= 0 or length > MAX_SENSOR_BODY_BYTES:
+                raise APIError(413 if length > MAX_SENSOR_BODY_BYTES else 400, "INVALID_REQUEST")
+            wsgi_input = environ.get("wsgi.input")
+            raw = wsgi_input.read(length) if hasattr(wsgi_input, "read") else b""
+            try:
+                payload = parse_json(raw)
+            except ValueError:
+                raise APIError(400, "INVALID_REQUEST") from None
+            if not isinstance(payload, dict):
+                raise APIError(400, "INVALID_REQUEST")
+            try:
+                return self.sensor_store.record(payload)
+            except ValueError:
+                raise APIError(400, "INVALID_REQUEST") from None
+        raise APIError(405, "METHOD_NOT_ALLOWED")
+
     def query(self, path, query):
         reader = Reader(self.root)
         if path == PREFIX:
@@ -1786,6 +1843,8 @@ class ArchiveAPI:
                         result = self._save_hardware_spec(environ)
                     else:
                         raise APIError(405, "METHOD_NOT_ALLOWED")
+                elif path == SENSOR_READINGS_PATH:
+                    result = self._handle_sensor_readings(environ, method, query)
                 elif method != "GET":
                     raise APIError(405, "METHOD_NOT_ALLOWED")
                 else:
@@ -1992,6 +2051,8 @@ def main():
         env.get("ARCHIVE_AUTO_SESSION_CIDRS"),
         env.get("ARCHIVE_CAMERA_LOCATIONS_FILE"),
         env.get("ARCHIVE_OPERATOR_AUTO_CIDRS"),
+        env.get("ARCHIVE_SENSOR_LOG_FILE"),
+        env.get("ARCHIVE_SENSOR_DEVICE_MAP"),
     )
     index_interval = float(env.get("ARCHIVE_INDEX_INTERVAL", "15"))
     stop_indexer, indexer = start_background_indexer(root, interval=index_interval)
