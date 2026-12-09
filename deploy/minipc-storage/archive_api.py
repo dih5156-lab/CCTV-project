@@ -928,9 +928,11 @@ def archive_summary(root):
                         "SELECT DISTINCT camera FROM events ORDER BY camera LIMIT 64"
                     )]
                     placeholders = ",".join("?" for _ in ALERT_EVENT_TYPES)
+                    # ALERT_EVENT_TYPES 항목이 늘어나도 대용량 events 테이블 전체에 임시 AUTOMATIC COVERING INDEX를
+                    # 매번 생성하지 않도록 v2 기본키(batch,line) 인덱스를 강제해 스레드 풀 고갈과 센서 POST 지연을 막는다.
                     for record_id, cam, kind, stamp, day in db.execute(
                         f"SELECT events.batch || ':' || events.line, events.camera, events.kind, batches.stamp, batches.day "
-                        f"FROM batches CROSS JOIN events USING(batch) WHERE events.kind IN ({placeholders}) "
+                        f"FROM batches CROSS JOIN events INDEXED BY sqlite_autoindex_events_1 USING(batch) WHERE events.kind IN ({placeholders}) "
                         f"ORDER BY batches.stamp DESC, batches.batch DESC, events.line DESC LIMIT 10",
                         ALERT_EVENT_TYPES,
                     ):

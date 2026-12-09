@@ -547,6 +547,21 @@ class MiniPCSensorReadingsTest(unittest.TestCase):
             self.assertEqual(verified["release_id"], "four-pole-web-test-sensor")
             self.assertTrue((extracted / "tlv/parser.py").is_file())
 
+    def test_archive_summary_recent_alerts_pins_primary_key_index(self) -> None:
+        # 다수 위험 유형 조회 시에도 SQLite AUTOMATIC COVERING INDEX 생성으로 WSGI 스레드가 고갈되지 않아야 한다.
+        src = (MINIPC_DIR / "archive_api.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "FROM batches CROSS JOIN events INDEXED BY sqlite_autoindex_events_1 USING(batch) WHERE events.kind IN",
+            src,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "CCTV-Data"
+            (root / ".receipts").mkdir(parents=True)
+            archive_api.warm_search_index(root)
+            summary = archive_api.archive_summary(root)
+            self.assertTrue(summary["success"])
+            self.assertEqual(summary["recent_alerts"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
