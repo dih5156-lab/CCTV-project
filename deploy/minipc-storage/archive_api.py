@@ -36,7 +36,13 @@ import receive
 from edge_gateway import MAX_UPSTREAM_RESPONSE, EdgeGatewayProxy, is_edge_gateway_path
 from live_streams import LiveStreamProxy
 from node_status import identifier, project_nodes, project_ownership
-from sensor_readings import MAX_SENSOR_BODY_BYTES, SensorReadingStore
+from sensor_readings import (
+    DEFAULT_RETENTION_DAYS,
+    MAX_LOG_BACKUPS,
+    MAX_LOG_BYTES,
+    MAX_SENSOR_BODY_BYTES,
+    SensorReadingStore,
+)
 
 PREFIX = "/api/v1/archive/events"
 # 실장비 다채널 스냅샷/크롭 포함 최근 100배치(~40~80MiB) 및 연속 운전 영수증 누적을 수용하되 상한은 유지한다.
@@ -1108,6 +1114,10 @@ ENV_KEYS = frozenset({
     "ARCHIVE_INDEX_INTERVAL",
     "ARCHIVE_SENSOR_LOG_FILE",
     "ARCHIVE_SENSOR_DEVICE_MAP",
+    "ARCHIVE_SENSOR_WRITE_TOKEN_FILE",
+    "ARCHIVE_SENSOR_MAX_BYTES",
+    "ARCHIVE_SENSOR_BACKUP_COUNT",
+    "ARCHIVE_SENSOR_RETENTION_DAYS",
 })
 
 
@@ -1400,6 +1410,10 @@ class ArchiveAPI:
         operator_auto_cidrs=None,
         sensor_log_file=None,
         sensor_device_map=None,
+        sensor_write_token=None,
+        sensor_max_bytes=None,
+        sensor_backup_count=None,
+        sensor_retention_days=None,
     ):
         self.root = Path(root)
         if not self.root.is_absolute() or ".." in self.root.parts:
@@ -1408,6 +1422,17 @@ class ArchiveAPI:
             raise ValueError("private random token required")
         self.authorization = ("Bearer " + token).encode("ascii")
         self._reader_token = token
+        # 선택적 센서 전용 쓰기 토큰이 설정되면 조회 세션(reader) 토큰으로 센서 로그를 위조 POST할 수 없도록 권한을 분리한다.
+        if sensor_write_token is not None:
+            if (
+                not isinstance(sensor_write_token, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", sensor_write_token)
+                or sensor_write_token == token
+            ):
+                raise ValueError("separate private random sensor write token required")
+            self.sensor_write_authorization = ("Bearer " + sensor_write_token).encode("ascii")
+        else:
+            self.sensor_write_authorization = None
         # 사용자 요청(2026-11-20): 허용한 관제 LAN 대역에서는 토큰 입력 없이 조회 세션을 자동 발급한다.
         # 미설정이면 기존처럼 수동 입력만 허용하며, 루프백 앞단 TLS 프록시가 붙인 마지막 X-Forwarded-For만 신뢰한다.
         self.auto_session_networks = tuple(
@@ -1440,6 +1465,9 @@ class ArchiveAPI:
         self.sensor_store = SensorReadingStore(
             Path(sensor_log_file) if sensor_log_file else default_sensor_log,
             Path(sensor_device_map) if sensor_device_map else default_device_map,
+            max_bytes=int(sensor_max_bytes) if sensor_max_bytes is not None else MAX_LOG_BYTES,
+            backup_count=int(sensor_backup_count) if sensor_backup_count is not None else MAX_LOG_BACKUPS,
+            retention_days=int(sensor_retention_days) if sensor_retention_days is not None else DEFAULT_RETENTION_DAYS,
         )
         self.asset_dir = _resolve_owned_release_file(Path(__file__)).parent
         self.automatic = AutomaticModeProxy(automatic_config, token) if automatic_config else None
@@ -1820,6 +1848,21 @@ class ArchiveAPI:
                 # 글꼴에만 별도 상한을 적용하고 기존 릴리스 경로·JSON 제한은 유지한다.
                 limit = 3 * 1024 * 1024 if path == "/fonts/PretendardVariable.woff2" else receive.MAX_JSON
                 result = receive.read_file(self.asset_dir / filename, limit)
+            elif path == SENSOR_READINGS_PATH:
+                authorization = environ.get("HTTP_AUTHORIZATION", "").encode("utf-8")
+                if len(authorization) > 263:
+                    raise APIError(401, "UNAUTHORIZED")
+                method = environ.get("REQUEST_METHOD", "")
+                reader_ok = hmac.compare_digest(authorization, self.authorization)
+                writer_ok = (
+                    self.sensor_write_authorization is not None
+                    and hmac.compare_digest(authorization, self.sensor_write_authorization)
+                )
+                if not (reader_ok or writer_ok):
+                    raise APIError(401, "UNAUTHORIZED")
+                if method == "POST" and self.sensor_write_authorization is not None and not writer_ok:
+                    raise APIError(403, "FORBIDDEN")
+                result = self._handle_sensor_readings(environ, method, query)
             else:
                 authorization = environ.get("HTTP_AUTHORIZATION", "").encode("utf-8")
                 if len(authorization) > 263 or not hmac.compare_digest(authorization, self.authorization):
@@ -1843,8 +1886,6 @@ class ArchiveAPI:
                         result = self._save_hardware_spec(environ)
                     else:
                         raise APIError(405, "METHOD_NOT_ALLOWED")
-                elif path == SENSOR_READINGS_PATH:
-                    result = self._handle_sensor_readings(environ, method, query)
                 elif method != "GET":
                     raise APIError(405, "METHOD_NOT_ALLOWED")
                 else:
@@ -2038,6 +2079,14 @@ def main():
             token = env["ARCHIVE_TOKEN"]
         else:
             raise ValueError("private token required")
+        sensor_write_token = (
+            _read_cli_token_file(Path(env["ARCHIVE_SENSOR_WRITE_TOKEN_FILE"]))
+            if "ARCHIVE_SENSOR_WRITE_TOKEN_FILE" in env
+            else None
+        )
+        sensor_max_bytes = int(env["ARCHIVE_SENSOR_MAX_BYTES"]) if "ARCHIVE_SENSOR_MAX_BYTES" in env else None
+        sensor_backup_count = int(env["ARCHIVE_SENSOR_BACKUP_COUNT"]) if "ARCHIVE_SENSOR_BACKUP_COUNT" in env else None
+        sensor_retention_days = int(env["ARCHIVE_SENSOR_RETENTION_DAYS"]) if "ARCHIVE_SENSOR_RETENTION_DAYS" in env else None
     except (OSError, ValueError, UnicodeDecodeError):
         parser.error("private owned token/env file, archive root, and unprivileged port required")
     app = ArchiveAPI(
@@ -2053,6 +2102,10 @@ def main():
         env.get("ARCHIVE_OPERATOR_AUTO_CIDRS"),
         env.get("ARCHIVE_SENSOR_LOG_FILE"),
         env.get("ARCHIVE_SENSOR_DEVICE_MAP"),
+        sensor_write_token,
+        sensor_max_bytes,
+        sensor_backup_count,
+        sensor_retention_days,
     )
     index_interval = float(env.get("ARCHIVE_INDEX_INTERVAL", "15"))
     stop_indexer, indexer = start_background_indexer(root, interval=index_interval)

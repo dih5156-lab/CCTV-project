@@ -1,8 +1,9 @@
 """미니PC 단독 관제용 센서 수신·TLV 파싱·분류·조회 저장소.
 
 외부 DB(PostgreSQL)·EdgeX 없이 표준 라이브러리와 기존 `parser-python/tlv` 디코더만으로
-이미 파싱된 JSON과 Raw Base64 TLV 업링크(LoRa/TTS/NsPark)를 모두 수신해
-로컬 JSONL에 영속 기록하고 기존 `센서 수신 로그` 화면 스키마로 조회한다.
+이미 파싱된 JSON과 Raw Base64 TLV 업링크(dcaLPWAN/LoRa/TTS/NsPark)를 모두 수신한다.
+미해석 원시 프레임(0x888F 40바이트 고정 프레임 등)도 드롭하지 않고 원문 메타데이터와 함께 보존하며,
+별도 잠금 파일(flock)과 크기·보관기한 기반 파일 회전으로 로컬 JSONL을 보호한다.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import base64
 import fcntl
 import json
+import math
 import os
 import re
 import threading
@@ -23,10 +25,39 @@ from tlv.parser import Parser
 
 KST = timezone(timedelta(hours=9))
 MAX_SENSOR_BODY_BYTES = 65536
-MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MiB 상한 초과 시 최신 기록만 남겨 디스크 고갈을 막는다.
-TRIM_KEEP_LINES = 20000
+MAX_LOG_BYTES = 5 * 1024 * 1024  # 단일 파일 상한 초과 시 번호별 백업(.1..N)으로 회전한다.
+MAX_LOG_BACKUPS = 3
+DEFAULT_RETENTION_DAYS = 30
 MAX_QUERY_LIMIT = 500
-_HEX_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
+
+_DIRECT_SENSOR_KEYS = (
+    "temperature",
+    "temperature_c",
+    "temp",
+    "humidity",
+    "humidity_pct",
+    "angle_x",
+    "angle_x_deg",
+    "angle_y",
+    "angle_y_deg",
+    "tilt_x",
+    "tilt_y",
+    "x_angle",
+    "y_angle",
+    "acc_x_g",
+    "acc_y_g",
+    "acc_z_g",
+    "acc_x",
+    "acc_y",
+    "acc_z",
+    "fire_alarm",
+    "event_code",
+    "code",
+    "battery",
+    "battery_level",
+    "battery_level_pct",
+)
 
 _TLV_PARSER = Parser()
 
@@ -42,9 +73,40 @@ def _as_float(value: Any) -> float | None:
         num = float(value)
     except (TypeError, ValueError):
         return None
-    if num != num or num in (float("inf"), float("-inf")):
+    return num if math.isfinite(num) else None
+
+
+def _as_int(value: Any) -> int | None:
+    if value in (None, "") or isinstance(value, bool):
         return None
-    return num
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"[+-]?[0-9]+", text):
+            return int(text)
+    return None
+
+
+def _first_float(
+    data: dict[str, Any],
+    keys: tuple[str, ...],
+    *,
+    max_abs: float | None = None,
+) -> float | None:
+    """0.0 측정값이 falsy 처리로 누락되지 않도록 순서대로 첫 유효 실수를 반환한다."""
+    for key in keys:
+        if key not in data:
+            continue
+        parsed = _as_float(data.get(key))
+        if parsed is None:
+            continue
+        if max_abs is not None and abs(parsed) > max_abs:
+            continue
+        return parsed
+    return None
 
 
 def _coerce_timestamp_seconds(primary: Any, fallback: Any = None) -> float:
@@ -80,34 +142,34 @@ def extract_sensor_data(payload: dict[str, Any]) -> dict[str, Any]:
         value = payload.get(key)
         if isinstance(value, dict):
             return dict(value)
-    # 최상위에 온도/습도/기울기 필드가 바로 실려 온 단순 JSON도 수용한다.
-    direct_keys = (
-        "temperature",
-        "temperature_c",
-        "temp",
-        "humidity",
-        "humidity_pct",
-        "angle_x",
-        "angle_x_deg",
-        "angle_y",
-        "angle_y_deg",
-        "tilt_x",
-        "tilt_y",
-        "x_angle",
-        "y_angle",
-        "fire_alarm",
-        "event_code",
-        "code",
-        "battery",
-        "battery_level",
-        "battery_level_pct",
-    )
-    direct = {k: payload[k] for k in direct_keys if k in payload and payload[k] is not None}
-    return direct
+    # 최상위에 온도/습도/기울기/가속도 필드가 바로 실려 온 단순 JSON도 수용한다.
+    return {k: payload[k] for k in _DIRECT_SENSOR_KEYS if k in payload and payload[k] is not None}
+
+
+def _detect_vibration_risk(readings: dict[str, Any]) -> dict[str, str | None] | None:
+    """sensor_detection.py 기준과 동일하게 3축 가속도 벡터 크기의 1g 대비 편차를 판정한다."""
+    axes: list[float] = []
+    for axis in ("x", "y", "z"):
+        val = _first_float(readings, (f"acc_{axis}_g", f"acc_{axis}"), max_abs=32.0)
+        if val is None:
+            return None
+        axes.append(val)
+    magnitude_g = math.sqrt(sum(v * v for v in axes))
+    delta_g = abs(magnitude_g - 1.0)
+    if delta_g >= 0.5:
+        sev = "critical" if delta_g >= 1.0 else "warning"
+        threshold = "1" if sev == "critical" else "0.5"
+        return {
+            "status": "alert",
+            "severity": sev,
+            "event_type": "vibration_alert",
+            "reason": f"vibration_delta_g={delta_g:.4g} >= {threshold}",
+        }
+    return None
 
 
 def classify_sensor_payload(payload: dict[str, Any], data: dict[str, Any] | None = None) -> dict[str, str | None]:
-    """기존 src/services/sensor_classifier.py와 동일한 기준으로 위험 상태를 판정한다."""
+    """src/services/sensor_classifier.py 및 sensor_detection.py와 동일한 기준으로 위험 상태를 판정한다."""
     readings = data if data is not None else extract_sensor_data(payload)
     event_type = str(payload.get("type") or payload.get("event_type") or "").strip()
     severity = str(payload.get("severity") or "").strip().lower()
@@ -120,75 +182,92 @@ def classify_sensor_payload(payload: dict[str, Any], data: dict[str, Any] | None
             "reason": str(payload.get("reason") or event_type),
         }
 
-    # 기존 sensor_classifier 키와 parser-python TLV 출력 키(*_c, *_deg, fire_alarm)를 모두 수용한다.
-    fire_alarm = readings.get("fire_alarm")
-    if fire_alarm is True or str(fire_alarm).strip().lower() == "true":
+    # 기존 tlv/ 파서가 해석하지 못한 프레임(예: 0x888F 40바이트)은 정상으로 위장하지 않고 unparsed로 남긴다.
+    if str(payload.get("parse_status") or "").strip().lower() == "unparsed":
         return {
-            "status": "alert",
-            "severity": "critical",
-            "event_type": "fire_alarm",
-            "reason": "fire_alarm=true",
+            "status": "unparsed",
+            "severity": "normal",
+            "event_type": None,
+            "reason": str(payload.get("parse_error") or "unparsed_raw_payload"),
         }
 
-    temperature = None
-    for key in ("temperature", "temperature_c", "temp"):
-        if key in readings and readings[key] not in (None, ""):
-            temperature = _as_float(readings[key])
-            if temperature is not None:
-                break
-    angle_x = abs(
-        _as_float(
-            readings.get("angle_x")
-            if "angle_x" in readings
-            else (readings.get("angle_x_deg") or readings.get("tilt_x") or readings.get("x_angle"))
-        )
-        or 0.0
-    )
-    angle_y = abs(
-        _as_float(
-            readings.get("angle_y")
-            if "angle_y" in readings
-            else (readings.get("angle_y_deg") or readings.get("tilt_y") or readings.get("y_angle"))
-        )
-        or 0.0
-    )
-    event_code = _as_float(readings.get("event_code") if "event_code" in readings else readings.get("code"))
+    candidates: list[dict[str, str | None]] = []
 
+    fire_alarm = readings.get("fire_alarm")
+    if fire_alarm is True or (isinstance(fire_alarm, str) and fire_alarm.strip().lower() == "true"):
+        candidates.append(
+            {
+                "status": "alert",
+                "severity": "critical",
+                "event_type": "fire_alarm",
+                "reason": "fire_alarm=true",
+            }
+        )
+
+    _ = _first_float(readings, ("humidity", "humidity_pct"))
+    temperature = _first_float(readings, ("temperature", "temperature_c", "temp"))
     if temperature is not None and temperature >= 50.0:
         sev = "critical" if temperature >= 70.0 else "warning"
         threshold = "70" if sev == "critical" else "50"
-        return {
-            "status": "alert",
-            "severity": sev,
-            "event_type": "temperature_alert",
-            "reason": f"temperature={temperature:g} >= {threshold}",
-        }
-    if max(angle_x, angle_y) >= 30.0:
-        return {
-            "status": "alert",
-            "severity": "warning",
-            "event_type": "tilt_alert",
-            "reason": f"tilt={max(angle_x, angle_y):g} >= 30",
-        }
+        candidates.append(
+            {
+                "status": "alert",
+                "severity": sev,
+                "event_type": "temperature_alert",
+                "reason": f"temperature={temperature:g} >= {threshold}",
+            }
+        )
+
+    angle_x = _first_float(readings, ("angle_x", "angle_x_deg", "tilt_x", "x_angle"), max_abs=180.0)
+    angle_y = _first_float(readings, ("angle_y", "angle_y_deg", "tilt_y", "y_angle"), max_abs=180.0)
+    if angle_x is not None or angle_y is not None:
+        peak_tilt = max(abs(angle_x or 0.0), abs(angle_y or 0.0))
+        if peak_tilt >= 30.0:
+            tilt_sev = "critical" if peak_tilt >= 45.0 else "warning"
+            tilt_threshold = "45" if tilt_sev == "critical" else "30"
+            candidates.append(
+                {
+                    "status": "alert",
+                    "severity": tilt_sev,
+                    "event_type": "tilt_alert",
+                    "reason": f"tilt={peak_tilt:g} >= {tilt_threshold}",
+                }
+            )
+
+    vib_risk = _detect_vibration_risk(readings)
+    if vib_risk is not None:
+        candidates.append(vib_risk)
+
+    event_code = _first_float(readings, ("event_code", "code"))
     if event_code is not None and event_code != 0:
-        return {
-            "status": "alert",
-            "severity": "warning",
-            "event_type": "sensor_event",
-            "reason": f"event_code={event_code:g}",
-        }
+        candidates.append(
+            {
+                "status": "alert",
+                "severity": "warning",
+                "event_type": "sensor_event",
+                "reason": f"event_code={event_code:g}",
+            }
+        )
+
+    for candidate in candidates:
+        if candidate["severity"] == "critical":
+            return candidate
+    if candidates:
+        return candidates[0]
     return {"status": "normal", "severity": "normal", "event_type": None, "reason": None}
 
 
 def _extract_raw_tlv_bytes(payload: dict[str, Any]) -> bytes | None:
-    """LoRa/TTS/NsPark/일반 업링크 JSON에서 Base64 또는 Hex TLV 원시 바이트를 추출한다."""
+    """dcaLPWAN/LoRa/TTS/NsPark/일반 업링크 JSON에서 Base64 또는 Hex 원시 바이트를 추출한다."""
     candidates: list[Any] = []
     uplink = payload.get("uplink_message")
     if isinstance(uplink, dict):
         candidates.append(uplink.get("frm_payload"))
+    # dcaLPWAN 실물 게이트웨이 업링크는 최상위 payload 필드에 Base64 문자열을 싣는다.
+    if isinstance(payload.get("payload"), str):
+        candidates.append(payload.get("payload"))
     for key in ("frm_payload", "payload_base64", "raw_tlv_base64", "raw_payload"):
         candidates.append(payload.get(key))
-    # ChirpStack/NsPark 구형 형식은 data 필드에 Base64 문자열이 직접 들어온다.
     if isinstance(payload.get("data"), str):
         candidates.append(payload.get("data"))
     if isinstance(payload.get("payload_hex"), str):
@@ -211,27 +290,32 @@ def _extract_raw_tlv_bytes(payload: dict[str, Any]) -> bytes | None:
     return None
 
 
-def _decode_tlv_bytes(buf: bytes, start_index: int | None = None) -> tuple[str | None, dict[str, Any]] | None:
+def _decode_tlv_bytes(
+    buf: bytes, start_index: int | None = None
+) -> tuple[tuple[str | None, dict[str, Any]] | None, str | None]:
     """기존 parser-python/tlv/parser.py로 LwM2M TLV 바이트를 디코딩한다.
 
-    LoRa 표준 8바이트 헤더(start_index=8)를 우선 시도하고, 실패 시 0바이트 시작도 보조 확인한다.
+    실패 시 마지막 파서 오류 사유를 함께 반환해 미해석(unparsed) 로그에 추적 근거를 남긴다.
     """
     indices = [start_index] if isinstance(start_index, int) and start_index >= 0 else [8, 0]
+    last_error: str | None = None
     for idx in indices:
         if len(buf) <= idx:
             continue
         try:
             result = _TLV_PARSER.decode_lwm2m_tlv(buf, idx)
-        except Exception:
+        except Exception as exc:
+            if last_error is None:
+                last_error = str(exc)
             continue
         if result is not None and isinstance(result.data, dict):
             cleaned = {k: v for k, v in result.data.items() if k != "tableName"}
-            return str(result.table_name or ""), cleaned
-    return None
+            return (str(result.table_name or ""), cleaned), None
+    return None, last_error
 
 
 def _extract_identifiers(payload: dict[str, Any]) -> tuple[str | None, str | None]:
-    """TTS/NsPark/ChirpStack/단순 JSON의 device_id와 dev_eui를 일관되게 추출한다."""
+    """dcaLPWAN/TTS/NsPark/ChirpStack/단순 JSON의 device_id와 dev_eui를 일관되게 추출한다."""
     device_info = payload.get("device") if isinstance(payload.get("device"), dict) else {}
     end_ids = payload.get("end_device_ids") if isinstance(payload.get("end_device_ids"), dict) else {}
     chirp_info = payload.get("deviceInfo") if isinstance(payload.get("deviceInfo"), dict) else {}
@@ -259,11 +343,50 @@ def _extract_identifiers(payload: dict[str, Any]) -> tuple[str | None, str | Non
     return device_id_str, dev_eui_str
 
 
+def _extract_uplink_counters(payload: dict[str, Any]) -> tuple[int | None, int | None]:
+    """업링크 봉투에서 f_port와 f_cnt(0 포함)를 추출한다."""
+    uplink_msg = payload.get("uplink_message") if isinstance(payload.get("uplink_message"), dict) else {}
+    uplink_meta = payload.get("uplink") if isinstance(payload.get("uplink"), dict) else {}
+    device_info = payload.get("device") if isinstance(payload.get("device"), dict) else {}
+
+    f_port = None
+    for container in (payload, uplink_msg, uplink_meta, device_info):
+        for key in ("f_port", "fPort"):
+            parsed = _as_int(container.get(key))
+            if parsed is not None:
+                f_port = parsed
+                break
+        if f_port is not None:
+            break
+
+    f_cnt = None
+    for container in (payload, uplink_msg, uplink_meta, device_info):
+        for key in ("f_cnt", "f_cnt_up", "fCnt"):
+            parsed = _as_int(container.get(key))
+            if parsed is not None:
+                f_cnt = parsed
+                break
+        if f_cnt is not None:
+            break
+
+    return f_port, f_cnt
+
+
 def decode_incoming_payload(raw_payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """수신된 JSON(또는 Raw TLV 업링크)을 표준 센서 payload로 정규화한다."""
+    """수신된 JSON(또는 Raw TLV 업링크)을 표준 센서 payload로 정규화한다.
+
+    기존 tlv/에서 해석되지 않는 바이너리 프레임(예: 0x888F 40바이트)은 조용히 버리지 않고
+    dev_eui, f_port, f_cnt, raw_hex 원문 메타데이터와 unparsed 상태로 기록한다.
+    """
     if not isinstance(raw_payload, dict):
         raise ValueError("sensor payload must be a JSON object")
     payload = dict(raw_payload)
+    device_id, dev_eui = _extract_identifiers(payload)
+    if device_id and not payload.get("device_id"):
+        payload["device_id"] = device_id
+    if dev_eui and not payload.get("dev_eui"):
+        payload["dev_eui"] = dev_eui
+
     data = extract_sensor_data(payload)
     decoded_from_tlv = False
 
@@ -272,19 +395,29 @@ def decode_incoming_payload(raw_payload: dict[str, Any]) -> tuple[dict[str, Any]
         if raw_bytes is not None:
             raw_start = payload.get("tlv_start_index")
             start_idx = raw_start if isinstance(raw_start, int) and not isinstance(raw_start, bool) else None
-            decoded = _decode_tlv_bytes(raw_bytes, start_idx)
+            decoded, parse_err = _decode_tlv_bytes(raw_bytes, start_idx)
             if decoded is not None:
                 table_name, tlv_data = decoded
                 decoded_from_tlv = True
                 payload["data"] = tlv_data
                 if table_name and not payload.get("table"):
                     payload["table"] = table_name
+            else:
+                f_port, f_cnt = _extract_uplink_counters(payload)
+                raw_hex = raw_bytes.hex()
+                payload["data"] = {
+                    "dev_eui": dev_eui,
+                    "f_port": f_port,
+                    "f_cnt": f_cnt,
+                    "raw_hex": raw_hex,
+                }
+                payload["parse_status"] = "unparsed"
+                payload["parse_error"] = (
+                    f"tlv_parse_failed: {parse_err}" if parse_err else "tlv_parse_failed"
+                )
+                if not payload.get("table"):
+                    payload["table"] = "unparsed"
 
-    device_id, dev_eui = _extract_identifiers(payload)
-    if device_id and not payload.get("device_id"):
-        payload["device_id"] = device_id
-    if dev_eui and not payload.get("dev_eui"):
-        payload["dev_eui"] = dev_eui
     return payload, decoded_from_tlv
 
 
@@ -300,7 +433,7 @@ def _matches_table_filter(current_table: str | None, needle: str | None) -> bool
     if not current:
         return False
     aliases = {current}
-    if current.startswith("t"):
+    if current.startswith("t") and current[1:].isdigit():
         aliases.add(current[1:])
     elif current.isdigit():
         aliases.add(f"t{current}")
@@ -308,14 +441,55 @@ def _matches_table_filter(current_table: str | None, needle: str | None) -> bool
 
 
 class SensorReadingStore:
-    """미니PC 로컬 JSONL 기반 센서 수신·분류·조회 저장소."""
+    """미니PC 로컬 JSONL 기반 센서 수신·분류·조회 저장소 (별도 flock 잠금 및 크기·기한 회전 적용)."""
 
-    def __init__(self, log_path: Path, device_map_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        log_path: Path,
+        device_map_path: Path | None = None,
+        *,
+        max_bytes: int = MAX_LOG_BYTES,
+        backup_count: int = MAX_LOG_BACKUPS,
+        retention_days: int = DEFAULT_RETENTION_DAYS,
+    ) -> None:
         self.log_path = Path(log_path)
+        # 파일 회전(os.replace) 중에도 inode가 바뀌지 않도록 별도 잠금 파일을 사용한다.
+        self.lock_path = self.log_path.with_name(f".{self.log_path.name}.lock")
         self.device_map_path = Path(device_map_path) if device_map_path else None
+        self.max_bytes = max(256, int(max_bytes))
+        self.backup_count = max(0, min(int(backup_count), 20))
+        self.retention_days = max(1, int(retention_days))
         self._lock = threading.Lock()
         self._device_map_mtime: float = -1.0
         self._device_map: dict[str, str] = {}
+
+    def _backup_path(self, index: int) -> Path:
+        return Path(f"{self.log_path}.{index}")
+
+    def _prune_expired_backups_locked(self) -> None:
+        cutoff = time.time() - (self.retention_days * 86400)
+        for idx in range(1, self.backup_count + 1):
+            candidate = self._backup_path(idx)
+            try:
+                if candidate.is_file() and candidate.stat().st_mtime < cutoff:
+                    candidate.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+    def _rotate_locked(self) -> None:
+        """단일 JSONL 크기가 max_bytes를 넘으면 .1..backup_count로 원자 회전해 보관 상한을 지킨다."""
+        if self.backup_count <= 0:
+            self.log_path.unlink(missing_ok=True)
+            return
+        oldest = self._backup_path(self.backup_count)
+        if oldest.exists():
+            oldest.unlink(missing_ok=True)
+        for idx in range(self.backup_count - 1, 0, -1):
+            src = self._backup_path(idx)
+            if src.exists():
+                os.replace(src, self._backup_path(idx + 1))
+        if self.log_path.exists():
+            os.replace(self.log_path, self._backup_path(1))
 
     def _lookup_device_name(self, device_id: str | None, dev_eui: str | None) -> str | None:
         if self.device_map_path is not None:
@@ -366,6 +540,7 @@ class SensorReadingStore:
             payload.get("table")
             or payload.get("tableName")
             or data.get("tableName")
+            or ("unparsed" if risk["status"] == "unparsed" else None)
             or payload.get("type")
         )
         table = str(raw_table).strip() if raw_table not in (None, "") else None
@@ -397,17 +572,25 @@ class SensorReadingStore:
 
         with self._lock:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.log_path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+            lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                os.write(fd, line)
-                os.fsync(fd)
-                size = os.fstat(fd).st_size
-                if size > MAX_LOG_BYTES:
-                    self._trim_locked(fd)
+                os.chmod(self.lock_path, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                self._prune_expired_backups_locked()
+                if self.log_path.is_file():
+                    current_size = self.log_path.stat().st_size
+                    if current_size > 0 and current_size + len(line) > self.max_bytes:
+                        self._rotate_locked()
+                fd = os.open(self.log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+                try:
+                    os.chmod(self.log_path, 0o600)
+                    os.write(fd, line)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
 
         return {
             "success": True,
@@ -428,21 +611,6 @@ class SensorReadingStore:
             "timestamp": now_kst_iso(),
         }
 
-    def _trim_locked(self, fd: int) -> None:
-        # 파일 크기가 상한을 넘으면 최신 TRIM_KEEP_LINES건만 임시 파일로 원자 교체한다.
-        os.lseek(fd, 0, os.SEEK_SET)
-        with os.fdopen(os.dup(fd), "rb") as fh:
-            tail = deque(fh, maxlen=TRIM_KEEP_LINES)
-        tmp = self.log_path.with_name(f".{self.log_path.name}.trim-{os.getpid()}")
-        tfd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            for row in tail:
-                os.write(tfd, row)
-            os.fsync(tfd)
-        finally:
-            os.close(tfd)
-        os.replace(tmp, self.log_path)
-
     def query(
         self,
         *,
@@ -457,17 +625,34 @@ class SensorReadingStore:
         table_needle = _normalize_filter_text(table)
         tail_max = max(5000, (safe_limit + safe_offset) * 10)
 
-        lines: list[str] = []
+        newest_first_lines: list[str] = []
         with self._lock:
-            if self.log_path.is_file():
+            if self.log_path.parent.is_dir():
+                lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
                 try:
-                    with self.log_path.open("r", encoding="utf-8", errors="replace") as fh:
-                        lines = list(deque(fh, maxlen=tail_max))
-                except OSError:
-                    lines = []
+                    fcntl.flock(lock_fd, fcntl.LOCK_SH)
+                    candidates = [
+                        self.log_path,
+                        *(self._backup_path(i) for i in range(1, self.backup_count + 1)),
+                    ]
+                    for candidate in candidates:
+                        if not candidate.is_file():
+                            continue
+                        remaining = tail_max - len(newest_first_lines)
+                        if remaining <= 0:
+                            break
+                        try:
+                            with candidate.open("r", encoding="utf-8", errors="replace") as fh:
+                                chunk = list(deque(fh, maxlen=remaining))
+                            newest_first_lines.extend(reversed(chunk))
+                        except OSError:
+                            continue
+                finally:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    os.close(lock_fd)
 
         matched: list[dict[str, Any]] = []
-        for raw_line in reversed(lines):
+        for raw_line in newest_first_lines:
             text = raw_line.strip()
             if not text:
                 continue
@@ -479,12 +664,12 @@ class SensorReadingStore:
                 continue
             item = self.normalize_entry(parsed)
             if dev_needle:
-                candidates = (
+                candidates_dev = (
                     _normalize_filter_text(item["device_id"]),
                     _normalize_filter_text(item["dev_eui"]),
                     _normalize_filter_text(item["device_name"]),
                 )
-                if dev_needle not in candidates:
+                if dev_needle not in candidates_dev:
                     continue
             if not _matches_table_filter(item["table"], table_needle):
                 continue

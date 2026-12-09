@@ -99,16 +99,18 @@ test('노드 설정이 있을 때만 시스템 메뉴를 열고 다른 운영 �
   assert.equal(nav.find(button => button.dataset.tab === 'live').disabled, true);
 });
 
-test('현장 단독 모드는 핵심 5개 탭만 열고 미구현·게이트웨이 메뉴를 차단한다', () => {
+test('현장 단독 모드는 센서 수신 로그를 포함한 핵심 6개 탭만 열고 미구현·게이트웨이 메뉴를 차단한다', () => {
   const {context, nav, elements} = setup(true, {liveStreams: 'enabled', standaloneConsole: 'enabled'});
   assert.equal(elements.get('side-status').textContent, '현장 단독 관제');
   assert.equal(elements.get('tab-overview').classList.contains('active'), true);
   const enabledTabs = Array.from(new Set(nav.filter(b => !b.disabled).map(b => b.dataset.tab))).sort();
-  assert.deepEqual(enabledTabs, ['archive', 'live', 'overview', 'settings', 'system']);
-  for (const blocked of ['events', 'sensors', 'appearance', 'cameras', 'faces', 'control']) {
+  assert.deepEqual(enabledTabs, ['archive', 'live', 'overview', 'sensors', 'settings', 'system']);
+  for (const blocked of ['events', 'appearance', 'cameras', 'faces', 'control']) {
     context.switchTab(blocked);
     assert.equal(elements.get('tab-overview').classList.contains('active'), true);
   }
+  context.switchTab('sensors');
+  assert.equal(elements.get('tab-sensors').classList.contains('active'), true);
   context.switchTab('settings');
   assert.equal(elements.get('tab-settings').classList.contains('active'), true);
 });

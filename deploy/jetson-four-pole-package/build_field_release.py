@@ -788,6 +788,7 @@ def build_minipc_sensor_bundle(base, output):
                 "tlv/parser.py",
                 "tlv/transformer_v0.py",
                 "tlv/transformer_v1.py",
+                "vendor/paho_mqtt-2.1.0-py3-none-any.whl",
             ),
             release=WEB_FPS7,
         )
@@ -796,7 +797,7 @@ def build_minipc_sensor_bundle(base, output):
         text = _replace_once(text, WEB_FPS6, WEB_FPS7, "README.md:web_release_fps7")
         note = (
             "미니PC 현장 단독 관제에 `센서 수신 로그` 탭과 자체 `/api/v1/sensor-readings`(GET/POST)를 내장하고, "
-            "기존 `parser-python/tlv` 디코더 재활용(JSON·Raw Base64 TLV 모두 수용)과 무의존 MQTT v3.1.1 브리지(`sensor_mqtt_bridge.py`)를 포함했다."
+            "기존 `parser-python/tlv` 디코더 재활용(JSON·Raw Base64 TLV 모두 수용, 미해석 프레임 원문 보존)과 오프라인 `paho-mqtt` wheel 동봉 MQTT 브리지(`sensor_mqtt_bridge.py`)를 포함했다."
         )
         text = _replace_once(
             text,

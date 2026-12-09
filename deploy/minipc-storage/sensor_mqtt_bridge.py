@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""미니PC 단독 관제용 무의존(표준 라이브러리 전용) MQTT v3.1.1 → 센서 API 브리지.
+"""미니PC 단독 관제용 오프라인 paho-mqtt wheel 기반 MQTT → 센서 API 브리지.
 
-오프라인 현장 미니PC에 paho-mqtt를 별도 설치하지 않고도 백엔드 Docker 또는 로컬 MQTT 브로커에서
-발행되는 센서 메시지(파싱된 JSON 또는 Raw Base64/바이너리 TLV)를 구독해
+자체 소켓 MQTT 구현이나 python-dotenv 없이, 번들에 동봉된 순수 Python 오프라인 wheel
+(`vendor/paho_mqtt-2.1.0-py3-none-any.whl`)의 검증된 `paho.mqtt.client`를 사용해
+dcaLPWAN(`+/+/up`)·TTS(`v3/#`)·파서(`aiot/sensors/#`) 메시지를 구독하고
 로컬 미니PC `http://127.0.0.1:8090/api/v1/sensor-readings`로 전달한다.
 """
 
@@ -10,16 +11,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import importlib
 import json
 import logging
 import os
 import re
-import select
 import signal
-import socket
-import ssl
 import stat
-import struct
+import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -28,7 +28,9 @@ from typing import Any, Callable
 
 logger = logging.getLogger("minipc-sensor-mqtt")
 
-MAX_PACKET_BYTES = 131072
+BUNDLED_PAHO_WHEEL = Path(__file__).resolve().parent / "vendor" / "paho_mqtt-2.1.0-py3-none-any.whl"
+_EUI16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+
 ENV_KEYS = frozenset({
     "MQTT_HOST",
     "MQTT_PORT",
@@ -43,120 +45,51 @@ ENV_KEYS = frozenset({
 })
 
 
-def _encode_remaining_length(length: int) -> bytes:
-    out = bytearray()
-    n = length
-    while True:
-        byte = n % 128
-        n //= 128
-        if n > 0:
-            byte |= 0x80
-        out.append(byte)
-        if n == 0:
-            break
-    return bytes(out)
+def load_paho_mqtt(*, prefer_bundled: bool = False) -> Any:
+    """설치된 paho-mqtt 또는 동봉된 오프라인 wheel에서 paho.mqtt.client 모듈을 로드한다."""
+    if not prefer_bundled:
+        try:
+            return importlib.import_module("paho.mqtt.client")
+        except ModuleNotFoundError:
+            pass
+
+    if not BUNDLED_PAHO_WHEEL.is_file() or BUNDLED_PAHO_WHEEL.is_symlink():
+        raise RuntimeError(f"bundled offline paho-mqtt wheel not found: {BUNDLED_PAHO_WHEEL}")
+
+    wheel_str = str(BUNDLED_PAHO_WHEEL)
+    if prefer_bundled:
+        for mod_name in [k for k in sys.modules if k == "paho" or k.startswith("paho.")]:
+            sys.modules.pop(mod_name, None)
+    if wheel_str in sys.path:
+        sys.path.remove(wheel_str)
+    sys.path.insert(0, wheel_str)
+    return importlib.import_module("paho.mqtt.client")
 
 
-def _encode_utf8(text: str) -> bytes:
-    raw = text.encode("utf-8")
-    return struct.pack("!H", len(raw)) + raw
-
-
-def build_connect_packet(
-    client_id: str,
-    *,
-    keepalive: int = 30,
-    username: str = "",
-    password: str = "",
-) -> bytes:
-    flags = 0x02  # Clean Session
-    payload = bytearray(_encode_utf8(client_id))
-    if username:
-        flags |= 0x80
-        payload.extend(_encode_utf8(username))
-    if password:
-        flags |= 0x40
-        payload.extend(_encode_utf8(password))
-    var_header = _encode_utf8("MQTT") + struct.pack("!BBH", 4, flags, max(5, min(keepalive, 3600)))
-    body = var_header + bytes(payload)
-    return b"\x10" + _encode_remaining_length(len(body)) + body
-
-
-def build_subscribe_packet(packet_id: int, topics: list[str], qos: int = 1) -> bytes:
-    body = bytearray(struct.pack("!H", packet_id & 0xFFFF))
-    for topic in topics:
-        body.extend(_encode_utf8(topic))
-        body.append(qos & 0x03)
-    return b"\x82" + _encode_remaining_length(len(body)) + bytes(body)
-
-
-def build_puback_packet(packet_id: int) -> bytes:
-    return struct.pack("!BBH", 0x40, 2, packet_id & 0xFFFF)
-
-
-def _recv_exact(sock: socket.socket, count: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < count:
-        chunk = sock.recv(count - len(buf))
-        if not chunk:
-            raise EOFError("MQTT broker closed connection")
-        buf.extend(chunk)
-    return bytes(buf)
-
-
-def read_packet(sock: socket.socket) -> tuple[int, bytes]:
-    first = _recv_exact(sock, 1)[0]
-    multiplier = 1
-    remaining = 0
-    for _ in range(4):
-        encoded = _recv_exact(sock, 1)[0]
-        remaining += (encoded & 0x7F) * multiplier
-        if (encoded & 0x80) == 0:
-            break
-        multiplier *= 128
-    else:
-        raise ValueError("malformed MQTT remaining length")
-    if remaining > MAX_PACKET_BYTES:
-        raise ValueError("MQTT packet exceeds maximum allowed size")
-    body = _recv_exact(sock, remaining) if remaining > 0 else b""
-    return first, body
-
-
-def parse_publish(header_byte: int, body: bytes) -> tuple[str, int, int | None, bytes]:
-    qos = (header_byte >> 1) & 0x03
-    if len(body) < 2:
-        raise ValueError("truncated MQTT PUBLISH")
-    topic_len = struct.unpack("!H", body[:2])[0]
-    pos = 2 + topic_len
-    if pos > len(body):
-        raise ValueError("truncated MQTT PUBLISH topic")
-    topic = body[2:pos].decode("utf-8", errors="replace")
-    packet_id = None
-    if qos > 0:
-        if pos + 2 > len(body):
-            raise ValueError("truncated MQTT PUBLISH packet id")
-        packet_id = struct.unpack("!H", body[pos : pos + 2])[0]
-        pos += 2
-    return topic, qos, packet_id, body[pos:]
-
-
-def _extract_topic_metadata(topic: str) -> tuple[str | None, str | None]:
-    """표준 토픽 패턴(v3/app/devices/<id>/up, aiot/sensors/<id>/<table>)에서 장비·테이블을 보완한다."""
+def _extract_topic_metadata(topic: str) -> tuple[str | None, str | None, str | None]:
+    """토픽 패턴({app_eui}/{dev_eui}/up, v3/.../devices/<id>/up, aiot/sensors/<id>/<table>)에서 식별자를 추출한다."""
     parts = [p for p in topic.strip("/").split("/") if p]
     if len(parts) >= 4 and parts[0] == "v3" and "devices" in parts:
         idx = parts.index("devices")
         if idx + 1 < len(parts):
-            return parts[idx + 1], None
+            dev_id = parts[idx + 1]
+            candidate_eui = dev_id[4:] if dev_id.lower().startswith("eui-") else dev_id
+            dev_eui = candidate_eui.lower() if _EUI16_RE.fullmatch(candidate_eui) else None
+            return dev_id, dev_eui, None
     if len(parts) >= 3 and parts[0] == "aiot" and parts[1] == "sensors":
-        return parts[2], (parts[3] if len(parts) >= 4 else None)
+        dev_id = parts[2]
+        dev_eui = dev_id.lower() if _EUI16_RE.fullmatch(dev_id) else None
+        return dev_id, dev_eui, (parts[3] if len(parts) >= 4 else None)
     if len(parts) >= 2 and parts[-1] in {"up", "uplink", "telemetry", "reading"}:
-        return parts[-2], None
-    return None, None
+        dev_id = parts[-2]
+        dev_eui = dev_id.lower() if _EUI16_RE.fullmatch(dev_id) else None
+        return dev_id, dev_eui, None
+    return None, None, None
 
 
 def mqtt_message_to_sensor_payload(topic: str, payload_bytes: bytes) -> dict[str, Any]:
     """MQTT 수신 바이트(파싱된 JSON 또는 Raw TLV)를 /api/v1/sensor-readings 요청 본문으로 변환한다."""
-    topic_dev, topic_table = _extract_topic_metadata(topic)
+    topic_dev, topic_eui, topic_table = _extract_topic_metadata(topic)
     parsed: Any = None
     try:
         parsed = json.loads(payload_bytes.decode("utf-8"))
@@ -166,18 +99,26 @@ def mqtt_message_to_sensor_payload(topic: str, payload_bytes: bytes) -> dict[str
     if isinstance(parsed, dict):
         result = dict(parsed)
         result.setdefault("mqtt_topic", topic)
-        if topic_dev and not any(result.get(k) for k in ("device_id", "dev_eui", "devEui", "devEUI", "end_device_ids", "deviceInfo")):
+        if topic_dev and not any(
+            result.get(k) for k in ("device_id", "dev_eui", "devEui", "devEUI", "end_device_ids", "deviceInfo")
+        ):
             result["device_id"] = topic_dev
+        # dcaLPWAN 업링크에서 토픽({app_eui}/{dev_eui}/up)에만 dev_eui가 있을 때도 원문 추적을 위해 보강한다.
+        if topic_eui and not any(result.get(k) for k in ("dev_eui", "devEui", "devEUI")):
+            result["dev_eui"] = topic_eui
         if topic_table and not any(result.get(k) for k in ("table", "tableName")):
             result["table"] = topic_table
         return result
 
-    return {
+    body: dict[str, Any] = {
         "device_id": topic_dev or "mqtt-sensor",
         "table": topic_table,
         "raw_tlv_base64": base64.b64encode(payload_bytes).decode("ascii"),
         "mqtt_topic": topic,
     }
+    if topic_eui:
+        body["dev_eui"] = topic_eui
+    return body
 
 
 def post_sensor_reading(api_url: str, token: str, payload: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
@@ -195,6 +136,25 @@ def post_sensor_reading(api_url: str, token: str, payload: dict[str, Any], timeo
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _create_paho_client(mqtt: Any, client_id: str) -> Any:
+    try:
+        return mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=client_id,
+            protocol=mqtt.MQTTv311,
+        )
+    except AttributeError:
+        return mqtt.Client(client_id=client_id, protocol=mqtt.MQTTv311)
+
+
+def _reason_code_int(reason_code: Any) -> int:
+    val = getattr(reason_code, "value", reason_code)
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 1
+
+
 def run_mqtt_session(
     *,
     host: str,
@@ -209,64 +169,92 @@ def run_mqtt_session(
     stop_event: Any = None,
     max_messages: int | None = None,
 ) -> int:
-    """단일 MQTT v3.1.1 세션을 연결해 메시지를 구독·전달한다."""
-    sock = socket.create_connection((host, port), timeout=10.0)
-    try:
-        if ca_file is not None:
-            ctx = ssl.create_default_context(cafile=str(ca_file))
-            sock = ctx.wrap_socket(sock, server_hostname=host)
-        sock.settimeout(10.0)
-        sock.sendall(build_connect_packet(client_id, keepalive=keepalive, username=username, password=password))
-        hdr, body = read_packet(sock)
-        if (hdr & 0xF0) != 0x20 or len(body) != 2 or body[1] != 0:
-            code = body[1] if len(body) >= 2 else -1
-            raise RuntimeError(f"MQTT CONNACK rejected (rc={code})")
+    """paho-mqtt 클라이언트로 단일 MQTT v3.1.1 세션을 구동하고 QoS 1 수동 ACK로 유실을 방지한다."""
+    mqtt = load_paho_mqtt()
+    client = _create_paho_client(mqtt, client_id)
+    # 로컬 API 저장 성공 후에만 QoS 1 PUBACK을 보내 일시 장애 시 브로커 메시지가 증발하지 않게 한다.
+    has_manual_ack = hasattr(client, "manual_ack_set") and hasattr(client, "ack")
+    if has_manual_ack:
+        client.manual_ack_set(True)
 
-        sock.sendall(build_subscribe_packet(1, topics, qos=1))
-        sub_hdr, _ = read_packet(sock)
-        if (sub_hdr & 0xF0) != 0x90:
-            raise RuntimeError("MQTT SUBACK expected")
+    if username:
+        client.username_pw_set(username, password)
+    if ca_file is not None:
+        client.tls_set(ca_certs=str(ca_file))
 
+    connected = False
+    connect_error: list[RuntimeError] = []
+    disconnected = False
+    delivered = 0
+
+    def _on_connect(cli: Any, _userdata: Any, _flags: Any, reason_code: Any, *_extra: Any) -> None:
+        nonlocal connected
+        rc = _reason_code_int(reason_code)
+        if rc != 0:
+            connect_error.append(RuntimeError(f"MQTT CONNACK rejected (rc={rc})"))
+            return
+        connected = True
+        cli.subscribe([(t, 1) for t in topics])
         logger.info("MQTT 브로커 연결 완료: %s:%d topics=%s", host, port, ",".join(topics))
-        last_tx = time.monotonic()
-        delivered = 0
+
+    def _on_disconnect(_cli: Any, _userdata: Any, *_args: Any) -> None:
+        nonlocal disconnected
+        disconnected = True
+
+    def _on_message(cli: Any, _userdata: Any, msg: Any) -> None:
+        nonlocal delivered
+        try:
+            on_message(msg.topic, bytes(msg.payload))
+        except Exception as exc:
+            logger.warning("센서 메시지 전달 실패 (topic=%s): %s", msg.topic, exc)
+            return
+        if has_manual_ack and getattr(msg, "qos", 0) >= 1:
+            cli.ack(msg.mid, msg.qos)
+        delivered += 1
+
+    client.on_connect = _on_connect
+    client.on_disconnect = _on_disconnect
+    client.on_message = _on_message
+
+    safe_keepalive = max(5, min(int(keepalive), 3600))
+    client.connect(host, int(port), keepalive=safe_keepalive)
+    try:
+        deadline = time.monotonic() + 10.0
+        while not connected and not connect_error and not disconnected:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("MQTT CONNACK timeout")
+            rc = client.loop(timeout=0.2)
+            if rc != mqtt.MQTT_ERR_SUCCESS:
+                raise RuntimeError(f"MQTT handshake failed (rc={rc})")
+        if connect_error:
+            raise connect_error[0]
+
         while not (stop_event is not None and stop_event.is_set()):
-            now = time.monotonic()
-            if now - last_tx >= max(5.0, keepalive * 0.7):
-                sock.sendall(b"\xc0\x00")  # PINGREQ
-                last_tx = now
-            readable, _, _ = select.select([sock], [], [], 1.0)
-            if not readable:
-                continue
-            hdr, body = read_packet(sock)
-            pkt_type = hdr & 0xF0
-            if pkt_type == 0x30:  # PUBLISH
-                topic, qos, pkt_id, payload_bytes = parse_publish(hdr, body)
-                if qos == 1 and pkt_id is not None:
-                    sock.sendall(build_puback_packet(pkt_id))
-                    last_tx = time.monotonic()
-                try:
-                    on_message(topic, payload_bytes)
-                except Exception as exc:
-                    logger.warning("센서 메시지 전달 실패 (topic=%s): %s", topic, exc)
-                delivered += 1
+            if max_messages is not None and delivered >= max_messages:
+                # 대기 중인 QoS 1 PUBACK 패킷이 소켓으로 완전히 송출되도록 loop_write를 먼저 수행한다.
+                client.loop_write()
+                break
+            if disconnected:
+                raise RuntimeError("MQTT broker disconnected")
+            rc = client.loop(timeout=0.5)
+            if rc != mqtt.MQTT_ERR_SUCCESS:
                 if max_messages is not None and delivered >= max_messages:
                     break
-            elif pkt_type == 0xD0:  # PINGRESP
-                continue
-        try:
-            sock.sendall(b"\xe0\x00")  # DISCONNECT
-        except OSError:
-            pass
+                raise RuntimeError(f"MQTT loop error (rc={rc})")
         return delivered
     finally:
         try:
-            sock.close()
-        except OSError:
+            client.loop_write()
+            client.disconnect()
+            client.loop_write()
+        except Exception:
             pass
 
 
 def _load_env_file(path: Path) -> dict[str, str]:
+    """python-dotenv 없이 0600 소유자 전용 env 파일만 안전하게 파싱한다."""
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("private owned env file (0600) required")
@@ -304,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     env = _load_env_file(args.env_file)
     host = env.get("MQTT_HOST", "").strip()
     port = int(env.get("MQTT_PORT", "1883"))
-    topics = [t.strip() for t in env.get("MQTT_TOPICS", "#").split(",") if t.strip()]
+    topics = [t.strip() for t in env.get("MQTT_TOPICS", "+/+/up,v3/#,aiot/sensors/#").split(",") if t.strip()]
     api_url = env.get("ARCHIVE_API_URL", "http://127.0.0.1:8090/api/v1/sensor-readings").strip()
     token_file = Path(env["ARCHIVE_TOKEN_FILE"])
     ca_file = Path(env["MQTT_CA_FILE"]) if env.get("MQTT_CA_FILE") else None
@@ -314,9 +302,6 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("MQTT_HOST, MQTT_PORT, MQTT_TOPICS required")
 
     token = _read_token_file(token_file)
-
-    import threading
-
     stop = threading.Event()
 
     def _handle_stop(_sig: int, _frame: Any) -> None:

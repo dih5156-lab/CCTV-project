@@ -2792,6 +2792,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         face_unknown: "미등록 얼굴",
         tilt_alert: "기울기 이상",
         temperature_alert: "온도 이상",
+        vibration_alert: "진동·충격 이상",
+        fire_alarm: "화재 경보",
         sensor_temperature: "온도 이상",
         sensor_event: "센서 이벤트",
         person: "사람",
@@ -4277,7 +4279,9 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const preferred = [
         "temperature", "temperature_c", "humidity", "humidity_pct",
         "angle_x", "angle_x_deg", "angle_y", "angle_y_deg",
+        "acc_x_g", "acc_y_g", "acc_z_g",
         "fire_alarm", "event_code", "battery", "battery_level_pct",
+        "f_port", "f_cnt", "raw_hex",
       ];
       const formatVal = (value) => (typeof value === "number" && !Number.isInteger(value) ? value.toFixed(2) : value);
       const formatPart = (key, value) => `${escapeHtml(key)}=${escapeHtml(formatVal(value))}`;
@@ -4292,6 +4296,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
     function sensorStatusBadge(item) {
       const data = item?.data && typeof item.data === "object" ? item.data : {};
       const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
+      if (item?.status === "unparsed") return badge("미해석(원문)", "warn");
       if (item?.status === "alert") return badge(eventLabel(item.event_type), statusTone(item.severity || "warning"));
       if (item?.event_type) return badge(eventLabel(item.event_type), statusTone(item.severity || "normal"));
       const temp = Number(data.temperature);
