@@ -2793,6 +2793,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         tilt_alert: "기울기 이상",
         temperature_alert: "온도 이상",
         vibration_alert: "진동·충격 이상",
+        o2_alert: "산소 농도 이상",
+        co_alert: "일산화탄소 이상",
         fire_alarm: "화재 경보",
         sensor_temperature: "온도 이상",
         sensor_event: "센서 이벤트",
@@ -4277,8 +4279,9 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
     function sensorValueSummary(data) {
       const source = data && typeof data === "object" && !Array.isArray(data) ? data : {};
       const preferred = [
+        "co_ppm", "co_status", "o2_pct", "o2_status",
         "temperature", "temperature_c", "humidity", "humidity_pct",
-        "angle_x", "angle_x_deg", "angle_y", "angle_y_deg",
+        "tilt_deg", "angle_x", "angle_x_deg", "angle_y", "angle_y_deg",
         "acc_x_g", "acc_y_g", "acc_z_g",
         "fire_alarm", "event_code", "battery", "battery_level_pct",
         "f_port", "f_cnt", "raw_hex",

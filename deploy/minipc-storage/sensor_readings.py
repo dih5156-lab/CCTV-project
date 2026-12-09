@@ -41,6 +41,7 @@ _DIRECT_SENSOR_KEYS = (
     "angle_x_deg",
     "angle_y",
     "angle_y_deg",
+    "tilt_deg",
     "tilt_x",
     "tilt_y",
     "x_angle",
@@ -51,6 +52,13 @@ _DIRECT_SENSOR_KEYS = (
     "acc_x",
     "acc_y",
     "acc_z",
+    "gyro_x_dps",
+    "gyro_y_dps",
+    "gyro_z_dps",
+    "co_ppm",
+    "co",
+    "o2_pct",
+    "o2",
     "fire_alarm",
     "event_code",
     "code",
@@ -204,6 +212,35 @@ def classify_sensor_payload(payload: dict[str, Any], data: dict[str, Any] | None
             }
         )
 
+    # 산업안전보건기준에 관한 규칙 제618조(적정공기: O2 18%~23.5%, CO 30ppm 미만) 및 고용노동부 STEL(CO 200ppm) 기준 적용
+    o2_pct = _first_float(readings, ("o2_pct", "o2"))
+    if o2_pct is not None and 0.0 <= o2_pct <= 100.0:
+        if o2_pct < 18.0:
+            candidates.append(
+                {"status": "alert", "severity": "critical", "event_type": "o2_alert", "reason": f"o2_pct={o2_pct:g} < 18"}
+            )
+        elif o2_pct >= 23.5:
+            candidates.append(
+                {"status": "alert", "severity": "critical", "event_type": "o2_alert", "reason": f"o2_pct={o2_pct:g} >= 23.5"}
+            )
+        elif o2_pct < 19.5:
+            candidates.append(
+                {"status": "alert", "severity": "warning", "event_type": "o2_alert", "reason": f"o2_pct={o2_pct:g} < 19.5"}
+            )
+
+    co_ppm = _first_float(readings, ("co_ppm", "co"))
+    if co_ppm is not None and 0.0 <= co_ppm <= 10000.0 and co_ppm >= 30.0:
+        co_sev = "critical" if co_ppm >= 200.0 else "warning"
+        co_threshold = "200" if co_sev == "critical" else "30"
+        candidates.append(
+            {
+                "status": "alert",
+                "severity": co_sev,
+                "event_type": "co_alert",
+                "reason": f"co_ppm={co_ppm:g} >= {co_threshold}",
+            }
+        )
+
     _ = _first_float(readings, ("humidity", "humidity_pct"))
     temperature = _first_float(readings, ("temperature", "temperature_c", "temp"))
     if temperature is not None and temperature >= 50.0:
@@ -220,8 +257,9 @@ def classify_sensor_payload(payload: dict[str, Any], data: dict[str, Any] | None
 
     angle_x = _first_float(readings, ("angle_x", "angle_x_deg", "tilt_x", "x_angle"), max_abs=180.0)
     angle_y = _first_float(readings, ("angle_y", "angle_y_deg", "tilt_y", "y_angle"), max_abs=180.0)
-    if angle_x is not None or angle_y is not None:
-        peak_tilt = max(abs(angle_x or 0.0), abs(angle_y or 0.0))
+    tilt_deg = _first_float(readings, ("tilt_deg",), max_abs=180.0)
+    if angle_x is not None or angle_y is not None or tilt_deg is not None:
+        peak_tilt = max(abs(angle_x or 0.0), abs(angle_y or 0.0), abs(tilt_deg or 0.0))
         if peak_tilt >= 30.0:
             tilt_sev = "critical" if peak_tilt >= 45.0 else "warning"
             tilt_threshold = "45" if tilt_sev == "critical" else "30"

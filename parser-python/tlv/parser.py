@@ -15,6 +15,7 @@ TLV 구조 개요:
 """
 
 import logging
+import math
 import struct
 from typing import Any, List, Optional, Tuple
 
@@ -26,6 +27,134 @@ logger = logging.getLogger(__name__)
 # 허용된 테이블 ID 목록
 # Go: var AllowedTable = []int{3, 34950, 34952, 34954, 34955, 34956, 34957, 34958}
 ALLOWED_TABLE = [3, 34950, 34952, 34954, 34955, 34956, 34957, 34958]
+
+# 표준화과제 LoRa 프로토콜(Object ID 34959 / 0x888F, 고정 40바이트 Big-Endian) 상수
+FIXED_TABLE_34959 = 34959
+FIXED_34959_LEN = 40
+_GAS_SENTINELS = {10000: "error", 20000: "busy", 30000: "timeout"}
+_MEMS_SENTINELS = {1000000: "error", 2000000: "busy", 30000000: "timeout"}
+
+
+def _crc16_ccitt_false(payload: bytes) -> int:
+    """34959 고정 프레임 무결성 검증용 CRC-16/CCITT-FALSE(poly=0x1021, init=0xFFFF)를 계산한다."""
+    crc = 0xFFFF
+    for byte in payload:
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def _decode_fixed_34959(buffer: bytes) -> "ParsedData":
+    """Object 34959(0x888F) DGM10 가스 + LSM6DSO 6축 MEMS 고정 40바이트 프레임을 디코딩한다.
+
+    규격서 제약:
+      - 에러 센티넬(가스 10000/20000/30000, MEMS 1000000/2000000/30000000)은 실제 측정치에서 제외해 오경보를 막는다.
+      - LSM6DSO Acc 측정 실패 시 온도·자이로·기울기를 모두 에러 처리한다.
+      - 정상 중력 범위(0.5g~1.5g)에서는 장착 기준축(+Y=1G) 대비 경사각(angle_x_deg, angle_y_deg, tilt_deg)을 환산한다.
+    """
+    if len(buffer) != FIXED_34959_LEN:
+        raise ValueError(
+            f"invalid t34959 length: expected {FIXED_34959_LEN} bytes, got {len(buffer)}"
+        )
+
+    expected_crc = _crc16_ccitt_false(buffer[:38])
+    actual_crc = struct.unpack(">H", buffer[38:40])[0]
+    if actual_crc != expected_crc:
+        raise ValueError(
+            f"t34959 CRC16 mismatch: expected 0x{expected_crc:04x}, got 0x{actual_crc:04x}"
+        )
+
+    (
+        _obj_id,
+        co_raw,
+        o2_raw,
+        h2s_raw,
+        co2_raw,
+        temp_raw,
+        acc_x_mg,
+        acc_y_mg,
+        acc_z_mg,
+        gyro_x_mdps,
+        gyro_y_mdps,
+        gyro_z_mdps,
+        reserved_raw,
+        crc_raw,
+    ) = struct.unpack(">HHHHHhiiiiiiHH", buffer)
+
+    data: dict[str, Any] = {"tableName": "t34959"}
+
+    if co_raw in _GAS_SENTINELS or co_raw > 10000:
+        data["co_status"] = _GAS_SENTINELS.get(co_raw, "out_of_range")
+    else:
+        data["co_ppm"] = round(co_raw * 0.1, 1)
+        data["co_status"] = "ok"
+
+    if o2_raw in _GAS_SENTINELS or o2_raw > 2500:
+        data["o2_status"] = _GAS_SENTINELS.get(o2_raw, "out_of_range")
+    else:
+        data["o2_pct"] = round(o2_raw * 0.01, 2)
+        data["o2_status"] = "ok"
+
+    if h2s_raw in _GAS_SENTINELS:
+        data["h2s_status"] = _GAS_SENTINELS[h2s_raw]
+    else:
+        data["h2s_raw"] = h2s_raw
+
+    if co2_raw in _GAS_SENTINELS:
+        data["co2_status"] = _GAS_SENTINELS[co2_raw]
+    else:
+        data["co2_raw"] = co2_raw
+
+    acc_raws = (acc_x_mg, acc_y_mg, acc_z_mg)
+    acc_err = next(
+        (_MEMS_SENTINELS.get(v, "error") for v in acc_raws if v in _MEMS_SENTINELS or abs(v) >= 1000000),
+        None,
+    )
+    if acc_err is not None:
+        # 규격서 부가설명: LSM6DSO Acc 측정 실패 시 온도·자이로도 전부 에러 처리한다.
+        data["mems_status"] = acc_err
+    else:
+        data["mems_status"] = "ok"
+        if -4000 <= temp_raw <= 8500:
+            data["temperature_c"] = round(temp_raw * 0.01, 2)
+        else:
+            data["temp_status"] = "out_of_range"
+
+        acc_x_g = round(acc_x_mg / 1000.0, 4)
+        acc_y_g = round(acc_y_mg / 1000.0, 4)
+        acc_z_g = round(acc_z_mg / 1000.0, 4)
+        data["acc_x_g"] = acc_x_g
+        data["acc_y_g"] = acc_y_g
+        data["acc_z_g"] = acc_z_g
+
+        mag_g = math.sqrt(acc_x_g * acc_x_g + acc_y_g * acc_y_g + acc_z_g * acc_z_g)
+        if 0.5 <= mag_g <= 1.5:
+            data["angle_x_deg"] = round(math.degrees(math.atan2(acc_x_g, acc_y_g)), 2)
+            data["angle_y_deg"] = round(math.degrees(math.atan2(acc_z_g, acc_y_g)), 2)
+            data["tilt_deg"] = round(
+                math.degrees(math.atan2(math.hypot(acc_x_g, acc_z_g), acc_y_g)),
+                2,
+            )
+
+        gyro_raws = (gyro_x_mdps, gyro_y_mdps, gyro_z_mdps)
+        gyro_err = next(
+            (_MEMS_SENTINELS.get(v, "error") for v in gyro_raws if v in _MEMS_SENTINELS or abs(v) >= 1000000),
+            None,
+        )
+        if gyro_err is not None:
+            data["gyro_status"] = gyro_err
+        else:
+            data["gyro_x_dps"] = round(gyro_x_mdps / 1000.0, 3)
+            data["gyro_y_dps"] = round(gyro_y_mdps / 1000.0, 3)
+            data["gyro_z_dps"] = round(gyro_z_mdps / 1000.0, 3)
+
+    data["reserved"] = reserved_raw
+    data["crc16"] = f"0x{crc_raw:04x}"
+    return ParsedData("t34959", data)
 
 
 class TLVItem:
@@ -85,6 +214,10 @@ class Parser:
         """
         if len(buffer) < 7:
             raise ValueError(f"buffer too short: expected at least 7 bytes, got {len(buffer)}")
+
+        # 바이트 0..1이 0x888F(34959)이면 8바이트 LoRa 헤더 없는 40바이트 고정 프로토콜로 디코딩한다.
+        if struct.unpack(">H", buffer[:2])[0] == FIXED_TABLE_34959:
+            return _decode_fixed_34959(buffer)
 
         # 바이트 5,6에서 테이블 ID 추출 (Big-Endian uint16)
         # Go: decimalValue := int(binary.BigEndian.Uint16([]byte{buffer[5], buffer[6]}))

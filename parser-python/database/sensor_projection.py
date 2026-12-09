@@ -65,10 +65,19 @@ def ensure_projection_schema(db) -> None:
 
 def write_sensor_projection(db, ingest_id: str, projection_json: str) -> None:
     records = json.loads(projection_json)
+    sensor_rows = records.get("sensor_data") if isinstance(records, dict) else None
+    is_t34959_only = (
+        isinstance(records, dict)
+        and len(records) == 1
+        and isinstance(sensor_rows, list)
+        and len(sensor_rows) == 1
+        and isinstance(sensor_rows[0], dict)
+        and sensor_rows[0].get("object_id") == "34959"
+    )
     if (
         not isinstance(records, dict)
         or "sensor_data" not in records
-        or len(records) != 2
+        or (len(records) != 2 and not is_t34959_only)
     ):
         raise ValueError(
             "Projection must contain one typed row and one sensor_data row"

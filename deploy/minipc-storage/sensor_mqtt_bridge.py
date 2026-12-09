@@ -30,6 +30,8 @@ logger = logging.getLogger("minipc-sensor-mqtt")
 
 BUNDLED_PAHO_WHEEL = Path(__file__).resolve().parent / "vendor" / "paho_mqtt-2.1.0-py3-none-any.whl"
 _EUI16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+# 로컬 미니PC API 호출 시 환경변수 HTTP_PROXY로 루프백 요청·토큰이 우회 유출되지 않도록 프록시를 비활성화한다.
+_DIRECT_HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 ENV_KEYS = frozenset({
     "MQTT_HOST",
@@ -132,7 +134,7 @@ def post_sensor_reading(api_url: str, token: str, payload: dict[str, Any], timeo
             "Authorization": f"Bearer {token}",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _DIRECT_HTTP_OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

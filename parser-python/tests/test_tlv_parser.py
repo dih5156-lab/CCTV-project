@@ -266,3 +266,100 @@ def test_disallowed_table(parser):
     buf = bytes([0x00] * 7)  # byte[5]=0, byte[6]=0 → table 0 (not allowed)
     with pytest.raises(ValueError, match="not allowed"):
         parser.decode_lwm2m_tlv(buf, 8)
+
+
+def _crc16_ccitt_false(data: bytes) -> int:
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
+    return crc
+
+
+def _pack_t34959(
+    *,
+    co: int = 10,
+    o2: int = 2090,
+    h2s: int = 0,
+    co2: int = 0,
+    temp: int = 2407,
+    acc: tuple[int, int, int] = (9, 1006, 43),
+    gyro: tuple[int, int, int] = (595, 1234, 420),
+    reserved: int = 0,
+) -> bytes:
+    import struct
+
+    body = struct.pack(
+        ">HHHHHhiiiiiiH",
+        34959,
+        co,
+        o2,
+        h2s,
+        co2,
+        temp,
+        acc[0],
+        acc[1],
+        acc[2],
+        gyro[0],
+        gyro[1],
+        gyro[2],
+        reserved,
+    )
+    return body + struct.pack(">H", _crc16_ccitt_false(body))
+
+
+def test_table34959_live_fcnt6_and_fcnt33(parser):
+    """2026-12-09 실수신 FCnt 6(DGM10 타임아웃) 및 FCnt 33(정상 산소·온도·중력) 40바이트 프레임 검증."""
+    fcnt6 = decode_hex(
+        "888f7530753000000000097900000009000003e500000025000002270000056f0000025c0000b919"
+    )
+    res6 = parser.decode_lwm2m_tlv(fcnt6, 8)
+    assert res6 is not None
+    assert res6.table_name == "t34959"
+    assert "co_ppm" not in res6.data
+    assert "o2_pct" not in res6.data
+    assert res6.data["co_status"] == "timeout"
+    assert res6.data["o2_status"] == "timeout"
+    assert res6.data["temperature_c"] == pytest.approx(24.25)
+    assert res6.data["acc_y_g"] == pytest.approx(0.997)
+    assert res6.data["tilt_deg"] == pytest.approx(2.19, abs=0.05)
+
+    fcnt33 = decode_hex(
+        "888f000a082a00000000096700000009000003ee0000002b00000253000004d2000001a40000a2dc"
+    )
+    res33 = parser.decode_lwm2m_tlv(fcnt33, 0)
+    assert res33 is not None
+    assert res33.table_name == "t34959"
+    assert res33.data["co_ppm"] == pytest.approx(1.0)
+    assert res33.data["o2_pct"] == pytest.approx(20.9)
+    assert res33.data["temperature_c"] == pytest.approx(24.07)
+    assert res33.data["acc_x_g"] == pytest.approx(0.009)
+    assert res33.data["acc_y_g"] == pytest.approx(1.006)
+    assert res33.data["acc_z_g"] == pytest.approx(0.043)
+    assert res33.data["gyro_x_dps"] == pytest.approx(0.595)
+    assert res33.data["tilt_deg"] == pytest.approx(2.5, abs=0.05)
+
+
+def test_table34959_negative_temp_diagonal_tilt_mems_error_and_crc(parser):
+    """영하 온도(int16), 대각선 45도 기울기, Acc 에러 연쇄 차단 및 CRC16 불일치 거부 검증."""
+    tilted_cold = _pack_t34959(temp=-1234, acc=(500, 707, 500))
+    res = parser.decode_lwm2m_tlv(tilted_cold, 8)
+    assert res is not None
+    assert res.data["temperature_c"] == pytest.approx(-12.34)
+    assert res.data["tilt_deg"] == pytest.approx(45.0, abs=0.1)
+
+    mems_err = _pack_t34959(temp=2500, acc=(1000000, 1000, 0), gyro=(100, 200, 300))
+    res_err = parser.decode_lwm2m_tlv(mems_err, 8)
+    assert res_err is not None
+    assert res_err.data["mems_status"] == "error"
+    assert "temperature_c" not in res_err.data
+    assert "acc_x_g" not in res_err.data
+    assert "gyro_x_dps" not in res_err.data
+    assert "tilt_deg" not in res_err.data
+
+    corrupted = bytearray(tilted_cold)
+    corrupted[-1] ^= 0xFF
+    with pytest.raises(ValueError, match="CRC16"):
+        parser.decode_lwm2m_tlv(bytes(corrupted), 8)
+

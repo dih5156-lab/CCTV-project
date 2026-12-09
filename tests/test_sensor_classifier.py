@@ -102,6 +102,47 @@ def test_classify_sensor_payload_prioritizes_critical_over_warning():
     assert risk["event_type"] == "tilt_alert"
 
 
+def test_classify_sensor_payload_uses_composite_tilt_deg_for_diagonal_lean():
+    # X·Z 각 성분 경사는 35.3°(warning)지만 +Y 수직축 대비 합성 기울기(tilt_deg)가 45.0°면 critical로 판정한다.
+    risk = classify_sensor_payload(
+        {"data": {"angle_x_deg": 35.26, "angle_y_deg": 35.26, "tilt_deg": 45.0}}
+    )
+
+    assert risk["status"] == "alert"
+    assert risk["severity"] == "critical"
+    assert risk["event_type"] == "tilt_alert"
+
+
+def test_classify_sensor_payload_detects_standard_co_and_o2_gas_hazards():
+    normal = classify_sensor_payload({"data": {"co_ppm": 1.0, "o2_pct": 20.9}})
+    assert normal["status"] == "normal"
+
+    co_warn = classify_sensor_payload({"data": {"co_ppm": 30.0, "o2_pct": 20.9}})
+    assert co_warn["status"] == "alert"
+    assert co_warn["severity"] == "warning"
+    assert co_warn["event_type"] == "co_alert"
+
+    co_crit = classify_sensor_payload({"data": {"co_ppm": 200.0, "o2_pct": 20.9}})
+    assert co_crit["status"] == "alert"
+    assert co_crit["severity"] == "critical"
+    assert co_crit["event_type"] == "co_alert"
+
+    o2_warn = classify_sensor_payload({"data": {"co_ppm": 0.0, "o2_pct": 19.2}})
+    assert o2_warn["status"] == "alert"
+    assert o2_warn["severity"] == "warning"
+    assert o2_warn["event_type"] == "o2_alert"
+
+    o2_low_crit = classify_sensor_payload({"data": {"co_ppm": 0.0, "o2_pct": 17.9}})
+    assert o2_low_crit["status"] == "alert"
+    assert o2_low_crit["severity"] == "critical"
+    assert o2_low_crit["event_type"] == "o2_alert"
+
+    o2_high_crit = classify_sensor_payload({"data": {"co_ppm": 0.0, "o2_pct": 23.5}})
+    assert o2_high_crit["status"] == "alert"
+    assert o2_high_crit["severity"] == "critical"
+    assert o2_high_crit["event_type"] == "o2_alert"
+
+
 def test_classify_sensor_payload_keeps_explicit_event_type():
     risk = classify_sensor_payload({"type": "vibration_alert", "severity": "warn"})
 

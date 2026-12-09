@@ -23,6 +23,12 @@ class SensorRuleConfig:
     vibration_warning_delta_g: float = 0.5
     vibration_critical_delta_g: float = 1.0
     vibration_reference_g: float = 1.0
+    # 산업안전보건기준에 관한 규칙 제618조(적정공기) 및 고용노동부 노출기준(CO STEL 200ppm)·KOSHA 기준
+    o2_critical_low_pct: float = 18.0
+    o2_warning_low_pct: float = 19.5
+    o2_critical_high_pct: float = 23.5
+    co_warning_ppm: float = 30.0
+    co_critical_ppm: float = 200.0
 
 
 @dataclass
@@ -98,6 +104,8 @@ class SensorEventDetector:
             self._detect_tilt_alert,
             self._detect_temperature_alert,
             self._detect_vibration_alert,
+            self._detect_o2_alert,
+            self._detect_co_alert,
         ]
 
     def register_detector(
@@ -115,13 +123,39 @@ class SensorEventDetector:
                 events.append(event)
         return events
 
+    def _first_telemetry_float(
+        self,
+        reading: SensorReading,
+        keys: tuple[str, ...],
+        *,
+        min_value: Optional[float] = None,
+        max_value: Optional[float] = None,
+        max_abs: Optional[float] = None,
+    ) -> Optional[float]:
+        for key in keys:
+            if key not in reading.telemetry:
+                continue
+            raw = reading.telemetry.get(key)
+            if isinstance(raw, bool):
+                continue
+            parsed = self._coerce_float(
+                raw,
+                min_value=min_value,
+                max_value=max_value,
+                max_abs=max_abs,
+            )
+            if parsed is not None:
+                return parsed
+        return None
+
     def _detect_tilt_alert(self, reading: SensorReading) -> Optional[SensorAlertEvent]:
-        angle_x = self._coerce_float(reading.telemetry.get("angle_x"), max_abs=180.0)
-        angle_y = self._coerce_float(reading.telemetry.get("angle_y"), max_abs=180.0)
-        if angle_x is None and angle_y is None:
+        angle_x = self._first_telemetry_float(reading, ("angle_x", "angle_x_deg"), max_abs=180.0)
+        angle_y = self._first_telemetry_float(reading, ("angle_y", "angle_y_deg"), max_abs=180.0)
+        tilt_deg = self._first_telemetry_float(reading, ("tilt_deg",), max_abs=180.0)
+        if angle_x is None and angle_y is None and tilt_deg is None:
             return None
 
-        peak = max(abs(angle_x or 0.0), abs(angle_y or 0.0))
+        peak = max(abs(angle_x or 0.0), abs(angle_y or 0.0), abs(tilt_deg or 0.0))
         severity = self._threshold_severity(
             peak,
             warning_threshold=self.rules.tilt_warning_angle,
@@ -130,20 +164,24 @@ class SensorEventDetector:
         if severity is None:
             return None
 
+        telemetry: Dict[str, Any] = {
+            "angle_x_deg": angle_x,
+            "angle_y_deg": angle_y,
+        }
+        if tilt_deg is not None:
+            telemetry["tilt_deg"] = tilt_deg
         return self._build_alert_event(
             reading,
             event_type="tilt_alert",
             severity=severity,
             message="기울기 이상 감지",
-            telemetry={
-                "angle_x_deg": angle_x,
-                "angle_y_deg": angle_y,
-            },
+            telemetry=telemetry,
         )
 
     def _detect_temperature_alert(self, reading: SensorReading) -> Optional[SensorAlertEvent]:
-        temperature = self._coerce_float(
-            reading.telemetry.get("temperature"),
+        temperature = self._first_telemetry_float(
+            reading,
+            ("temperature", "temperature_c", "temp"),
             min_value=-50.0,
             max_value=150.0,
         )
@@ -164,6 +202,67 @@ class SensorEventDetector:
             severity=severity,
             message="온도 이상 감지",
             telemetry={"temperature_c": temperature},
+        )
+
+    def _detect_o2_alert(self, reading: SensorReading) -> Optional[SensorAlertEvent]:
+        """산업안전보건기준 제618조 산소결핍(<18%)·산소과잉(≥23.5%) 및 KOSHA 주의(<19.5%)를 판정한다."""
+        o2_pct = self._first_telemetry_float(
+            reading,
+            ("o2_pct", "o2"),
+            min_value=0.0,
+            max_value=100.0,
+        )
+        if o2_pct is None:
+            return None
+        if o2_pct < self.rules.o2_critical_low_pct:
+            return self._build_alert_event(
+                reading,
+                event_type="o2_alert",
+                severity="critical",
+                message="산소 결핍 위험 감지",
+                telemetry={"o2_pct": o2_pct},
+            )
+        if o2_pct >= self.rules.o2_critical_high_pct:
+            return self._build_alert_event(
+                reading,
+                event_type="o2_alert",
+                severity="critical",
+                message="산소 과잉 위험 감지",
+                telemetry={"o2_pct": o2_pct},
+            )
+        if o2_pct < self.rules.o2_warning_low_pct:
+            return self._build_alert_event(
+                reading,
+                event_type="o2_alert",
+                severity="warning",
+                message="산소 농도 저하 감지",
+                telemetry={"o2_pct": o2_pct},
+            )
+        return None
+
+    def _detect_co_alert(self, reading: SensorReading) -> Optional[SensorAlertEvent]:
+        """산업안전보건기준 제618조 일산화탄소(≥30ppm warning) 및 고용노동부 STEL(≥200ppm critical)을 판정한다."""
+        co_ppm = self._first_telemetry_float(
+            reading,
+            ("co_ppm", "co"),
+            min_value=0.0,
+            max_value=10000.0,
+        )
+        if co_ppm is None:
+            return None
+        severity = self._threshold_severity(
+            co_ppm,
+            warning_threshold=self.rules.co_warning_ppm,
+            critical_threshold=self.rules.co_critical_ppm,
+        )
+        if severity is None:
+            return None
+        return self._build_alert_event(
+            reading,
+            event_type="co_alert",
+            severity=severity,
+            message="일산화탄소 농도 이상 감지",
+            telemetry={"co_ppm": co_ppm},
         )
 
     def _detect_vibration_alert(self, reading: SensorReading) -> Optional[SensorAlertEvent]:

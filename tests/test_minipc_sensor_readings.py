@@ -32,9 +32,12 @@ import sensor_mqtt_bridge  # noqa: E402
 # parser-python/tests/test_tlv_parser.py 와 동일한 실물 LwM2M TLV 바이너리 픽스처
 TLV_HEX_TEMP_HUMID = "0065761000888a00c40041a80000c40142a00000e4668100000078e4158e68c0c24f"
 TLV_HEX_COMBO_TILT = "0008911000888d00c40041d85800c40142b0d627c4023fcd9413e4158e68c0c192"
-# 2026-12-09 실물 게이트웨이(dca-gateway-2, FPort 2, FCnt 33)에서 유입된 미해석 0x888F 40바이트 프레임
+# 2026-12-09 실물 게이트웨이(dca-gateway-2, FPort 2, FCnt 33) 0x888F(t34959) 40바이트 프레임
 LIVE_0X888F_HEX = "888f000a082a00000000096700000009000003ee0000002b00000253000004d2000001a40000a2dc"
 LIVE_0X888F_B64 = base64.b64encode(bytes.fromhex(LIVE_0X888F_HEX)).decode("ascii")
+# 미정의 테이블 또는 CRC 손상 프레임의 unparsed 보존 검증용 픽스처
+CORRUPTED_0X888F_HEX = LIVE_0X888F_HEX[:-2] + "00"
+CORRUPTED_0X888F_B64 = base64.b64encode(bytes.fromhex(CORRUPTED_0X888F_HEX)).decode("ascii")
 TEST_TOKEN = "s" * 48
 WRITE_TOKEN = "w" * 48
 
@@ -206,7 +209,7 @@ class MiniPCSensorReadingsTest(unittest.TestCase):
             self.assertEqual(by_eui["total"], 1)
             self.assertEqual(by_eui["items"][0]["device_id"], "pole-a-tilt-01")
 
-    def test_unparsed_0x888f_raw_payload_is_preserved_with_metadata(self):
+    def test_t34959_decoding_gas_tilt_alerts_and_unparsed_crc_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "archive"
             root.mkdir()
@@ -217,8 +220,8 @@ class MiniPCSensorReadingsTest(unittest.TestCase):
             )
             auth = f"Bearer {TEST_TOKEN}"
 
-            # 실물 dcaLPWAN 업링크 JSON(payload 키에 Base64 40바이트 0x888F 프레임 포함)
-            st, res = _wsgi_call(
+            # 1) 실물 dcaLPWAN 0x888F(t34959, FCnt 33) 프레임 정상 디코딩 검증
+            st, res_ok = _wsgi_call(
                 app,
                 "POST",
                 "/api/v1/sensor-readings",
@@ -234,24 +237,61 @@ class MiniPCSensorReadingsTest(unittest.TestCase):
                 auth=auth,
             )
             self.assertEqual(st, 200)
-            self.assertTrue(res["data"]["accepted"])
-            self.assertFalse(res["data"]["decoded_from_tlv"])
-            self.assertEqual(res["data"]["status"], "unparsed")
-            self.assertEqual(res["data"]["dev_eui"], "0080e11505c9e579")
-            self.assertEqual(res["data"]["data"]["dev_eui"], "0080e11505c9e579")
-            self.assertEqual(res["data"]["data"]["f_port"], 2)
-            self.assertEqual(res["data"]["data"]["f_cnt"], 33)
-            self.assertEqual(res["data"]["data"]["raw_hex"], LIVE_0X888F_HEX)
+            self.assertTrue(res_ok["data"]["decoded_from_tlv"])
+            self.assertEqual(res_ok["data"]["table"], "t34959")
+            self.assertEqual(res_ok["data"]["status"], "normal")
+            self.assertAlmostEqual(res_ok["data"]["data"]["co_ppm"], 1.0)
+            self.assertAlmostEqual(res_ok["data"]["data"]["o2_pct"], 20.9)
+            self.assertAlmostEqual(res_ok["data"]["data"]["temperature_c"], 24.07)
+            self.assertAlmostEqual(res_ok["data"]["data"]["tilt_deg"], 2.5, places=1)
+
+            # 2) 산소 결핍(17.5% < 18%) 및 CO 경고(45ppm) 위험 판정 검증
+            st, res_gas = _wsgi_call(
+                app,
+                "POST",
+                "/api/v1/sensor-readings",
+                body=json.dumps(
+                    {
+                        "device_id": "pole-gas-01",
+                        "table": "t34959",
+                        "data": {"co_ppm": 45.0, "o2_pct": 17.5, "temperature_c": 24.0},
+                    }
+                ).encode("utf-8"),
+                auth=auth,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(res_gas["data"]["status"], "alert")
+            self.assertEqual(res_gas["data"]["severity"], "critical")
+            self.assertEqual(res_gas["data"]["event_type"], "o2_alert")
+
+            # 3) CRC16이 깨진 0x888F 프레임은 오경보를 내지 않고 unparsed 원문 메타데이터로 보존된다.
+            st, res_bad = _wsgi_call(
+                app,
+                "POST",
+                "/api/v1/sensor-readings",
+                body=json.dumps(
+                    {
+                        "app_eui": "a000000000000001",
+                        "dev_eui": "0080e11505c9e579",
+                        "f_port": 2,
+                        "f_cnt_up": 34,
+                        "payload": CORRUPTED_0X888F_B64,
+                    }
+                ).encode("utf-8"),
+                auth=auth,
+            )
+            self.assertEqual(st, 200)
+            self.assertFalse(res_bad["data"]["decoded_from_tlv"])
+            self.assertEqual(res_bad["data"]["status"], "unparsed")
+            self.assertEqual(res_bad["data"]["dev_eui"], "0080e11505c9e579")
+            self.assertEqual(res_bad["data"]["data"]["f_port"], 2)
+            self.assertEqual(res_bad["data"]["data"]["f_cnt"], 34)
+            self.assertEqual(res_bad["data"]["data"]["raw_hex"], CORRUPTED_0X888F_HEX)
 
             st, listed = _wsgi_call(app, "GET", "/api/v1/sensor-readings", query="table=unparsed", auth=auth)
             self.assertEqual(st, 200)
             self.assertEqual(listed["total"], 1)
-            item = listed["items"][0]
-            self.assertEqual(item["status"], "unparsed")
-            self.assertEqual(item["dev_eui"], "0080e11505c9e579")
-            self.assertEqual(item["data"]["f_port"], 2)
-            self.assertEqual(item["data"]["f_cnt"], 33)
-            self.assertEqual(item["data"]["raw_hex"], LIVE_0X888F_HEX)
+            self.assertEqual(listed["items"][0]["data"]["raw_hex"], CORRUPTED_0X888F_HEX)
 
     def test_vibration_and_rotation_retention_and_write_token_separation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -359,7 +399,7 @@ class MiniPCSensorReadingsTest(unittest.TestCase):
                     raw_tlv = bytes.fromhex(TLV_HEX_TEMP_HUMID)
                     conn.sendall(_build_mqtt_publish("v3/smartpole/devices/lora-th-02/up", raw_tlv, qos=0))
 
-                    # 3) 실물 dcaLPWAN 0x888F 40바이트 미해석 프레임 (QoS 1 → unparsed 보존 + PUBACK 검증)
+                    # 3) 실물 dcaLPWAN 0x888F(t34959, FCnt 33) 40바이트 프레임 (QoS 1 → t34959 정상 디코딩 + PUBACK 검증)
                     msg3 = json.dumps(
                         {"f_port": 2, "f_cnt_up": 33, "payload": LIVE_0X888F_B64}
                     ).encode("utf-8")
@@ -398,15 +438,17 @@ class MiniPCSensorReadingsTest(unittest.TestCase):
                 self.assertEqual(received_puback, [7, 8])
 
                 req = urllib.request.Request(api_url, headers={"Authorization": f"Bearer {TEST_TOKEN}"})
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(req, timeout=5) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(body["total"], 3)
-                # 최신순: 0080e11505c9e579 (0x888F unparsed), lora-th-02 (TLV 파싱), pole-a-01 (고온 critical)
+                # 최신순: 0080e11505c9e579 (t34959 디코딩), lora-th-02 (t34954 디코딩), pole-a-01 (고온 critical)
                 self.assertEqual(body["items"][0]["dev_eui"], "0080e11505c9e579")
-                self.assertEqual(body["items"][0]["status"], "unparsed")
-                self.assertEqual(body["items"][0]["data"]["f_port"], 2)
-                self.assertEqual(body["items"][0]["data"]["f_cnt"], 33)
-                self.assertEqual(body["items"][0]["data"]["raw_hex"], LIVE_0X888F_HEX)
+                self.assertEqual(body["items"][0]["table"], "t34959")
+                self.assertEqual(body["items"][0]["status"], "normal")
+                self.assertAlmostEqual(body["items"][0]["data"]["co_ppm"], 1.0)
+                self.assertAlmostEqual(body["items"][0]["data"]["o2_pct"], 20.9)
+                self.assertAlmostEqual(body["items"][0]["data"]["temperature_c"], 24.07)
                 self.assertEqual(body["items"][1]["device_id"], "lora-th-02")
                 self.assertEqual(body["items"][1]["table"], "t34954")
                 self.assertAlmostEqual(body["items"][1]["data"]["temperature_c"], 21.0)
