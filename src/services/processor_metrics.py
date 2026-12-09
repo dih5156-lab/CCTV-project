@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import ThreadingMixIn
 from typing import Any
 
-from prometheus_client import CollectorRegistry, start_http_server
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 
 logger = logging.getLogger(__name__)
@@ -310,12 +314,55 @@ class ProcessorStatsCollector:
             yield age
 
 
+class _ThreadingMetricsServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def start_processor_metrics_server(processor: Any, port: int) -> Any:
-    """백그라운드 Prometheus HTTP 서버를 시작하고 서버 핸들을 반환한다."""
+    """백그라운드 Prometheus(/metrics) 및 라이브 박스(/detections) 루프백 HTTP 서버를 시작한다."""
     registry = CollectorRegistry(auto_describe=True)
     registry.register(ProcessorStatsCollector(processor))
     # 격리 엣지 시험은 loopback으로 제한하고 운영의 기존 바인딩 기본값은 유지한다.
     host = os.environ.get("METRICS_HOST", "0.0.0.0")
-    server, thread = start_http_server(port, addr=host, registry=registry)
+
+    class _MetricsHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0]
+            if path == "/detections":
+                # 별도 포트·인증서 없이 기존 루프백 메트릭 서버에서 메모리 최신 탐지 박스만 경량 JSON으로 제공한다.
+                getter = getattr(processor, "get_live_detections", None)
+                payload = getter() if callable(getter) else {"cameras": {}, "server_time": time.time()}
+                body = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path in ("/", "/metrics"):
+                body = generate_latest(registry)
+                self.send_response(200)
+                self.send_header("Content-Type", CONTENT_TYPE_LATEST)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = _ThreadingMetricsServer((host, port), _MetricsHandler)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.2},
+        name="ProcessorMetricsServer",
+        daemon=True,
+    )
+    thread.start()
     logger.info("CCTV processor Prometheus metrics server started: port=%s", port)
     return server, thread

@@ -1,8 +1,11 @@
 """세 장비·네 채널 인계 주소와 인증 격리의 필수 조건을 확인한다."""
 
+import base64
+import http.client
 import importlib
 import json
 import shutil
+import ssl
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -44,7 +47,7 @@ def test_four_pole_kit_uses_one_layout_for_every_processing_node(modules, tmp_pa
         channel_id="d-4", metrics_port=18785)
     assert cameras == [{"id": "d-4", "source": urls["d-4"]}]
     assert copied["camera_id"] == "d-4" and copied["metrics_url"].endswith(":18785/metrics")
-    assert env["DS_ROTATE_180_CAMERAS"] == "d-4"
+    assert env["DS_ROTATE_180_CAMERAS"] == ""
     product_main = tmp_path / "product/application/main.py"
     product_main.parent.mkdir(parents=True)
     product_main.touch()
@@ -301,19 +304,11 @@ def test_d_client_uses_abc_members_not_retired_or_local_endpoints(modules, tmp_p
     original = {'user': 'jetson-d', 'endpoints': [*topology.ENDPOINTS,
                 'https://192.168.88.175:12379']}
     monkeypatch.setattr(binding.client, 'settings', lambda root: (original, object()))
-    calls = []
-
-    def api(endpoint, context, route, payload):
-        calls.append((endpoint, route))
-        return {'token': 'fixture-token'}
-
-    monkeypatch.setattr(binding.client, 'api', api)
-    config, _, token = binding.binding_config(directory, source, 'jetson-d')
+    config, _, password = binding.binding_config(directory, source, 'jetson-d')
     assert config['endpoints'] == topology.ENDPOINTS
     assert len(topology.ENDPOINTS) == 3
     assert len(original['endpoints']) == 4
-    assert calls == [(topology.ENDPOINTS[0], '/v3/auth/authenticate')]
-    assert token == 'fixture-token'
+    assert password == 'fixture-secret'
 
     assert config['cluster_id'] == '9876'
     owner_file = directory / 'owner-etcd.json'
@@ -329,12 +324,102 @@ def test_d_client_uses_abc_members_not_retired_or_local_endpoints(modules, tmp_p
         field.setattr(binding, 'CLUSTER_ID', '12345')
         with pytest.raises(ValueError, match='클러스터 ID 불일치'):
             binding.binding_config(directory, source, 'jetson-d')
-    assert len(calls) == 1
-
     missing_b = {'user': 'jetson-d', 'endpoints': [topology.ENDPOINTS[0], topology.ENDPOINTS[2]]}
     monkeypatch.setattr(binding.client, 'settings', lambda root: (missing_b, object()))
     with pytest.raises(ValueError, match='A/B/C'):
         binding.binding_config(directory, source, 'jetson-d')
+
+
+@pytest.mark.parametrize('fault,expected_poles,success', [
+    ('offline', 'ab', True), ('range_disconnect', 'ab', True), ('status_503', 'ab', True),
+    ('auth_504', 'ab', True), ('range_503', 'ab', True), ('two_offline', 'abc', True),
+    ('all_offline', 'abc', False), ('certificate', 'a', False), ('credentials', 'a', False),
+    ('cluster', 'a', False), ('range_cluster', 'a', False), ('generation', 'a', False),
+])
+def test_binding_only_advances_on_unavailable_members(modules, tmp_path, monkeypatch, fault, expected_poles, success):
+    """토큰 교체 전에 인증한 멤버에서 세대가 같은 담당권을 정족수로 조회해야 한다."""
+    topology, auth = modules
+    binding = importlib.import_module('bind_owner')
+    directory, source = tmp_path / 'roles', tmp_path / 'client'
+    directory.mkdir(mode=0o700)
+    source.mkdir(mode=0o700)
+    node = 'jetson-d'
+    endpoints = topology.ENDPOINTS
+    auth.save(directory / 'node.json', dict(node_id=node, machine_id=Path('/etc/machine-id').read_text().strip()))
+    for name in ('client.json', 'ca.crt', 'client.crt', 'client.key'):
+        auth.save(source / name, 'fixture')
+    auth.save(source / 'cluster.json', dict(cluster_id='1234'))
+    auth.save(source / 'credentials.json', {node: 'test-password'})
+    owner = dict(endpoints=endpoints, cluster_id='1234', controller_boot_id=binding.BOOT_ID,
+                 ca_file=str(source / 'ca.crt'), cert_file=str(source / 'client.crt'),
+                 key_file=str(source / 'client.key'), token_file=str(directory / 'etcd.token'))
+    auth.save(directory / 'owner-etcd.json', owner)
+    auth.save(directory / 'etcd.token', 'previous')
+    context = SimpleNamespace()
+    monkeypatch.setattr(binding.client, 'settings', lambda _path: (dict(user=node, endpoints=endpoints), context))
+    monkeypatch.setattr(ssl, 'create_default_context', lambda **kw: SimpleNamespace())
+    calls = []
+    routes = []
+
+    class Connection:
+        def __init__(self, host, port, **kwargs):
+            self.pole = 'abc'[endpoints.index(f'https://{host}:{port}')]
+            assert kwargs['context'] is context and kwargs['timeout'] == 5
+
+        def request(self, method, route, payload, headers):
+            assert method == 'POST'
+            body = json.loads(payload)
+            routes.append((self.pole, route))
+            self.status, self.data = 200, {}
+            if route == '/v3/maintenance/status':
+                calls.append(self.pole)
+                assert 'Authorization' not in headers and not body
+                if (fault == 'all_offline' or self.pole == 'a' and fault == 'offline'
+                        or self.pole in 'ab' and fault == 'two_offline'):
+                    raise ConnectionRefusedError
+                if fault == 'certificate':
+                    raise ssl.SSLCertVerificationError
+                self.data = dict(header=dict(cluster_id='999' if fault == 'cluster' else '1234'))
+                if self.pole == 'a' and fault == 'status_503':
+                    self.status = 503
+            elif route == '/v3/auth/authenticate':
+                assert body == dict(name=node, password='test-password')
+                self.data = dict(token='token-' + self.pole)
+                if fault == 'credentials':
+                    self.status = 401
+                elif self.pole == 'a' and fault == 'auth_504':
+                    self.status = 504
+            else:
+                assert route == '/v3/kv/range' and body['serializable'] is False
+                assert headers['Authorization'] == 'token-' + self.pole
+                if self.pole == 'a' and fault == 'range_disconnect':
+                    raise ConnectionResetError
+                if self.pole == 'a' and fault == 'range_503':
+                    self.status = 503
+                boot = 'other' if fault == 'generation' else binding.BOOT_ID
+                control = dict(controller_boot_id=boot, state=dict(controller_boot_id=boot))
+                value = base64.b64encode(json.dumps(control).encode()).decode()
+                self.data = dict(header=dict(cluster_id='999' if fault == 'range_cluster' else '1234', revision='7'),
+                                 kvs=[dict(key=body['key'], value=value, mod_revision='6')])
+
+        def getresponse(self):
+            return SimpleNamespace(status=self.status, read=lambda _limit: json.dumps(self.data).encode())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, 'HTTPSConnection', Connection)
+    if success:
+        binding.bind(directory, source, node, refresh=True)
+    else:
+        with pytest.raises((ConnectionError, ssl.SSLError, ValueError)):
+            binding.bind(directory, source, node, refresh=True)
+    assert calls == list(expected_poles)
+    assert (directory / 'etcd.token').read_text() == ('token-' + expected_poles[-1] if success else 'previous')
+    assert json.loads((directory / 'owner-etcd.json').read_text()) == owner
+    assert sorted(p.name for p in directory.iterdir()) == ['etcd.token', 'node.json', 'owner-etcd.json']
+    if fault in ('cluster', 'certificate'):
+        assert routes == [('a', '/v3/maintenance/status')]
 
 
 @pytest.mark.parametrize('change', ('expired', 'too_long', 'missing_camera', 'public', 'no_auth', 'wrong_path'))
@@ -442,7 +527,7 @@ def test_runtime_keeps_models_and_inference_but_isolates_outputs(modules, tmp_pa
     assert data['argv'][-2:] == original['argv'][-2:]
     assert data['argv'][4] == str(dest / 'cameras.json')
     assert data['cwd'] == str(dest / 'work')
-    assert env == {**environment, 'APPEARANCES_DB': str(dest / 'work/db.sqlite3')}
+    assert env == {**environment, 'DS_ROTATE_180_CAMERAS': '', 'APPEARANCES_DB': str(dest / 'work/db.sqlite3')}
     assert updated[0]['source'] == 'new-source'
     assert cameras[0]['source'] == 'old-source'
     assert original['argv'][4] == str(origin / 'cameras.json')

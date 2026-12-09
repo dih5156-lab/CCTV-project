@@ -269,6 +269,9 @@ class DeepStreamProcessor(BaseProcessor):
         self._tensor_probe_warned = False
         self._primary_detection_cache = {}
         self._primary_detection_lock = threading.Lock()
+        # 라이브 관제 1080p WebRTC 위 실시간 박스 오버레이용 최신 프레임 탐지(메모리 전용, GPU/디스크 비용 없음).
+        self._live_detections: Dict[str, Dict[str, Any]] = {}
+        self._live_detections_lock = threading.Lock()
         self._preview_enabled = self._env_bool("DS_PREVIEW_ENABLED", True)
         self._preview_camera_id: Optional[str] = None
         self._preview_max_fps = self._read_preview_max_fps()
@@ -925,6 +928,8 @@ class DeepStreamProcessor(BaseProcessor):
             # 재연결 전의 계산을 새 프레임에 재사용하지 않는다. 다른 채널은 필요하면 다시 계산한다.
             with self._get_primary_detection_lock():
                 self._primary_detection_cache.clear()
+            with self._get_live_detections_lock():
+                self._live_detections.pop(camera_id, None)
             self.track_manager.remove_camera(camera_id)
             self.violation_filter.purge(camera_id)
             self._debouncer.clear_camera(camera_id)
@@ -990,6 +995,8 @@ class DeepStreamProcessor(BaseProcessor):
 
         with self._get_primary_detection_lock():
             self._primary_detection_cache.clear()
+        with self._get_live_detections_lock():
+            self._live_detections.clear()
         self.running = True
         self.stop_event.clear()
         # 재시작 전 프레임을 새 파이프라인의 정상 처리 근거로 사용하지 않는다.
@@ -1055,6 +1062,8 @@ class DeepStreamProcessor(BaseProcessor):
         self._pipeline = None
         with self._get_primary_detection_lock():
             self._primary_detection_cache.clear()
+        with self._get_live_detections_lock():
+            self._live_detections.clear()
         self.event_publisher.disconnect()
         logger.info("DeepStreamProcessor 중지됨")
 
@@ -2353,14 +2362,92 @@ class DeepStreamProcessor(BaseProcessor):
             feature_flags_for_camera=self._feature_flags_for_camera,
         )
 
+    def _get_live_detections_lock(self) -> Any:
+        """__new__ 기반 경량 테스트에서도 라이브 탐지 캐시 락을 지연 초기화해 안전하게 반환한다."""
+        lock = getattr(self, "_live_detections_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._live_detections_lock = lock
+        if not hasattr(self, "_live_detections"):
+            self._live_detections = {}
+        return lock
+
+    def _record_live_detections(
+        self,
+        camera_name: str,
+        events: List[DetectionEvent],
+        *,
+        infer_done: bool = True,
+    ) -> None:
+        """현재 추론 프레임의 정규화 bbox·라벨을 메모리 캐시에 갱신한다."""
+        # interval>0 건너뛰기 프레임에서 빈 목록으로 덮어쓰면 라이브 박스가 깜빡이므로 추론 완료 프레임만 비운다.
+        if not infer_done and not events:
+            return
+        frame_width, frame_height = ds_element_config.streammux_dimensions()
+        fw = float(max(1, frame_width))
+        fh = float(max(1, frame_height))
+        priority = {"fall_detected": 0, "head": 1, "helmet": 2, "person": 3}
+        fall_ids = {
+            ev.object_id
+            for ev in events
+            if ev.event_type == EventType.FALL_DETECTED and ev.object_id is not None
+        }
+        items: List[Dict[str, Any]] = []
+        for ev in events:
+            # 같은 추적 인물에 낙상과 일반 사람 박스가 동시에 생기면 낙상 표시만 남겨 중복을 줄인다.
+            if ev.event_type == EventType.PERSON and ev.object_id is not None and ev.object_id in fall_ids:
+                continue
+            bx = max(0.0, min(1.0, float(ev.x) / fw))
+            by = max(0.0, min(1.0, float(ev.y) / fh))
+            bw = max(0.0, min(1.0 - bx, float(ev.width) / fw))
+            bh = max(0.0, min(1.0 - by, float(ev.height) / fh))
+            if bw <= 0.0 or bh <= 0.0:
+                continue
+            label = ev.event_type.value
+            conf = max(0.0, min(1.0, float(ev.confidence)))
+            items.append({
+                "label": label,
+                "confidence": round(conf, 3),
+                "box": [round(bx, 4), round(by, 4), round(bw, 4), round(bh, 4)],
+                "object_id": ev.object_id,
+            })
+        items.sort(key=lambda item: (priority.get(item["label"], 4), -item["confidence"]))
+        if len(items) > 32:
+            items = items[:32]
+        snapshot = {
+            "camera_id": camera_name,
+            "observed_at": time.time(),
+            "frame_width": int(frame_width),
+            "frame_height": int(frame_height),
+            "detections": items,
+        }
+        with self._get_live_detections_lock():
+            self._live_detections[camera_name] = snapshot
+
+    def get_live_detections(self, camera_id: Optional[str] = None) -> Dict[str, Any]:
+        """루프백 /detections 조회용 최신 프레임 탐지 스냅샷을 반환한다."""
+        with self._get_live_detections_lock():
+            if camera_id is not None:
+                entry = self._live_detections.get(camera_id)
+                cameras = {camera_id: dict(entry)} if entry is not None else {}
+            else:
+                cameras = {cam: dict(entry) for cam, entry in self._live_detections.items()}
+        return {"cameras": cameras, "server_time": time.time()}
+
     def _emit_tensor_events(
         self, batch_meta: Any, frame_meta: Any, camera_name: str,
         emit: Optional[Callable[[str, List[DetectionEvent]], None]] = None,
     ) -> int:
         """텐서 메타 기반 이벤트 생성/후처리를 수행하고 처리 건수를 반환한다."""
         # 배치 처리 시 기본·보조 모델 출력을 같은 프레임에서 먼저 대조한다.
-        if emit is None:
-            emit = self._apply_existing_event_pipeline
+        raw_emit = self._apply_existing_event_pipeline if emit is None else emit
+        frame_events: List[DetectionEvent] = []
+
+        def _collect_emit(cam: str, evs: List[DetectionEvent]) -> None:
+            if evs:
+                frame_events.extend(evs)
+            raw_emit(cam, evs)
+
         detected = emit_tensor_events(
             batch_meta=batch_meta,
             frame_meta=frame_meta,
@@ -2368,14 +2455,19 @@ class DeepStreamProcessor(BaseProcessor):
             pyds_module=pyds,
             detections_from_tensor=self._consume_primary_detections,
             add_osd_overlays=self._add_osd_overlays,
-            apply_existing_event_pipeline=emit,
+            apply_existing_event_pipeline=_collect_emit,
             feature_flags_for_camera=self._feature_flags_for_camera,
             event_type_for_label=self._event_type_for_label,
             object_meta_events_for_frame=self._object_meta_events_from_frame,
         )
         if self._crop_pose_enabled:
-            detected += self._emit_crop_pose_events(batch_meta, frame_meta, camera_name, emit)
-        detected += self._emit_helmet_object_events(batch_meta, frame_meta, camera_name, emit)
+            detected += self._emit_crop_pose_events(batch_meta, frame_meta, camera_name, _collect_emit)
+        detected += self._emit_helmet_object_events(batch_meta, frame_meta, camera_name, _collect_emit)
+        self._record_live_detections(
+            camera_name,
+            frame_events,
+            infer_done=bool(getattr(frame_meta, "bInferDone", True)),
+        )
         return detected
 
     def _emit_helmet_object_events(

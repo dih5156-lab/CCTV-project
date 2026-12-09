@@ -14,13 +14,16 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import ipaddress
 import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -243,13 +246,17 @@ def load_site_config(env_path: Path, base_env: Mapping[str, str] | None = None) 
             cameras=tuple(cameras),
         )
 
+    # 제어기 서비스·통신 인증과 미니PC 조회 경로는 같은 고정 포트를 사용한다.
+    controller_port = _require_port(_get("JETSON_CONTROLLER_PORT", "18443"), "JETSON_CONTROLLER_PORT")
+    if controller_port != 18443:
+        raise ValueError("현장 Jetson 제어기는 JETSON_CONTROLLER_PORT=18443 설정이 필요합니다")
     home_dir = (base_env or os.environ).get("HOME", str(Path.home()))
     return SiteConfig(
         subnet_prefix=subnet_prefix,
         auto_session_cidr=auto_cidr,
         operator_auto_cidr=op_cidr,
         jetson_user=jetson_user,
-        jetson_controller_port=_require_port(_get("JETSON_CONTROLLER_PORT", "18443"), "JETSON_CONTROLLER_PORT"),
+        jetson_controller_port=controller_port,
         minipc_https_port=_require_port(_get("MINIPC_HTTPS_PORT", "8443"), "MINIPC_HTTPS_PORT"),
         minipc_archive_port=_require_port(_get("MINIPC_ARCHIVE_PORT", "8090"), "MINIPC_ARCHIVE_PORT"),
         minipc_webrtc_port=_require_port(_get("MINIPC_WEBRTC_PORT", "18889"), "MINIPC_WEBRTC_PORT"),
@@ -262,10 +269,10 @@ def load_site_config(env_path: Path, base_env: Mapping[str, str] | None = None) 
         sender_identity_file=_get("SENDER_IDENTITY_FILE", f"/home/{jetson_user}/.ssh/minipc_sender"),
         sender_known_hosts=_get("SENDER_KNOWN_HOSTS", f"/home/{jetson_user}/.ssh/minipc_known_hosts"),
         # 경로를 생략한 현장 설정도 같은 USB의 설치본을 선택해야 한다.
-        minipc_bundle_dir=_get("MINIPC_BUNDLE_DIR", f"{home_dir}/minipc-four-pole-poc-20261204-rc2.2"),
+        minipc_bundle_dir=_get("MINIPC_BUNDLE_DIR", f"{home_dir}/minipc-four-pole-poc-20261209-field"),
         jetson_site_dir=_get("JETSON_SITE_DIR", f"{home_dir}/poc-setup/hitron-20261126"),
-        jetson_pkg_dir=_get("JETSON_PKG_DIR", f"{home_dir}/poc-setup/hitron-20261204/hitron-four-pole-jetson-20261204-rc2"),
-        jetson_install_dest=_get("JETSON_INSTALL_DEST", f"{home_dir}/four-pole-20261204-rc2"),
+        jetson_pkg_dir=_get("JETSON_PKG_DIR", f"{home_dir}/poc-setup/hitron-20261209/field-authority-drain-20261209"),
+        jetson_install_dest=_get("JETSON_INSTALL_DEST", f"{home_dir}/four-pole-20261209"),
         jetson_current_link=_get("JETSON_CURRENT_LINK", f"{home_dir}/four-pole-current"),
         jetson_control_plane_only=_parse_bool(env.get("JETSON_CONTROL_PLANE_ONLY", "0")),
         poles=poles,
@@ -448,6 +455,9 @@ def _cmd_install_minipc(cfg: SiteConfig, args: argparse.Namespace) -> int:
         str(cfg.minipc_archive_port),
         "--webrtc-port",
         str(cfg.minipc_webrtc_port),
+        # 숫자 주소만 전달하고 실제 RTSP 자격은 미니PC의 비공개 입력 파일에서 읽는다.
+        "--field-camera-hosts",
+        *(cam["host"] for cam in pole_cfg.cameras),
     ]
     if cfg.auto_session_cidr:
         cmd.extend(["--auto-session-cidr", cfg.auto_session_cidr])
@@ -481,56 +491,103 @@ def _cmd_setup_ssh(cfg: SiteConfig, args: argparse.Namespace) -> int:
     pub_key = Path(f"{identity}.pub")
     known_hosts = Path(cfg.sender_known_hosts).expanduser()
 
-    # 1. 송신키가 없으면 신규 생성 (이미 있으면 기존 키 재사용)
-    if not identity.exists():
-        if not args.dry_run:
-            identity.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _run_or_print(
-            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(identity)],
-            dry_run=args.dry_run,
-        )
-    else:
-        print(f"[SKIP] 기존 송신키 재사용: {identity}")
+    hosts = [cfg.poles[pole].minipc_ip for pole in POLES]
 
-    # 2. 대역 무관 사용을 위해 from= IP 제한 없이 미니PC 4대에 공개키 등록
-    targets = [f"{cfg.poles[p].minipc_user}@{cfg.poles[p].minipc_ip}" for p in POLES]
-    if not args.skip_copy_id:
-        for target in targets:
-            _run_or_print(["ssh-copy-id", "-i", str(pub_key), target], dry_run=args.dry_run)
-    else:
-        print("[SKIP] --skip-copy-id 지정으로 ssh-copy-id 생략 (기존 키 재사용, known_hosts만 갱신)")
+    def register_and_check(pins: Path) -> None:
+        # 공개키를 복사할 때도 최종 송신과 똑같은 신뢰 파일만 사용한다.
+        escaped = str(pins).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
+        options = ["-F", "/dev/null", "-o", "StrictHostKeyChecking=yes",
+                   "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no",
+                   "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "ConnectTimeout=5",
+                   "-o", f'UserKnownHostsFile="{escaped}"']
+        if not identity.exists():
+            if not args.dry_run:
+                identity.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _run_or_print(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(identity)],
+                          dry_run=args.dry_run)
+        for pole in POLES:
+            config = cfg.poles[pole]
+            target = f"{config.minipc_user}@{config.minipc_ip}"
+            if not args.skip_copy_id:
+                _run_or_print(["ssh-copy-id", "-i", str(pub_key), *options, target], dry_run=args.dry_run)
+            _run_or_print(["ssh", *options, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                           "-i", str(identity), target, "true"], dry_run=args.dry_run)
 
-    # 3. 현장 IP 기준 호스트키 고정 등록 (0600)
-    hosts = [cfg.poles[p].minipc_ip for p in POLES]
-    scan_cmd = ["ssh-keyscan", "-t", "ed25519", *hosts]
     if args.dry_run:
-        print(f"[DRY-RUN] {' '.join(shlex.quote(c) for c in scan_cmd)} > {shlex.quote(str(known_hosts))}")
-    else:
-        known_hosts.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        proc = subprocess.run(scan_cmd, check=True, capture_output=True, text=True)
-        if not proc.stdout.strip():
-            raise RuntimeError("ssh-keyscan 결과가 비어 있습니다. 미니PC 4대 SSH 포트를 확인하세요.")
-        _write_private(known_hosts, proc.stdout)
-        print(f"known_hosts 갱신 완료 (0600): {known_hosts}")
+        print("[DRY-RUN] 기존 미니PC 키 또는 현장 검증 공개키 대장을 확인한 후 네 장비를 인증합니다.")
+        register_and_check(known_hosts)
+        return 0
 
-    # 4. 비밀번호 없는 송신 경로 검증
-    for target in targets:
-        _run_or_print(
-            [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=yes",
-                "-i",
-                str(identity),
-                "-o",
-                f"UserKnownHostsFile={known_hosts}",
-                target,
-                f"echo OK:{target}",
-            ],
-            dry_run=args.dry_run,
-        )
+    # 최초 신뢰는 현장 대장의 공개키에서 가져오며 네트워크 조회로 대신하지 않는다.
+    inventory = {}
+    if args.trusted_hosts:
+        for line in args.trusted_hosts.expanduser().read_text().splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            fields = line.split()
+            if (len(fields) < 3 or fields[0] not in hosts or fields[1] != "ssh-ed25519"
+                    or fields[0] in inventory):
+                raise ValueError("현장 공개키 대장에는 각 미니PC의 IP와 Ed25519 공개키 한 줄이 필요합니다")
+            inventory[fields[0]] = fields[2]
+        if set(inventory) != set(hosts):
+            raise ValueError("현장 공개키 대장에 네 미니PC가 모두 있어야 합니다")
+
+    def read_active() -> bytes | None:
+        # 장치·FIFO·심볼릭 링크를 키 파일로 사용하거나 읽는 도중 대기하지 않는다.
+        try:
+            fd = os.open(known_hosts, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("미니PC 신뢰 파일은 일반 파일이어야 합니다")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                return stream.read()
+        finally:
+            os.close(fd)
+
+    known_hosts.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # 동시 설치가 서로의 신뢰 파일을 덮지 않도록 동일 경로의 검사와 교체를 직렬화한다.
+    lock = known_hosts.with_name(known_hosts.name + ".lock")
+    lock_flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(lock, lock_flags, 0o600), "rb") as guard:
+        if not stat.S_ISREG(os.fstat(guard.fileno()).st_mode):
+            raise ValueError("미니PC 신뢰 파일 잠금에는 일반 파일이 필요합니다")
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        original = read_active()
+        with tempfile.TemporaryDirectory(dir=known_hosts.parent) as tempdir:
+            staged = Path(tempdir) / "known_hosts"
+            staged.touch(mode=0o600)
+            staged.write_bytes(original or b"")
+            extra = []
+            for host in hosts:
+                # 해시 처리된 기존 호스트명과 별칭도 OpenSSH 규칙에 맞춰 조회한다.
+                found = subprocess.run(["ssh-keygen", "-F", host, "-f", str(staged)],
+                                       capture_output=True, text=True)
+                if found.returncode == 0:
+                    if inventory:
+                        entries = [line.split() for line in found.stdout.splitlines()
+                                   if line and not line.startswith("#")]
+                        keys = {row[2] for row in entries if len(row) >= 3 and row[1] == "ssh-ed25519"}
+                        if keys != {inventory[host]}:
+                            raise ValueError(f"{host}: 기존 호스트키가 현장 공개키 대장과 다릅니다")
+                elif found.returncode == 1 and not found.stderr.strip():
+                    if host not in inventory:
+                        raise ValueError(f"{host}: 최초 등록에는 --trusted-hosts 현장 공개키 대장이 필요합니다")
+                    extra.append(f"{host} ssh-ed25519 {inventory[host]}")
+                else:
+                    raise ValueError(f"{host}: 기존 호스트키를 읽을 수 없습니다")
+            if extra:
+                with staged.open("ab") as stream:
+                    if original and not original.endswith(b"\n"):
+                        stream.write(b"\n")
+                    stream.write(("\n".join(extra) + "\n").encode())
+            register_and_check(staged)
+            if read_active() != original:
+                raise ValueError("인증 도중 기존 미니PC 신뢰 파일이 변경됐습니다. 최신 대장 확인이 필요합니다")
+            if extra:
+                os.replace(staged, known_hosts)
+
     return 0
 
 
@@ -539,8 +596,10 @@ def _cmd_install_jetson(cfg: SiteConfig, args: argparse.Namespace) -> int:
     node_id = cfg.poles[pole].jetson_id
     site_dir = Path(args.site_dir or cfg.jetson_site_dir).expanduser()
     pkg_dir = Path(args.pkg_dir or cfg.jetson_pkg_dir).expanduser()
-    dest_dir = Path(args.dest or cfg.jetson_install_dest).expanduser()
+    dest_dir = Path(args.dest or cfg.jetson_install_dest).expanduser().absolute()
     current_link = Path(cfg.jetson_current_link).expanduser()
+    if os.path.lexists(current_link) and not current_link.is_symlink():
+        raise ValueError(f"현장 실행 링크 위치에 기존 파일 또는 디렉터리가 있습니다: {current_link}")
     site_json_path = site_dir / "site.json"
     site_output_dir = Path.home() / f"poc-site-{pole}-01"
 
@@ -590,8 +649,8 @@ def _cmd_install_jetson(cfg: SiteConfig, args: argparse.Namespace) -> int:
         inst_cmd.append("--control-plane-only")
     _run_or_print(inst_cmd, dry_run=args.dry_run, cwd=pkg_dir)
 
-    # 4. 현재 설치 심볼릭 링크 갱신
-    _run_or_print(["ln", "-sfn", str(dest_dir), str(current_link)], dry_run=args.dry_run)
+    # GNU ln의 -T로 동명의 디렉터리 안에 링크를 만들고 배포가 성공하는 일을 막는다.
+    _run_or_print(["ln", "-sfnT", str(dest_dir), str(current_link)], dry_run=args.dry_run)
     return 0
 
 
@@ -635,6 +694,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ssh = sub.add_parser("setup-ssh", help="Jetson에서 미니PC 4대 송신키 생성·등록·known_hosts 갱신")
     _add_env(p_ssh)
     p_ssh.add_argument("--skip-copy-id", action="store_true", help="대역만 바뀐 경우 키 재등록 생략, known_hosts만 갱신")
+    p_ssh.add_argument("--trusted-hosts", type=Path,
+                       help="장비에서 검증한 공개키 대장(미니PC IP ssh-ed25519 공개키, 네 줄)")
     p_ssh.add_argument("--dry-run", action="store_true", help="실제 실행 없이 명령만 출력")
 
     p_jetson = sub.add_parser("install-jetson", help="Jetson 4폴 설정 생성 및 패키지 설치 실행")
@@ -648,17 +709,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_jetson.add_argument("--control-plane-only", action="store_true", help="제어 평면 전용 모드 활성화")
     p_jetson.add_argument("--dry-run", action="store_true", help="실제 실행 없이 명령만 출력")
 
-    for name in ("prepare-control", "initialize-control", "start-member"):
+    p_units = sub.add_parser("render-services", help="설치된 폴의 부팅용 systemd 유닛 생성")
+    _add_env(p_units)
+    p_units.add_argument("--pole", choices=POLES, required=True)
+    p_units.add_argument("--output", type=Path, required=True)
+    p_units.add_argument("--member", type=Path, help="A/B/C의 기존 현장 멤버 디렉터리")
+
+    p_assign = sub.add_parser("assign-origin", help="준비된 신규 현장의 자기 폴 카메라 4개 최초 배정")
+    _add_env(p_assign)
+    p_assign.add_argument("--pole", choices=POLES, required=True)
+
+    for name in ("prepare-control", "initialize-control", "start-member", "resume-member"):
         group = sub.add_parser(name)
         _add_env(group)
         group.add_argument("--dry-run", action="store_true")
-        if name == "start-member":
+        if name in ("start-member", "resume-member"):
             group.add_argument("--pole", choices=("a", "b", "c"), required=True)
             group.add_argument("--member", type=Path, required=True)
         else:
             group.add_argument("--output", type=Path, required=True)
         if name == "prepare-control":
             group.add_argument("--probes", type=Path, required=True)
+        if name == "resume-member":
+            group.add_argument("--supervise", action="store_true", help="systemd에서 기존 멤버 종료를 감시")
 
     return parser
 
@@ -668,10 +741,29 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cfg = load_site_config(args.env)
 
-    if args.command in ("prepare-control", "initialize-control", "start-member"):
-        import field_cluster
-        field_cluster.run(cfg, args, _run_or_print)
+    if args.command == "assign-origin":
+        import field_assign
+
+        field_assign.run(cfg, args.pole)
         return 0
+    if args.command == "render-services":
+        from field_member import member_unit
+        from field_services import render_units
+
+        if (args.pole in ("a", "b", "c")) != (args.member is not None):
+            parser.error("A/B/C에는 --member가 필요하고 D에는 지정할 수 없습니다")
+        unit = member_unit(cfg, args.pole, args.member, args.env) if args.member else None
+        print(render_units(cfg, args.pole, args.output, member_unit=unit))
+        return 0
+    if args.command in ("prepare-control", "initialize-control", "start-member", "resume-member"):
+        import field_cluster
+        try:
+            return field_cluster.run(cfg, args, _run_or_print) or 0
+        except (FileNotFoundError, PermissionError, ValueError, KeyError) as exc:
+            if args.command != "resume-member":
+                raise
+            print(f"현장 멤버 복구 중단: {exc}", file=sys.stderr)
+            return 78
     if args.command == "show":
         return _cmd_show(cfg)
     if args.command == "render-site-json":

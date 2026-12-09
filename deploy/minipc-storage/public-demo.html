@@ -1328,7 +1328,8 @@
     .archive-only .tab:not(#tab-archive) { display: none; }
     .archive-only[data-live-streams="enabled"] #tab-live.active { display: block; padding: var(--space-14) var(--space-22); }
     .archive-only[data-live-streams="enabled"] #tab-live .monitoring-layout { grid-template-columns: minmax(0, 1fr); align-items: start; }
-    .archive-only[data-edge-gateway="enabled"] #tab-live .monitoring-layout { grid-template-columns: 280px minmax(0, 1fr); gap: var(--space-14); align-items: stretch; }
+    /* 현장 단독 관제 모드도 엣지 게이트웨이와 동일한 통합 인증·좌측 경고 기록·5개 핵심 탭 레이아웃을 사용한다. */
+    .archive-only:is([data-edge-gateway="enabled"], [data-standalone-console="enabled"]) #tab-live .monitoring-layout { grid-template-columns: 280px minmax(0, 1fr); gap: var(--space-14); align-items: stretch; }
     .archive-only[data-live-streams="enabled"] #tab-live .monitoring-aside { display: none; }
     .archive-only[data-live-streams="enabled"] #tab-live #camera-preview.camera-grid { display: grid; width: 100%; max-width: none; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-10); }
     /* 채널 카드 너비와 영상(16:9) 크기를 100% 일치시켜 우측·하단 검은 여백을 없앤다. */
@@ -1348,19 +1349,19 @@
     .live-event-log li.log-empty { display: block; cursor: default; }
     .live-event-log li small { grid-column: 2; color: var(--muted); }
     .live-event-log .log-empty { padding: var(--space-16) var(--space-12); color: var(--muted); font-size: 12px; }
-    @media (max-width: 1100px) { .archive-only[data-edge-gateway="enabled"] #tab-live .monitoring-layout { grid-template-columns: minmax(0, 1fr); } .live-event-log { max-height: 320px; } }
+    @media (max-width: 1100px) { .archive-only:is([data-edge-gateway="enabled"], [data-standalone-console="enabled"]) #tab-live .monitoring-layout { grid-template-columns: minmax(0, 1fr); } .live-event-log { max-height: 320px; } }
     .archive-only[data-live-streams="enabled"] #tab-live .camera-zoom-surface { cursor: zoom-in; }
     .archive-only[data-live-streams="enabled"] #tab-live .camera-caption { padding: var(--space-8) var(--space-12); display: flex; justify-content: space-between; align-items: center; gap: var(--space-8); flex-wrap: wrap; }
     .archive-only[data-live-streams="enabled"] #tab-live .camera-meta { display: inline-flex; align-items: center; gap: var(--space-6); flex-wrap: wrap; }
     .archive-only[data-live-streams="enabled"] #tab-live .camera-meta button { min-height: 28px; padding: 0 var(--space-10); font-size: 12px; }
-    .archive-only[data-edge-gateway="enabled"] .tab.active:not(#tab-archive):not(#tab-live) { display: grid; padding: var(--space-24) var(--space-28); }
+    .archive-only:is([data-edge-gateway="enabled"], [data-standalone-console="enabled"]) .tab.active:not(#tab-archive):not(#tab-live) { display: grid; padding: var(--space-24) var(--space-28); }
     .archive-only:is([data-node-status="enabled"], [data-automatic-mode="enabled"]) #tab-system.active { display: grid; padding: var(--space-24) var(--space-28); }
     .archive-only:is([data-node-status="enabled"], [data-automatic-mode="enabled"]):not([data-edge-gateway="enabled"]) #tab-system .system-diagnostics { display: none; }
     body.archive-only:not([data-automatic-mode="enabled"]) #automatic-mode-disclosure { display: none; }
     [data-node-login], [data-live-login], .archive-live-only { display: none; }
     [data-node-status="enabled"] [data-node-login] { display: flex; gap: var(--space-8); flex-wrap: wrap; padding: var(--space-16); }
     body.archive-only[data-live-streams="enabled"] [data-live-login] { display: flex; gap: var(--space-8); flex-wrap: wrap; align-items: center; padding: var(--space-14) var(--space-20); border-bottom: 1px solid var(--line-soft); background: var(--surface-3); }
-    body.archive-only[data-edge-gateway="enabled"] [data-live-login], body.archive-only[data-edge-gateway="enabled"] [data-node-login] { display: none !important; }
+    body.archive-only:is([data-edge-gateway="enabled"], [data-standalone-console="enabled"]) [data-live-login], body.archive-only:is([data-edge-gateway="enabled"], [data-standalone-console="enabled"]) [data-node-login] { display: none !important; }
     body.archive-only[data-live-streams="enabled"] .archive-live-only { display: inline-flex; }
     body.archive-only #reload-streams, body.archive-only:not([data-edge-gateway="enabled"]) .monitoring-aside [data-jump="events"] { display: none; }
     .console-auth-bar { display: flex; flex-wrap: wrap; gap: var(--space-10); align-items: center; padding: var(--space-10) var(--space-22); border-bottom: 1px solid var(--line-soft); background: var(--surface-3); }
@@ -1395,7 +1396,7 @@
     .node-card[data-freshness="stale"], .node-card[data-freshness="pending"] { opacity: .65; }
     .archive-only .nav button:disabled { background: transparent; color: var(--sidebar-muted); border-color: transparent;  cursor: not-allowed; }
     .archive-only .nav button:disabled::after { content: '준비 중'; margin-left: auto; font-size: 10px; }
-    .archive-only:not([data-edge-gateway="enabled"]) .nav button.active { order: -1; margin-bottom: var(--space-12); }
+    .archive-only:not([data-edge-gateway="enabled"]):not([data-standalone-console="enabled"]) .nav button.active { order: -1; margin-bottom: var(--space-12); }
     .archive-only .main { padding: 0; }
     .archive-only .topbar { min-height: 74px; margin: 0; padding: var(--space-16) var(--space-28); }
     .archive-only .title h1 { font-size: 15px; }
@@ -1421,10 +1422,10 @@
       .monitoring-layout { grid-template-columns: minmax(0, 1fr); }
       .camera-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .archive-only .brand { margin-bottom: 0; }
-      .archive-only:not([data-node-status="enabled"]):not([data-live-streams="enabled"]):not([data-automatic-mode="enabled"]):not([data-edge-gateway="enabled"]) .nav { display: none; }
-      .archive-only:is([data-node-status="enabled"], [data-live-streams="enabled"], [data-automatic-mode="enabled"], [data-edge-gateway="enabled"]) .nav { display: flex; margin-top: var(--space-12); }
-      .archive-only:is([data-node-status="enabled"], [data-live-streams="enabled"], [data-automatic-mode="enabled"], [data-edge-gateway="enabled"]) .nav button:disabled { display: none; }
-      .archive-only:is([data-node-status="enabled"], [data-live-streams="enabled"], [data-automatic-mode="enabled"], [data-edge-gateway="enabled"]) .nav button.active { order: 0; margin-bottom: 0; }
+      .archive-only:not([data-node-status="enabled"]):not([data-live-streams="enabled"]):not([data-automatic-mode="enabled"]):not([data-edge-gateway="enabled"]):not([data-standalone-console="enabled"]) .nav { display: none; }
+      .archive-only:is([data-node-status="enabled"], [data-live-streams="enabled"], [data-automatic-mode="enabled"], [data-edge-gateway="enabled"], [data-standalone-console="enabled"]) .nav { display: flex; margin-top: var(--space-12); }
+      .archive-only:is([data-node-status="enabled"], [data-live-streams="enabled"], [data-automatic-mode="enabled"], [data-edge-gateway="enabled"], [data-standalone-console="enabled"]) .nav button:disabled { display: none; }
+      .archive-only:is([data-node-status="enabled"], [data-live-streams="enabled"], [data-automatic-mode="enabled"], [data-edge-gateway="enabled"], [data-standalone-console="enabled"]) .nav button.active { order: 0; margin-bottom: 0; }
     }
     @media (max-width: 720px) {
       .main { padding: 0 var(--space-16) var(--space-20); }
@@ -1801,6 +1802,13 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
                 <button type="button" data-live-layout="4ch" aria-pressed="true">4분할</button>
                 <button type="button" data-live-fullscreen>전체화면</button>
               </div>
+              <!-- 기본 4분할은 고화질(1080p)로 표시하고 저사양 로컬 미니PC에서만 보조 스트림으로 전환한다. -->
+              <div class="live-layout-group" role="group" aria-label="4분할 화질" data-live-quality-group hidden>
+                <button type="button" data-live-quality="hd" aria-pressed="true">고화질</button>
+                <button type="button" data-live-quality="lite" aria-pressed="false">경량</button>
+              </div>
+              <!-- 1080p WebRTC 위에 담당 노드의 실시간 AI 탐지 박스를 캔버스 오버레이로 켜고 끈다. -->
+              <button type="button" data-live-overlay-toggle aria-pressed="true" hidden>객체감시 ON</button>
               <button id="reload-streams">화면 연결</button>
             </div>
           </div>
@@ -2321,7 +2329,10 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         </div>
       </div>
       <div class="modal-body">
-        <iframe id="camera-modal-frame" title="확대 카메라 WebRTC 화면" allow="autoplay; fullscreen; picture-in-picture"></iframe>
+        <div class="modal-video-stage">
+          <iframe id="camera-modal-frame" title="확대 카메라 WebRTC 화면" allow="autoplay; fullscreen; picture-in-picture"></iframe>
+          <canvas id="camera-modal-overlay" class="live-detection-overlay" aria-hidden="true"></canvas>
+        </div>
         <img id="camera-modal-preview-image" alt="확대 담당 노드 추론 프리뷰" hidden style="width:100%;max-height:76vh;object-fit:contain;display:block">
       </div>
     </div>

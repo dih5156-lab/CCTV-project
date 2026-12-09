@@ -64,6 +64,7 @@ def test_shutdown_request_exits_wait_or_start_without_restarting(monkeypatch, ph
 
     processor.start = start
     processor.stop = MagicMock()
+    processor._video_ingest = MagicMock()
     processor.add_camera = MagicMock(return_value=False)
     processor.enqueue_camera_retry = MagicMock()
     processor.release_all_cameras = MagicMock()
@@ -82,6 +83,8 @@ def test_shutdown_request_exits_wait_or_start_without_restarting(monkeypatch, ph
     assert processor.running is False
     assert len(starts) == int(phase in {"startup", "restart_wait"})
     assert processor.stop.call_count == len(starts)
+    if starts:
+        processor._video_ingest.finish_supervised_shutdown.assert_called_once()
     assert all(0 < seconds <= 0.5 for seconds in waits)
     processor.add_camera.assert_not_called()
     # 시그널 안에서 카메라를 해제하지 않고 기존 atexit 경로를 보존한다.

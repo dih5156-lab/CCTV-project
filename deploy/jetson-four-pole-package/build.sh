@@ -17,6 +17,8 @@ mkdir -p \
   "$P/overlay/integration" \
   "$P/ops-tools"
 rsync -a --exclude __pycache__ --exclude .ruff_cache "$W/deploy/jetson-acd/" "$P/kit/"
+mkdir -p "$P/overlay/application/src/bootstrap"
+cp "$W/src/bootstrap/runtime.py" "$P/overlay/application/src/bootstrap/"
 # 16채널+창수정 판단기, 감독자 재기동 자가복구(edge_handoff), DDS 영수증 조회 분리+72h 차단, 사람 중복 병합, etcd 축약 관측 영수증, 64세션 완료 건너뛰기
 cp "$W/src/services/edge_auto_handoff.py" \
    "$W/src/services/edge_ownership.py" \
@@ -34,6 +36,8 @@ cp "$W/src/services/edge_shared_owner/partitioned_storage.py" \
 cp "$W/runners/run_edge_orchestration.py" "$P/overlay/application/runners/"
 # 채널의 manifest가 지정한 모델 경로를 장비의 nvinfer 인스턴스까지 전달한다.
 cp "$W/src/config/config.py" "$P/overlay/application/src/config/"
+# 영상 접수기와 로컬 제출 메서드를 함께 교체해야 원장에 사건을 남긴 뒤 상태 기록이 완료된다.
+cp "$W/src/event_ingest_store.py" "$P/overlay/application/src/"
 cp "$W/src/core/_deepstream_source_manager.py" \
    "$W/src/core/_deepstream_event_factory.py" \
    "$W/src/core/_deepstream_event_queue.py" \

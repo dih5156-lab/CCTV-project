@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test from 'node:test';
-import {mountLiveConsole} from '../deploy/minipc-storage/live-console.mjs';
+import {formatDetectionLabel, mountLiveConsole} from '../deploy/minipc-storage/live-console.mjs';
 
 const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9]);
 const JPEG_B64 = JPEG_BYTES.toString('base64');
@@ -73,6 +73,11 @@ function buildDoc(nodeStatus = 'enabled') {
   register('[data-live-message]', '', 'span');
   register('[data-live-mode-webrtc]', '', 'button');
   register('[data-live-mode-preview]', '', 'button');
+  register('[data-live-layout="1ch"]', '', 'button');
+  register('[data-live-layout="4ch"]', '', 'button');
+  register('[data-live-quality-group]', '', 'div');
+  register('[data-live-quality="hd"]', '', 'button');
+  register('[data-live-quality="lite"]', '', 'button');
   register('', 'live-display-controls');
   register('[data-live-display-target]', '', 'select');
   register('[data-live-display="annotated"]', '', 'button');
@@ -172,7 +177,11 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
     const [card100, card200] = cards;
     const iframe100 = card100.children[0].children[0];
     const iframe200 = card200.children[0].children[0];
+    // 기본 4분할은 고화질(webrtc_path)로 시작하고, 경량 버튼 전환 시에만 grid_webrtc_path를 사용한다.
     assert.equal(iframe100.src, '/webrtc/camera_100/');
+    assert.equal(iframe200.src, '/webrtc/camera_200/');
+    assert.equal(doc.querySelector('[data-live-quality-group]').hidden, false);
+    doc.querySelector('[data-live-quality="lite"]').dispatch('click');
     assert.equal(iframe200.src, '/webrtc/camera_200-grid/');
 
     // camera_100에 video 없는 502 응답이 들어오면 정상 재생 대신 연결 실패 덮개를 표시한다.
@@ -209,6 +218,13 @@ test('4채널 기본 WebRTC 카드·담당 배지·스트림 오류 분리 및 �
     assert.equal(iframe200.src, '/webrtc/camera_200_raw/');
     doc.querySelector('[data-live-display="annotated"]').dispatch('click');
     assert.equal(iframe200.src, '/webrtc/camera_200-grid/');
+    // 경량 모드에서도 1분할 전환 시 고화질 주 스트림으로 올라가고, 4분할 복귀 시 보조 경로로 돌아온다.
+    doc.querySelector('[data-live-layout="1ch"]').dispatch('click');
+    assert.equal(iframe200.src, '/webrtc/camera_200/');
+    doc.querySelector('[data-live-layout="4ch"]').dispatch('click');
+    assert.equal(iframe200.src, '/webrtc/camera_200-grid/');
+    doc.querySelector('[data-live-quality="hd"]').dispatch('click');
+    assert.equal(iframe200.src, '/webrtc/camera_200/');
     assert.equal(doc.activeElement, expand200);
 
     // camera_200을 담당 노드 추론 프리뷰로 전환하면 WebRTC iframe을 즉시 내리고 검증된 blob 이미지를 띄운다.
@@ -304,5 +320,125 @@ test('확대 종료 후 첫 프레임이 늦은 타일만 한 번 재접속하�
     assert.deepEqual(frames.map(starts), [5, 4, 4, 4]);
   } finally {
     app.stop();
+  }
+});
+
+test('실시간 1080p WebRTC 위 객체감시 캔버스 오버레이와 ON/OFF 토글·확대창 동기화를 검증한다', async () => {
+  assert.equal(formatDetectionLabel('fall_detected', 0.92), '낙상 감지 92%');
+  assert.equal(formatDetectionLabel('head', 0.88), '헬멧 미착용 88%');
+  assert.equal(formatDetectionLabel('helmet', 0.91), '헬멧 착용 91%');
+  assert.equal(formatDetectionLabel('person', 0.86), '사람 86%');
+
+  const doc = buildDoc('enabled');
+  const overlayBtn = doc.createElement('button');
+  const modalOverlay = doc.createElement('canvas');
+  modalOverlay.id = 'camera-modal-overlay';
+  const origQuery = doc.querySelector;
+  const origById = doc.getElementById;
+  doc.querySelector = sel => (sel === '[data-live-overlay-toggle]' ? overlayBtn : origQuery(sel));
+  doc.getElementById = id => (id === 'camera-modal-overlay' ? modalOverlay : origById(id));
+
+  const attachMockCanvas = canvas => {
+    const ops = [];
+    canvas._ops = ops;
+    canvas.getBoundingClientRect = () => ({left: 0, top: 0, width: 640, height: 360});
+    canvas.getContext = () => ({
+      save() {},
+      restore() {},
+      setTransform() {},
+      clearRect(...a) { ops.push(['clear', ...a]); },
+      strokeRect(...a) { ops.push(['stroke', ...a]); },
+      fillRect(...a) { ops.push(['fillRect', ...a]); },
+      fillText(t, x, y) { ops.push(['text', t, x, y]); },
+      measureText: t => ({width: t.length * 7}),
+    });
+    return canvas;
+  };
+  attachMockCanvas(modalOverlay);
+
+  let detCalls = 0;
+  const fetcher = async url => {
+    if (url === '/api/v1/live/cameras') {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          cameras: [{camera_id: 'camera_100', name: '폴 100', origin_node: 'jetson-a', webrtc_path: '/webrtc/camera_100/'}],
+        }),
+      };
+    }
+    if (url === '/api/v1/system/nodes') {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          expires_in_seconds: 5, processing_seconds: 0.01, nodes: [], ownerships: [],
+        }),
+      };
+    }
+    if (url === '/api/v1/live/detections') {
+      detCalls++;
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          supported: true,
+          cameras: {
+            camera_100: {
+              node_id: 'jetson-a',
+              age_seconds: 0.2,
+              frame_width: 1920,
+              frame_height: 1080,
+              detections: [{label: 'person', confidence: 0.86, box: [0.1, 0.2, 0.25, 0.5], object_id: 1}],
+            },
+          },
+        }),
+      };
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+
+  const origCreate = doc.createElement;
+  doc.createElement = tag => {
+    const node = origCreate(tag);
+    if (tag === 'canvas') attachMockCanvas(node);
+    return node;
+  };
+
+  const mounted = mountLiveConsole(doc, {
+    fetcher,
+    nodePollMs: 60000,
+    previewPollMs: 60000,
+    detectionPollMs: 60000,
+    streamTimeoutMs: 60000,
+  });
+
+  try {
+    doc.querySelector('[data-live-token]').value = 'tok-123';
+    doc.querySelector('[data-live-login]').dispatch('submit', {preventDefault() {}});
+    await tick();
+
+    assert.equal(overlayBtn.hidden, false);
+    assert.equal(overlayBtn.attributes['aria-pressed'], 'true');
+    assert.equal(overlayBtn.textContent, '객체감시 ON');
+    assert.equal(detCalls, 1);
+
+    const card100 = doc.getElementById('camera-preview').children[0];
+    const cardCanvas = card100.children[0].children[4];
+    assert.ok(cardCanvas._ops.some(op => op[0] === 'stroke'));
+    assert.ok(cardCanvas._ops.some(op => op[0] === 'text' && op[1] === '사람 86%'));
+
+    // 확대창을 열면 모달 오버레이 캔버스에도 즉시 그려진다.
+    card100.children[0].children[3].dispatch('click');
+    assert.ok(modalOverlay._ops.some(op => op[0] === 'stroke'));
+    assert.ok(modalOverlay._ops.some(op => op[0] === 'text' && op[1] === '사람 86%'));
+
+    // 객체감시 OFF 토글 시 그리드와 모달 캔버스가 모두 지워진다.
+    cardCanvas._ops.length = 0;
+    modalOverlay._ops.length = 0;
+    overlayBtn.dispatch('click');
+    assert.equal(overlayBtn.attributes['aria-pressed'], 'false');
+    assert.equal(overlayBtn.textContent, '객체감시 OFF');
+    assert.ok(cardCanvas._ops.some(op => op[0] === 'clear'));
+    assert.ok(modalOverlay._ops.some(op => op[0] === 'clear'));
+  } finally {
+    mounted.stop();
   }
 });

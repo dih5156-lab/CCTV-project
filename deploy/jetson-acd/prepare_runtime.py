@@ -64,15 +64,13 @@ def runtime_configuration(origin, dest, manifest_data, environment, cameras, sou
     # 모델·추론 설정은 원본 경로를 유지하고 결과를 쓰는 work 경로만 분리한다.
     environment = {key: value.replace(str(origin / 'work'), str(dest / 'work'))
                    if isinstance(value, str) else value for key, value in environment.items()}
+    # 현장 PTZ는 정방향으로 설치되므로 시험실 템플릿의 임시 180도 회전 설정을 전파하지 않는다.
+    if 'DS_ROTATE_180_CAMERAS' in environment:
+        environment['DS_ROTATE_180_CAMERAS'] = ''
     if channel_id is not None:
-        # 동일 모델을 쓰는 다른 폴 채널도 결과 ID·metrics·회전 적용 대상을 독립시킨다.
-        old_id = cameras[0]['id']
+        # 동일 모델을 쓰는 다른 폴 채널도 결과 ID와 metrics 포트를 독립시킨다.
         cameras[0]['id'] = data['camera_id'] = channel_id
         data['metrics_url'] = f'http://127.0.0.1:{metrics_port}/metrics'
-        if environment.get('DS_ROTATE_180_CAMERAS'):
-            rotated = environment['DS_ROTATE_180_CAMERAS'].split(',')
-            environment['DS_ROTATE_180_CAMERAS'] = ','.join(
-                channel_id if item.strip() == old_id else item for item in rotated)
     if primary_interval is not None:
         environment['DS_PRIMARY_INTERVAL'] = str(primary_interval)
     if direct_decoder_interval is not None:

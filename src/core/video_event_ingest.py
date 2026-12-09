@@ -58,15 +58,23 @@ class VideoEventIngest:
             from ..services.edge_result_context import EdgeResultContext
 
             context = EdgeResultContext(context_path)
+        store = None
         try:
+            # 감독되는 DeepStream 전용 원본 DB는 송신함과 같은 WAL+FULL로 열어 영상 스레드 fsync 대기를 줄인다.
+            store = EventIngestStore(
+                path,
+                journal_mode="wal" if context is not None else "delete",
+            )
             return cls(
-                EventIngestStore(path),
+                store,
                 backend=backend,
                 topic_prefix=topic_prefix,
                 edge_context=context,
                 session_id=os.environ.get("EDGE_SERVICE_SESSION_ID"),
             )
         except BaseException:
+            if store is not None:
+                store.close()
             if context is not None:
                 context.close()
             raise
@@ -84,6 +92,7 @@ class VideoEventIngest:
             else queue_item.get("camera_id", metadata.get("camera_id", camera_name))
         )
         stamp = metadata.get("edge_context")
+        fresh_capture = False
         if stamp is None:
             stamp = self.edge_context.capture(
                 self.session_id,
@@ -91,7 +100,10 @@ class VideoEventIngest:
             )
             if stamp is None:
                 return False
-        self.edge_context.check_capture(stamp)
+            fresh_capture = True
+        if not fresh_capture:
+            # 방금 capture()가 발급한 표본은 재조회를 생략해 송신함 락 경합을 줄이고, 외부 전달 표본만 재검증한다.
+            self.edge_context.check_capture(stamp)
         if (
             stamp["edge"]["session_id"] != self.session_id
             or stamp["edge"]["camera_id"] != camera_id
@@ -206,8 +218,9 @@ class VideoEventIngest:
         )
         return event, f"{topic_prefix}/{camera_id}/{event_type}"
 
-    def _prepare(self, ingest_id, *, recovery):
-        receipt = self.store.get_event_receipt(ingest_id)
+    def _prepare(self, ingest_id, *, recovery, local_submitted=False):
+        with self._lock:
+            receipt = self.store.get_event_receipt(ingest_id)
         if receipt["stage"] != "pending":
             return None
         try:
@@ -226,19 +239,26 @@ class VideoEventIngest:
                 if isinstance(error, EventValidationError)
                 else [{"field": "raw", "code": type(error).__name__}]
             )
-            self.store.reject_event(
-                ingest_id, errors, converter_version=CONVERTER_VERSION
-            )
+            with self._lock:
+                self.store.reject_event(
+                    ingest_id, errors, converter_version=CONVERTER_VERSION
+                )
             return None
         if self.edge_context is not None:
             # 중앙 송신 큐 commit 뒤 원본 접수를 완료해야 중간 종료 시 재처리가 가능하다.
+            # 별도 DB인 송신함 쓰기는 _lock 밖에서 수행해 영상 스레드의 accept() 대기를 차단한다.
             stamp = receipt["raw"]["payload"]["metadata"]["edge_context"]
             self.edge_context.enqueue(
                 {"kind": "event", "event": event, "edge": stamp["edge"]}
             )
-        _, job_id = self.store.record_event(
-            ingest_id, event, converter_version=CONVERTER_VERSION, recovery=recovery
-        )
+        with self._lock:
+            _, job_id = self.store.record_event(
+                ingest_id,
+                event,
+                converter_version=CONVERTER_VERSION,
+                recovery=recovery,
+                local_submitted=local_submitted,
+            )
         return (event, topic, job_id) if job_id else None
 
     def publish(self, reference, *, mqtt_publish, event_publisher):
@@ -247,20 +267,25 @@ class VideoEventIngest:
                 raise ValueError(
                     "edge results cannot bypass the central ownership gate"
                 )
+            local_submitted = self.edge_context is not None
+            prepared = self._prepare(
+                reference.ingest_id,
+                recovery=False,
+                local_submitted=local_submitted,
+            )
+            if prepared is None:
+                return False
+            event, topic, job_id = prepared
+            if local_submitted:
+                # _prepare가 송신함 커밋 후 단일 트랜잭션으로 로컬 제출 상태까지 기록했다.
+                return not topic.startswith("record-mqtt:")
             with self._lock:
-                # 입력 저장과 발행 상태 쓰기는 직렬화하되 네트워크 전송은 잠금 밖에 둔다.
-                prepared = self._prepare(reference.ingest_id, recovery=False)
-                if prepared is None:
-                    return False
-                event, topic, job_id = prepared
+                # 일반 MQTT 경로는 입력 저장과 발행 상태 쓰기를 직렬화하되 네트워크 전송은 잠금 밖에 둔다.
                 if not self.store.begin_live_delivery(job_id):
                     return False
             submitted, error_name = False, None
             try:
-                if self.edge_context is not None:
-                    # 이 단계의 성공은 로컬 접수만 뜻하며 중앙 ACK는 감독자가 별도로 확인한다.
-                    submitted = True
-                elif mqtt_publish is not None:
+                if mqtt_publish is not None:
                     submitted = mqtt_publish(topic, event) is not False
                 else:
                     submitted = bool(event_publisher.publish_event(event))
@@ -286,18 +311,43 @@ class VideoEventIngest:
 
     def recover_pending(self):
         with self._lock:
-            for ingest_id in self.store.pending_events(NAMESPACE):
-                if ingest_id in self._live_receipts:
-                    continue
-                try:
-                    self._prepare(ingest_id, recovery=True)
-                except Exception as error:
+            pending_ids = [
+                ingest_id
+                for ingest_id in self.store.pending_events(NAMESPACE)
+                if ingest_id not in self._live_receipts
+            ]
+        for ingest_id in pending_ids:
+            try:
+                self._prepare(ingest_id, recovery=True)
+            except Exception as error:
+                with self._lock:
                     self.store.retry_event(ingest_id, type(error).__name__)
-                    logger.warning(
-                        "Video receipt pending recovery: %s (%s)",
-                        ingest_id,
-                        type(error).__name__,
-                    )
+                logger.warning(
+                    "Video receipt pending recovery: %s (%s)",
+                    ingest_id,
+                    type(error).__name__,
+                )
+
+    def finish_supervised_shutdown(self):
+        """영상 입력 종료 후 이미 디스크에 접수한 사건을 기존 신원으로 송신함에 넘긴다."""
+        if self.edge_context is None:
+            return
+        failed = 0
+        try:
+            for ingest_id in self.store.pending_at_shutdown(NAMESPACE):
+                try:
+                    # 발행 스레드가 먼저 종료되면 메모리 큐의 참조가 남아도 원본은 이미 영속 접수됐다.
+                    self._prepare(ingest_id, recovery=True)
+                    with self._lock:
+                        self._live_receipts.discard(ingest_id)
+                except Exception:
+                    failed += 1
+                    logger.exception("종료 시 사건 송신함 이관 실패: %s", ingest_id)
+        finally:
+            if hasattr(self.store, "close"):
+                self.store.close()
+        if failed:
+            raise RuntimeError(f"종료 시 송신함 이관 대기 {failed}건")
 
     def poll_recovery(self):
         if time.monotonic() < self._next_recovery:

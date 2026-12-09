@@ -475,6 +475,11 @@ def start_processor_runtime(
             _wait_for_shutdown(processor, next_restart_delay_sec)
     except KeyboardInterrupt:
         logger.info("사용자가 중단함 (Ctrl+C)")
+    finally:
+        # stop()으로 영상 입력을 닫은 후에만 마지막 접수를 정리한다. 중앙 승인과 송신은 기존 경로가 맡는다.
+        video_ingest = getattr(processor, "_video_ingest", None)
+        if video_ingest is not None:
+            video_ingest.finish_supervised_shutdown()
 
 
 def register_shutdown_handlers(processor_refs: list) -> None:

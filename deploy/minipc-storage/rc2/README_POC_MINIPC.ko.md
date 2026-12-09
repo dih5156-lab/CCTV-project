@@ -15,18 +15,23 @@ nano "$camera_file"
 sudo loginctl enable-linger "$USER"
 ```
 
-A폴의 입력 예시는 아래와 같다. 주소는 해당 카메라의 현장 RTSP 주소로 바꾼다. `sources`는 각 채널 원래 플레이어에서 사용할 H.264 영상이다. PTZ의 4분할에 다른 프로필이 필요할 때만 `grid_sources`에 추가한다. `rotate_180`에는 설치 방향을 보정할 기본 채널 ID를 넣는다. B/C/D는 카메라 ID의 폴 문자도 바꾼다.
+A폴의 입력 예시는 아래와 같다. 주소는 해당 카메라의 현장 RTSP 주소로 바꾼다. `sources`는 각 채널의 고화질(1080p) H.264 주 스트림을 입력한다. 저사양 미니PC 로컬 모니터용 4분할 경량 전환이 필요할 때만 `grid_sources`에 보조 프로필을 추가하며, 기본 4분할과 확대 화면은 `sources` 고화질을 사용한다. 현장 PTZ는 정방향으로 설치하므로 프로그램상 180도 회전을 적용하지 않고 `"rotate_180": []`로 비워 둔다. B/C/D는 카메라 ID의 폴 문자도 바꾼다.
 
 ```json
 {
   "sources": {
-    "a-1": "rtsp://camera-1.example.invalid/detail",
-    "a-2": "rtsp://camera-2.example.invalid/detail",
-    "a-3": "rtsp://camera-3.example.invalid/detail",
-    "a-4": "rtsp://camera-4.example.invalid/detail"
+    "a-1": "rtsp://USER:PASS@192.168.50.10:554/media/1/1/Profile1",
+    "a-2": "rtsp://USER:PASS@192.168.50.11:554/media/1/1/Profile1",
+    "a-3": "rtsp://USER:PASS@192.168.50.12:554/media/1/1/Profile1",
+    "a-4": "rtsp://USER:PASS@192.168.50.110:554/1/stream1/Profile1"
   },
-  "grid_sources": {"a-4": "rtsp://camera-4.example.invalid/grid"},
-  "rotate_180": ["a-4"]
+  "grid_sources": {
+    "a-1": "rtsp://USER:PASS@192.168.50.10:554/media/1/2/Profile2",
+    "a-2": "rtsp://USER:PASS@192.168.50.11:554/media/1/2/Profile2",
+    "a-3": "rtsp://USER:PASS@192.168.50.12:554/media/1/2/Profile2",
+    "a-4": "rtsp://USER:PASS@192.168.50.110:554/1/stream3/Profile3"
+  },
+  "rotate_180": []
 }
 ```
 

@@ -1,6 +1,9 @@
-/* iframe 밖의 포인터 표면으로 더블클릭을 받고, 조작은 확대창에서 제공한다. */
+/* iframe 밖의 포인터 표면으로 더블클릭을 받고, 실시간 탐지 박스는 포인터를 가로채지 않는 캔버스로 겹친다. */
 .camera-viewport { position: relative; }
-.camera-zoom-surface { position: absolute; inset: 0; cursor: zoom-in; }
+.live-detection-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; display: block; }
+.camera-zoom-surface { position: absolute; inset: 0; cursor: zoom-in; z-index: 3; }
+.modal-video-stage { position: relative; width: 100%; display: grid; place-items: center; }
+[data-live-overlay-toggle][aria-pressed="true"] { background: #184790; border-color: #184790; color: #fff; font-weight: 600; }
 .live-gesture-hint { margin: var(--space-4) 0 0; color: var(--muted); font-size: 12px; }
 #camera-modal-backdrop { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; color: var(--video-text); }
 #camera-modal-backdrop::backdrop { background: none; }

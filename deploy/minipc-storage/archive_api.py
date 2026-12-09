@@ -42,7 +42,8 @@ PREFIX = "/api/v1/archive/events"
 MAX_QUERY_BYTES = 256 * 1024 * 1024
 # 관제 단일 HTML 껍데기는 256KiB를 넘을 수 있어 JSON 영수증 상한(receive.MAX_JSON)과 분리한다.
 MAX_CONSOLE_HTML = 512 * 1024
-MAX_INDEX_ENTRIES = 100000
+# 30일 보관(일 ~6,000배치 기준 약 18만 건)까지 비색인 조회가 예산 초과로 막히지 않도록 상한을 30만으로 둔다.
+MAX_INDEX_ENTRIES = 300000
 MAX_ROWS = 10000
 RULE_TOPICS = {"cctv/rules/intrusion/filtered": "intrusion_confidence_filter",
               "cctv/rules/intrusion/critical": "intrusion_high_confidence_routing"}
@@ -64,6 +65,7 @@ HARDWARE_SPECS_PATH = "/api/v1/system/hardware-specs"
 KST = timezone(timedelta(hours=9))
 ALERT_EVENT_TYPES = ("fall_detected", "head")
 LIVE_CAMERAS_PATH = "/api/v1/live/cameras"
+LIVE_DETECTIONS_PATH = "/api/v1/live/detections"
 CAMERA_LOCATIONS_PATH = "/api/v1/live/camera-locations"
 LIVE_PREVIEW_RE = re.compile(r"/api/v1/live/cameras/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/inference-preview\Z")
 CAMERA_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
@@ -377,6 +379,7 @@ def batch_items(receipt, manifest, contents, *, index_fields=False):
 _INDEX_SYNC_LOCKS_GUARD = threading.Lock()
 _INDEX_SYNC_LOCKS = {}
 _BACKGROUND_WARMED_AT = {}
+_BACKGROUND_INDEX_INTERVAL = {}
 _SUMMARY_CACHE = {}
 _SUMMARY_CACHE_GUARD = threading.Lock()
 _REQUIRED_INDEX_OBJECTS = frozenset({
@@ -560,10 +563,13 @@ def history_page(reader, options):
                     dates.append(clause)
                     args.append(options[field])
             where = " AND ".join(dates) or "1"
-            # 백그라운드 색인기가 직전 10초 안에 증분 반영을 끝냈다면 1.5만 영수증 반복 scandir을 건너뛴다.
+            # 백그라운드 색인기가 설정 주기 안에 증분 반영을 끝냈다면 수만 건 영수증 반복 scandir을 건너뛴다.
+            # 단위 시험처럼 백그라운드 색인기가 없는 환경에서는 매 요청 동기 반영을 유지한다.
             index_where, index_args = ("1", []) if options.get("incidents") else (where, args)
-            warmed_at = _BACKGROUND_WARMED_AT.get(str(path.resolve()), 0.0)
-            if not path.exists() or (time.monotonic() - warmed_at) > 10.0:
+            db_key = str(path.resolve())
+            warmed_at = _BACKGROUND_WARMED_AT.get(db_key, 0.0)
+            fresh_window = max(10.0, _BACKGROUND_INDEX_INTERVAL.get(db_key, 0.0) + 15.0)
+            if not path.exists() or warmed_at <= 0.0 or (time.monotonic() - warmed_at) > fresh_window:
                 with _index_sync_lock(path):
                     _ensure_search_schema(db)
                     _sync_search_index(db, reader.root, index_where, index_args)
@@ -685,6 +691,7 @@ def start_background_indexer(root, *, interval=30.0):
         return stop, None
 
     db_key = str((Path(root).with_name(Path(root).name + "-Search") / "events-v2.sqlite3").resolve())
+    _BACKGROUND_INDEX_INTERVAL[db_key] = float(interval)
 
     def _loop():
         # 기동 직후 1회 예열한 뒤 지정 주기마다 증분 색인을 이어가고 완료 시각을 기록한다.
@@ -1274,6 +1281,7 @@ class NodeStatusProxy:
             raise ValueError("unique expected node IDs required")
         self.expected_nodes = nodes
         self.camera_origins = config.get("camera_origins", {})
+        self._preferred_backend = None
         if not isinstance(self.camera_origins, dict) or len(self.camera_origins) > 4:
             raise ValueError("up to four camera origins required")
         for camera, origin_node in self.camera_origins.items():
@@ -1281,9 +1289,9 @@ class NodeStatusProxy:
             if origin_node is not None and origin_node not in nodes:
                 raise ValueError("origin node must be expected")
 
-    def _read_path_on(self, backend, path):
+    def _read_path_on(self, backend, path, *, timeout=5):
         host, port, backend_token = backend
-        connection = HTTPSConnection(host, port, timeout=5, context=self.context)
+        connection = HTTPSConnection(host, port, timeout=timeout, context=self.context)
         try:
             connection.request("GET", path, headers={"Authorization": "Bearer " + backend_token})
             response = connection.getresponse()
@@ -1296,15 +1304,36 @@ class NodeStatusProxy:
         finally:
             connection.close()
 
-    def _read_path(self, path, *, preferred=None):
+    def _read_path(self, path, *, preferred=None, timeout=5):
         order = [preferred, *(b for b in self.backends if b != preferred)] if preferred is not None else list(self.backends)
         last_exc = None
         for backend in order:
             try:
-                return self._read_path_on(backend, path), backend
+                return self._read_path_on(backend, path, timeout=timeout), backend
             except Exception as exc:
                 last_exc = exc
         raise last_exc or ValueError("status lookup failed")
+
+    def read_detections(self):
+        """제어기 메모리 캐시에서 현재 활성 담당권이 검증된 라이브 탐지 박스를 조회한다."""
+        try:
+            payload, active_backend = self._read_path(
+                "/v1/detections",
+                preferred=self._preferred_backend,
+                timeout=1.5,
+            )
+            self._preferred_backend = active_backend
+            cameras = payload.get("cameras") if isinstance(payload, dict) else None
+            if not isinstance(cameras, dict):
+                raise ValueError("invalid detections payload")
+            return {
+                "cameras": cameras,
+                "supported": True,
+                "queried_at": payload.get("queried_at") or timestamp(),
+            }
+        except Exception:
+            # 구버전 제어기(404) 또는 일시 단절 시 라이브 영상 자체를 끊지 않고 빈 오버레이로 안전 저하한다.
+            return {"cameras": {}, "supported": False, "queried_at": timestamp()}
 
     def read(self):
         started = time.monotonic()
@@ -1779,6 +1808,13 @@ class ArchiveAPI:
                         if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
                             raise APIError(400, "INVALID_REQUEST")
                         result = storage_health(self.root, self.asset_dir)
+                    elif path == LIVE_DETECTIONS_PATH:
+                        if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
+                            raise APIError(400, "INVALID_REQUEST")
+                        if self.nodes is None:
+                            result = {"cameras": {}, "supported": False, "queried_at": timestamp()}
+                        else:
+                            result = self.nodes.read_detections()
                     elif path == LIVE_CAMERAS_PATH or live_preview:
                         if query or environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
                             raise APIError(400, "INVALID_REQUEST")
@@ -1957,7 +1993,7 @@ def main():
         env.get("ARCHIVE_CAMERA_LOCATIONS_FILE"),
         env.get("ARCHIVE_OPERATOR_AUTO_CIDRS"),
     )
-    index_interval = float(env.get("ARCHIVE_INDEX_INTERVAL", "30"))
+    index_interval = float(env.get("ARCHIVE_INDEX_INTERVAL", "15"))
     stop_indexer, indexer = start_background_indexer(root, interval=index_interval)
     try:
         # 루프백 바인딩은 유지하고 동시 요청은 상한 스레드 서버로 처리하며, LAN 노출은 앞단 TLS 리버스 프록시가 담당한다.

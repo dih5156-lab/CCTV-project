@@ -34,12 +34,32 @@ def run(cfg, args, execute):
         raise ValueError("설치된 4폴 fleet IP와 site.env 또는 제어기 포트 불일치")
 
     dry = args.dry_run
-    if args.command == "start-member":
+    if args.command in ("start-member", "resume-member"):
         member = args.member.resolve(strict=True)
         config = json.loads((member / "node.json").read_text())
         if (config.get("field_install") is not True or config["node"] != "jetson-" + args.pole
-                or config["ip"] != addresses[config["node"]]):
+                or config["ip"] != addresses[config["node"]]
+                or config["machine_id"] != fleet["nodes"][config["node"]]["machine_id"]):
             raise ValueError("새 현장 멤버의 노드/IP 불일치")
+        auth = Path.home() / "product-four-pole-auth-01"
+        cluster = auth / "field-cluster.json"
+        if args.command == "resume-member" or os.path.lexists(cluster):
+            # 초기화된 현장에서 최초 설치 명령을 재실행해도 새 멤버를 만들 수 없다.
+            pin = json.loads(cluster.read_text())
+            client_pin = json.loads((auth / "nodes" / config["node"] / "etcd-client/cluster.json").read_text())
+            if (not pin.get("cluster_id") or pin["cluster_id"] != client_pin.get("cluster_id")
+                    or config["cluster_token"] != client_pin.get("cluster_token")):
+                raise ValueError("기존 멤버와 설치된 클러스터 세대 불일치")
+            if dry:
+                print("[DRY-RUN] 기존 멤버 검증·복구, 신규 생성 없음")
+                return
+            from field_member import resume
+
+            sys.path.insert(0, str(kit / "vendor"))
+            import node
+
+            return resume(member, config["node"], addresses[config["node"]], node,
+                          supervise=getattr(args, "supervise", False))
         # node.py는 실제 machine-id·로컬 IP·컨테이너 소유권까지 확인한다.
         execute([sys.executable, "-B", str(member / "node.py"), "start"], dry_run=dry)
         return

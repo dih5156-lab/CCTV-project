@@ -223,6 +223,13 @@ class BoundedTLSHTTPServer(ThreadingMixIn, HTTPServer):
         finally:
             self._concurrency_gate.release()
 
+    def handle_error(self, request: object, client_address: object) -> None:
+        # 브라우저 새로고침·탭 전환으로 TLS 연결이 먼저 끊긴 정상 종료는 journal 트레이스백으로 도배하지 않는다.
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError)):
+            return
+        super().handle_error(request, client_address)
+
 
 class ReverseProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -234,15 +241,18 @@ class ReverseProxyHandler(BaseHTTPRequestHandler):
 
     def _send_json_error(self, status: int, code: str) -> None:
         payload = json.dumps({"error": code}).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(payload)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, OSError):
+            pass
         self.close_connection = True
 
     def _forward(self) -> None:
@@ -339,24 +349,28 @@ class ReverseProxyHandler(BaseHTTPRequestHandler):
             # 플레이어의 영상에만 적용해 외부 관제 버튼과 이미 보정된 AI 프리뷰를 보존한다.
             resp_body = resp_body.replace(b"</head>", ROTATED_VIDEO_STYLE + b"</head>", 1)
         page_changed = resp_body != original_body
-        self.send_response(resp.status)
-        for key, value in resp.getheaders():
-            lower = key.lower()
-            if lower in HOP_BY_HOP_HEADERS or lower == "content-length":
-                continue
-            if page_changed and lower in {'etag', 'last-modified', 'cache-control'}:
-                continue
-            # MediaMTX WHEP 세션 응답의 절대 경로(/camera_100/whep/...)를 동일 출처(/webrtc/...)로 유지한다.
-            if is_webrtc and lower == "location" and value.startswith("/") and not value.startswith("/webrtc/"):
-                value = "/webrtc" + value
-            self.send_header(key, value)
-        if page_changed:
-            self.send_header('Cache-Control', 'no-store')
-        self.send_header("Content-Length", str(len(resp_body)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD" and resp_body:
-            self.wfile.write(resp_body)
+        try:
+            self.send_response(resp.status)
+            for key, value in resp.getheaders():
+                lower = key.lower()
+                if lower in HOP_BY_HOP_HEADERS or lower == "content-length":
+                    continue
+                if page_changed and lower in {'etag', 'last-modified', 'cache-control'}:
+                    continue
+                # MediaMTX WHEP 세션 응답의 절대 경로(/camera_100/whep/...)를 동일 출처(/webrtc/...)로 유지한다.
+                if is_webrtc and lower == "location" and value.startswith("/") and not value.startswith("/webrtc/"):
+                    value = "/webrtc" + value
+                self.send_header(key, value)
+            if page_changed:
+                self.send_header('Cache-Control', 'no-store')
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD" and resp_body:
+                self.wfile.write(resp_body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError, OSError):
+            # 클라이언트가 응답 수신 중 소켓을 닫은 경우 안전하게 연결만 종료한다.
+            pass
         self.close_connection = True
 
     do_GET = _forward

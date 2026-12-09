@@ -2,23 +2,190 @@
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 from src.services.edge_orchestrator import (
     EdgeRegistryHandler,
     RegistryError,
     _fields,
+    _identifier,
+    _sample_time,
+    _utc,
     create_edge_server,
 )
+
+
+class LiveDetectionCache:
+    """담당권과 일치하는 최신 라이브 탐지 박스만 메모리(TTL 3초)에 보관한다."""
+
+    def __init__(self, *, ttl_seconds: float = 3.0, owner_ttl_seconds: float = 0.0, clock=time.monotonic):
+        self.ttl_seconds = float(ttl_seconds)
+        self.owner_ttl_seconds = float(owner_ttl_seconds)
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._entries = {}
+        self._owner_cache = {}
+
+    @staticmethod
+    def _validate_camera(node_id: str, camera_id: str, item: object) -> dict:
+        _identifier(camera_id)
+        if not isinstance(item, dict):
+            raise RegistryError(400, "invalid_detection_entry")
+        if item.get("node_id") != node_id or item.get("camera_id") != camera_id:
+            raise RegistryError(400, "detection_identity_mismatch")
+        assignment_id = _identifier(item.get("assignment_id"))
+        session_id = _identifier(item.get("session_id"))
+        supervisor_boot_id = _identifier(item.get("supervisor_boot_id"))
+        epoch = item.get("epoch")
+        if type(epoch) is not int or not 1 <= epoch < 2**63:
+            raise RegistryError(400, "invalid_detection_epoch")
+        observed_at = item.get("observed_at")
+        _sample_time(observed_at)
+        frame_width = item.get("frame_width", 1920)
+        frame_height = item.get("frame_height", 1080)
+        if (
+            type(frame_width) is not int
+            or type(frame_height) is not int
+            or not 1 <= frame_width <= 8192
+            or not 1 <= frame_height <= 8192
+        ):
+            raise RegistryError(400, "invalid_frame_dimensions")
+        raw_boxes = item.get("detections")
+        if not isinstance(raw_boxes, list) or len(raw_boxes) > 32:
+            raise RegistryError(400, "invalid_detection_list")
+        cleaned = []
+        for det in raw_boxes:
+            if not isinstance(det, dict):
+                raise RegistryError(400, "invalid_detection_item")
+            label = det.get("label")
+            if not isinstance(label, str) or not 1 <= len(label) <= 32 or any(ord(c) < 32 for c in label):
+                raise RegistryError(400, "invalid_detection_label")
+            conf = det.get("confidence")
+            if type(conf) not in (int, float) or not math.isfinite(conf) or not 0.0 <= float(conf) <= 1.0:
+                raise RegistryError(400, "invalid_detection_confidence")
+            box = det.get("box")
+            if not isinstance(box, list) or len(box) != 4:
+                raise RegistryError(400, "invalid_detection_box")
+            coords = []
+            for value in box:
+                if type(value) not in (int, float) or not math.isfinite(value) or not 0.0 <= float(value) <= 1.0:
+                    raise RegistryError(400, "invalid_detection_box")
+                coords.append(round(float(value), 4))
+            if coords[2] <= 0.0 or coords[3] <= 0.0:
+                continue
+            obj_id = det.get("object_id")
+            if obj_id is not None and (type(obj_id) is not int or not 0 <= obj_id <= 2**64 - 1):
+                raise RegistryError(400, "invalid_detection_object_id")
+            cleaned.append({
+                "label": label,
+                "confidence": round(float(conf), 3),
+                "box": coords,
+                "object_id": obj_id,
+            })
+        return {
+            "node_id": node_id,
+            "camera_id": camera_id,
+            "assignment_id": assignment_id,
+            "epoch": epoch,
+            "session_id": session_id,
+            "supervisor_boot_id": supervisor_boot_id,
+            "observed_at": observed_at,
+            "frame_width": frame_width,
+            "frame_height": frame_height,
+            "detections": cleaned,
+        }
+
+    def update(self, node_id: str, payload: object) -> dict:
+        if not isinstance(payload, dict) or set(payload) != {"cameras"}:
+            raise RegistryError(400, "invalid_fields")
+        cameras = payload["cameras"]
+        if not isinstance(cameras, dict) or len(cameras) > 16:
+            raise RegistryError(400, "invalid_cameras")
+        now_mono = self.clock()
+        validated = {
+            cam_id: self._validate_camera(node_id, cam_id, item)
+            for cam_id, item in cameras.items()
+        }
+        with self._lock:
+            for cam_id, entry in validated.items():
+                self._entries[(node_id, cam_id)] = (now_mono, entry)
+        return {"status": "ok", "accepted": len(validated)}
+
+    def _active_owner(self, ownership, cam_id: str, now_mono: float):
+        # 공용 etcd 저장소(SharedOwnerStore)는 view() 대신 camera()를 제공하므로 camera()를 우선 사용한다.
+        if self.owner_ttl_seconds > 0.0:
+            with self._lock:
+                cached = self._owner_cache.get(cam_id)
+                if cached is not None and 0.0 <= now_mono - cached[0] <= self.owner_ttl_seconds:
+                    return cached[1]
+        lookup = getattr(ownership, "camera", None) or getattr(ownership, "view", None)
+        if not callable(lookup):
+            return None
+        info = lookup(cam_id)
+        active = info.get("active") if isinstance(info, dict) else None
+        if self.owner_ttl_seconds > 0.0:
+            with self._lock:
+                self._owner_cache[cam_id] = (now_mono, active)
+        return active
+
+    def snapshot(self, ownership) -> dict:
+        now_mono = self.clock()
+        with self._lock:
+            # 만료된 항목을 정리하고 조회 대상 카메라 목록만 잠금 안에서 복사한다.
+            expired = [k for k, (ts, _) in self._entries.items() if now_mono - ts > self.ttl_seconds]
+            for key in expired:
+                self._entries.pop(key, None)
+            cached = dict(self._entries)
+        camera_ids = sorted({cam_id for _, cam_id in cached})
+        result = {}
+        for cam_id in camera_ids:
+            try:
+                active = self._active_owner(ownership, cam_id, now_mono)
+            except Exception:
+                continue
+            if not isinstance(active, dict):
+                continue
+            owner_node = active.get("node_id")
+            pair = cached.get((owner_node, cam_id))
+            if pair is None:
+                continue
+            ts, entry = pair
+            age = now_mono - ts
+            if age > self.ttl_seconds or age < 0:
+                continue
+            # 현재 활성 담당권의 노드·배정·세대·세션과 모두 일치하는 박스만 노출해 구실행 잔상을 막는다.
+            if any(
+                entry.get(field) != active.get(field)
+                for field in ("node_id", "assignment_id", "epoch", "session_id", "supervisor_boot_id")
+            ):
+                continue
+            result[cam_id] = {
+                "node_id": entry["node_id"],
+                "assignment_id": entry["assignment_id"],
+                "epoch": entry["epoch"],
+                "observed_at": entry["observed_at"],
+                "age_seconds": round(age, 3),
+                "frame_width": entry["frame_width"],
+                "frame_height": entry["frame_height"],
+                "detections": entry["detections"],
+            }
+        return {"cameras": result, "queried_at": _utc(time.time())}
 
 
 class EdgeControllerHandler(EdgeRegistryHandler):
     """노드 결과 접수·제어·최종 모의 수신의 인증 권한을 구분한다."""
 
     def end_headers(self):
-        if self.path.endswith("/preview") or self.path.startswith("/v1/orchestration/automatic-mode"):
+        if (
+            self.path.endswith("/preview")
+            or self.path == "/v1/detections"
+            or self.path.startswith("/v1/orchestration/automatic-mode")
+        ):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
         super().end_headers()
@@ -51,6 +218,7 @@ class EdgeControllerHandler(EdgeRegistryHandler):
                 r"/v1/assignments/([A-Za-z0-9_.-]+)/(activate|abort)", self.path
             )
             result = re.fullmatch(r"/v1/nodes/([A-Za-z0-9_.-]+)/results", self.path)
+            detections_push = re.fullmatch(r"/v1/nodes/([A-Za-z0-9_.-]+)/detections", self.path)
             receipt = re.fullmatch(
                 r"/v1/nodes/([A-Za-z0-9_.-]+)/receipts/([A-Za-z0-9_.-]+)", self.path
             )
@@ -98,6 +266,13 @@ class EdgeControllerHandler(EdgeRegistryHandler):
             elif method == "POST" and result:
                 self._authorize(result[1])
                 response = store.receive(result[1], self._body())
+            elif method == "POST" and detections_push:
+                # 라이브 오버레이용 메모리 캐시만 갱신하며 담당권·DB·etcd를 건드리지 않는다.
+                self._authorize(detections_push[1])
+                response = self.server.live_detections.update(detections_push[1], self._body())
+            elif method == "GET" and self.path == "/v1/detections":
+                self._authorize()
+                response = self.server.live_detections.snapshot(store)
             elif method == "GET" and receipt:
                 self._authorize(receipt[1])
                 response = store.receipt(receipt[1], receipt[2])
@@ -171,6 +346,8 @@ def create_controller_server(
         **options,
     )
     server.preview_relay = preview_relay
+    # 라이브 폴링이 공용 etcd 읽기를 과도하게 유발하지 않도록 활성 담당권 조회는 0.5초 주기로 캐시한다.
+    server.live_detections = LiveDetectionCache(owner_ttl_seconds=0.5)
     server.registry = registry
     server.ownership = ownership
     return server

@@ -75,6 +75,9 @@ def api(endpoint, context, route, payload, token=None):
             raise ValueError(
                 "HTTP400: gateway 클라이언트 인증서의 CN을 제거해야 합니다"
             )
+        # 기동 검증만 다른 멤버를 선택할 수 있도록 일시 불가 응답을 구별한다.
+        if response.status in (502, 503, 504) and route in ("/v3/maintenance/status", "/v3/auth/authenticate"):
+            raise ConnectionError(f"etcd 일시 불가 HTTP{response.status}")
         if response.status != 200 or len(raw) > 1048576:
             raise ValueError(f"API 거절: {route} HTTP{response.status}")
         return json.loads(raw)

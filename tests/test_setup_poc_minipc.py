@@ -114,6 +114,47 @@ def test_console_env_keeps_custom_roots_token_role_and_optional_settings():
         mod._merge_console_env("ARCHIVE_PORT=1\nARCHIVE_PORT=2", defaults, {})
 
 
+def test_field_sources_match_site_for_detail_grid_and_existing_media(tmp_path):
+    mod = _load_setup_module()
+    hosts = [f"192.168.50.{10 + i}" for i in range(4)]
+    sources = {f"b-{i}": f"rtsp://fixture@{host}/detail" for i, host in enumerate(hosts, 1)}
+    sources["b-4-grid"] = f"rtsp://{hosts[-1]}/grid"
+    media = tmp_path / "mediamtx.yml"
+    mod._check_field_sources("b", hosts, {}, media)
+    mod._check_field_sources("b", hosts, sources, media)
+    for key in ("b-1", "b-4-grid"):
+        with pytest.raises(ValueError, match=key) as exc:
+            mod._check_field_sources("b", hosts, {**sources, key: "rtsp://fixture@legacy.invalid/stream"}, media)
+        assert "fixture" not in str(exc.value) and "legacy.invalid" not in str(exc.value)
+    media.write_text("기존 설정")
+    with pytest.raises(ValueError, match="--camera-inputs"):
+        mod._check_field_sources("b", hosts, {}, media)
+    assert media.read_text() == "기존 설정"
+
+
+@pytest.mark.parametrize("previous", ("nodes", "automatic", "preview", "partial"))
+def test_field_reinstall_needs_all_controller_credentials_before_writes(tmp_path, monkeypatch, previous):
+    mod = _load_setup_module()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    private = tmp_path / "CCTV-Console-Secrets"
+    private.mkdir()
+    env = private / "console.env"
+    text = f"ARCHIVE_{previous.upper()}_CONFIG=/old/{previous}.json\n" if previous in ("nodes", "automatic") else ""
+    env.write_text(text)
+    env.chmod(0o600)
+    if previous == "preview":
+        cameras = [{"camera_id": f"a-{i}"} for i in range(1, 5)]
+        path = private / "live-config.json"
+        path.write_text(json.dumps({"cameras": cameras, "controller_preview": {"backend_origin": "https://former.invalid"}}))
+        path.chmod(0o600)
+    with pytest.raises(ValueError, match="현장 제어기 CA"):
+        mod.setup_minipc(bundle_root=tmp_path, pole="a", minipc_ip="192.168.50.61", jetson_ip="192.168.50.51",
+                         identity_file=tmp_path / "identity", known_hosts=tmp_path / "hosts",
+                         field_camera_hosts=[f"192.168.50.{i}" for i in range(10, 14)],
+                         jetson_ca=tmp_path / "ca" if previous == "partial" else None, apply_systemd=False)
+    assert env.read_text() == text and not (tmp_path / "CCTV-Storage").exists()
+
+
 def test_tls_reissues_for_a_prefix_of_previous_ip(tmp_path):
     mod = _load_setup_module()
     cert, key = tmp_path / "cert", tmp_path / "key"
@@ -205,11 +246,13 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
     old_rotation = dropin.read_bytes()
     # 기존 계정을 다시 요청하지 않아도 인증·우회·사용자 정책 경로는 남아야 한다.
     envfile = secrets / "console.env"
-    envfile.write_text(envfile.read_text() + "ARCHIVE_NODES_CONFIG=/etc/test-nodes.json\n"
+    envfile.write_text(envfile.read_text() + "export ARCHIVE_EDGE_GATEWAY_CONFIG=/field/former-gateway.json\n"
+                       "ARCHIVE_NODES_CONFIG=/etc/test-nodes.json\n"
                        "ARCHIVE_AUTOMATIC_CONFIG=/etc/test-automatic.json\n")
     without_policy = [arg for arg in retry if arg not in {"--auto-session-cidr", "192.168.0.0/24"}]
     result = json.loads(subprocess.check_output(without_policy, env=env, text=True))
     assert result["nodes_configured"]
+    assert "ARCHIVE_EDGE_GATEWAY_CONFIG" not in envfile.read_text()
     assert "ARCHIVE_AUTO_SESSION_CIDRS=192.168.0.0/24" in envfile.read_text()
     assert "ARCHIVE_NODES_CONFIG=/etc/test-nodes.json" in envfile.read_text()
     assert "ARCHIVE_AUTOMATIC_CONFIG=/etc/test-automatic.json" in envfile.read_text()
@@ -276,6 +319,20 @@ def test_setup_poc_minipc_isolated_end_to_end_bundle(tmp_path):
         persisted = json.loads((secrets / filename).read_text())
         assert persisted["fallback_backends"] == fallback
         assert persisted["backend_origin"] == "https://192.168.0.12:18443"
+
+    # 현장 직결 설치에서만 이전 사이트의 우회 경로와 MediaMTX에 없는 원본 버튼을 제거한다.
+    hosts = [f"192.168.50.{i}" for i in range(10, 14)]
+    private_inputs.write_text(json.dumps({"sources": {f"b-{i}": f"rtsp://{host}/detail" for i, host in enumerate(hosts, 1)}}))
+    livefile = secrets / "live-config.json"
+    old = json.loads(livefile.read_text())
+    old["cameras"][-1].update(raw_webrtc_path="/webrtc/b-4_raw/", origin_node="jetson-a")
+    livefile.write_text(json.dumps(old))
+    subprocess.run([*cmd, *credentials, "--field-camera-hosts", *hosts], env=env, check=True, capture_output=True)
+    active = json.loads(livefile.read_text())
+    assert active["controller_preview"]["backend_origin"] == "https://192.168.0.12:18443"
+    assert active["cameras"][-1]["origin_node"] == "jetson-b" and "raw_webrtc_path" not in active["cameras"][-1]
+    for filename in ("nodes-config.json", "automatic-config.json"):
+        assert "fallback_backends" not in json.loads((secrets / filename).read_text())
 
 
 def check_installed_console(fake_home):

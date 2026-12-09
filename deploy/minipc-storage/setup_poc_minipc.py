@@ -211,6 +211,23 @@ def _read_camera_inputs(path: Path, pole: str) -> tuple[dict[str, str], list[str
     return urls, sorted(set(rotate) | {f"{key}-grid" for key in rotate if key in grids})
 
 
+def _check_field_sources(pole, hosts, sources, active_config):
+    # 현장 입력은 비공개 파일을 한 번만 해석하고, 같은 결과를 검증과 설치에 함께 사용한다.
+    if len(hosts) != 4:
+        raise ValueError("현장 대장에 이 폴의 카메라 IP 4개가 필요합니다")
+    expected = {f"{pole}-{i}": _validate_private_ipv4(host, "현장 카메라 IP") for i, host in enumerate(hosts, 1)}
+    if not sources:
+        if active_config.exists() or active_config.is_symlink():
+            raise ValueError("기존 영상 경로 확인을 위해 --camera-inputs를 지정하세요")
+        return
+    if not expected.keys() <= sources.keys():
+        raise ValueError("현장 카메라의 상세 영상 입력 4개가 필요합니다")
+    for key, url in sources.items():
+        camera_id = key.removesuffix("-grid")
+        if camera_id not in expected or urlsplit(url).hostname != expected[camera_id]:
+            raise ValueError(f"{key} 영상 호스트가 현장 대장의 카메라 IP와 다릅니다")
+
+
 def _merge_console_env(previous: str, defaults: dict[str, str], changes: dict[str, str]) -> tuple[str, set[str]]:
     """제자리 갱신 시 운영 장비의 저장·인증·제어 경로는 보존하고 명시된 항목만 바꾼다."""
     lines = []
@@ -274,6 +291,7 @@ def setup_minipc(
     rtsp_urls: dict[str, str] | None = None,
     camera_inputs: Path | None = None,
     apply_systemd: bool = True,
+    field_camera_hosts: list[str] | None = None,
 ) -> dict[str, object]:
     """단일 현장 미니PC의 저장소·콘솔·TLS·MediaMTX·30일 정리 타이머를 일괄 구성한다."""
     if pole not in POLE_TO_NODE:
@@ -294,13 +312,16 @@ def setup_minipc(
             raise ValueError("--camera-inputs와 --rtsp-url은 함께 사용할 수 없습니다")
         rtsp_map, rotated = _read_camera_inputs(camera_inputs, pole)
 
+    home = Path.home()
+    if field_camera_hosts is not None:
+        _check_field_sources(pole, field_camera_hosts, rtsp_map, home / "CCTV-Console-Secrets/mediamtx.yml")
+
     mediamtx_src = bundle_root / "mediamtx-amd64" / "mediamtx"
     if rtsp_map and not mediamtx_src.is_file():
         raise ValueError("카메라 설치에 필요한 오프라인 MediaMTX 실행 파일이 없습니다")
-    home = Path.home()
     env_file = home / "CCTV-Console-Secrets/console.env"
     previous_env = _read_private_text(env_file) if env_file.exists() or env_file.is_symlink() else ""
-    _merge_console_env(previous_env, {}, {})  # 기존 운영 설정의 구문 오류를 쓰기 전에 확인한다.
+    _, previous_keys = _merge_console_env(previous_env, {}, {})
     live_cfg_path = home / "CCTV-Console-Secrets/live-config.json"
     old_live = None
     if live_cfg_path.exists() or live_cfg_path.is_symlink():
@@ -311,10 +332,17 @@ def setup_minipc(
         ):
             raise ValueError("기존 live-config.json 채널 목록을 확인하세요. 기존 설정을 보존합니다")
 
-    if rtsp_map and old_live is not None:
+    if (rtsp_map or field_camera_hosts is not None) and old_live is not None:
         existing_ids = [row["camera_id"] for row in old_live["cameras"]]
         if sorted(existing_ids) != [f"{pole}-{i}" for i in range(1, 5)]:
             raise ValueError("입력과 기존 채널 ID 구성이 다릅니다. 기존 운영 채널을 보존합니다")
+    if field_camera_hosts is not None:
+        credentials = (jetson_ca, jetson_reader_token, jetson_auto_token)
+        # 재설치 중 과거 제어기로 연결되지 않게, 등록된 제어 경로는 현장 자격으로만 교체한다.
+        has_controls = ({"ARCHIVE_NODES_CONFIG", "ARCHIVE_AUTOMATIC_CONFIG"} & previous_keys
+                        or (old_live or {}).get("controller_preview"))
+        if (has_controls or any(credentials)) and not all(credentials):
+            raise ValueError("현장 제어기 CA·조회 토큰·자동 토큰을 모두 지정하거나 새 설치 계정을 사용하세요")
     if bool(jetson_ca) != bool(jetson_reader_token) or (jetson_auto_token and not jetson_ca):
         raise ValueError("제어기 인증서와 조회 토큰을 함께 지정하세요")
     old_nodes = {}
@@ -327,7 +355,8 @@ def setup_minipc(
             previous = _read_private_json(path)
             if not isinstance(previous, dict):
                 raise ValueError("기존 제어기 설정을 확인하세요. 기존 설정을 보존합니다")
-            target.update(previous)
+            if field_camera_hosts is None:
+                target.update(previous)
 
     kit_dir = bundle_root / "kit"
     if not (kit_dir / "prepare.py").is_file():
@@ -405,6 +434,10 @@ def setup_minipc(
             camera_id = camera["camera_id"]
             camera["webrtc_path"] = f"/webrtc/{camera_id}/"
             camera.pop("grid_webrtc_path", None)
+            if field_camera_hosts is not None:
+                # 현장 MediaMTX에는 상세·분할 경로만 있으며 원소속은 카메라 대장으로 확정한다.
+                camera.pop("raw_webrtc_path", None)
+                camera["origin_node"] = origin_node
             grid_id = f"{camera_id}-grid"
             if grid_id in rtsp_map:
                 camera["grid_webrtc_path"] = f"/webrtc/{grid_id}/"
@@ -488,8 +521,9 @@ def setup_minipc(
         "ARCHIVE_ROOT": str(data_root), "ARCHIVE_TOKEN_FILE": str(storage / "reader.token"),
         "ARCHIVE_CONSOLE_FILE": str(console_dir / "public-demo.html"), "ARCHIVE_LIVE_CONFIG": str(live_cfg_path),
     }
-    env_changes = {"ARCHIVE_PORT": str(archive_port)}
-    if rtsp_map:
+    # 현장 재설치는 개발 게이트웨이 연결만 끊고 저장소와 제어기 등 기존 운영 설정은 유지한다.
+    env_changes = {"ARCHIVE_PORT": str(archive_port), "ARCHIVE_EDGE_GATEWAY_CONFIG": ""}
+    if rtsp_map or field_camera_hosts is not None:
         env_changes["ARCHIVE_LIVE_CONFIG"] = str(live_cfg_path)
     if nodes_cfg_path:
         env_changes["ARCHIVE_NODES_CONFIG"] = str(nodes_cfg_path)
@@ -612,6 +646,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jetson-ca", type=Path, help="Jetson controller CA 인증서 경로 (선택)")
     parser.add_argument("--jetson-reader-token", type=Path, help="Jetson controller reader 토큰 파일 (선택)")
     parser.add_argument("--jetson-auto-token", type=Path, help="Jetson automatic-mode 토큰 파일 (선택)")
+    parser.add_argument("--field-camera-hosts", nargs=4, metavar="IP", help="현장 대장의 이 폴 1~4번 카메라 IP")
     camera_group = parser.add_mutually_exclusive_group()
     camera_group.add_argument("--rtsp-url", action="append", help="현장 카메라 RTSP (예: --rtsp-url a-1=rtsp://...)")
     camera_group.add_argument("--camera-inputs", type=Path, help="카메라 4대 주소·회전 ID를 담은 장비 계정 전용 JSON")
@@ -637,6 +672,7 @@ def main(argv: list[str] | None = None) -> int:
         jetson_auto_token=args.jetson_auto_token,
         rtsp_urls=rtsp_urls,
         camera_inputs=args.camera_inputs,
+        field_camera_hosts=args.field_camera_hosts,
         apply_systemd=not args.no_systemd,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))

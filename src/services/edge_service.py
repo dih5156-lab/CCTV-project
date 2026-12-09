@@ -234,6 +234,23 @@ def _read_metrics(port):
     return samples
 
 
+def _read_detections(port):
+    """루프백 메트릭 서버의 최신 프레임 탐지 박스 JSON을 읽는다(미지원/지연 시 None)."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+    try:
+        connection.request("GET", "/detections")
+        response = connection.getresponse()
+        body = response.read(65537)
+        if response.status != 200 or len(body) > 65536:
+            return None
+        parsed = json.loads(body)
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        connection.close()
+
+
 class EdgeServiceSupervisor:
     """명령 접수와 실행을 분리하고 자기가 시작한 자식만 종료한다."""
 
@@ -726,6 +743,52 @@ class EdgeServiceSupervisor:
                 )
             return response
 
+    def live_detections(self):
+        """현재 실행 중인 로컬 AI의 최신 프레임 탐지 박스만 실행 신원과 묶어 반환한다."""
+        with self.mutex:
+            now = self.clock()
+            ready = (
+                self.status == "running"
+                and self.process is not None
+                and self.process.poll() is None
+                and self.last_progress is not None
+                and now - self.last_progress < self.manifest.data["stale_after_seconds"]
+                and self.fps is not None
+                and self.desired
+                and self.applied == self.desired["command_id"]
+            )
+            camera_id = self.manifest.data["camera_id"]
+            if not ready or not self.session_id or not self.desired:
+                return {"node_id": self.node_id, "camera_id": camera_id, "running": False, "detections": []}
+            identity = {
+                "node_id": self.node_id,
+                "camera_id": camera_id,
+                "assignment_id": self.desired["assignment_id"],
+                "epoch": self.desired["epoch"],
+                "session_id": self.session_id,
+                "supervisor_boot_id": self.boot_id,
+            }
+            port = self.manifest.port
+        # 루프백 HTTP 조회는 mutex 밖에서 수행해 상태·중지 명령 잠금을 막지 않는다.
+        payload = _read_detections(port)
+        if not isinstance(payload, dict):
+            return {"node_id": self.node_id, "camera_id": camera_id, "running": False, "detections": []}
+        cameras = payload.get("cameras")
+        entry = cameras.get(camera_id) if isinstance(cameras, dict) else None
+        if not isinstance(entry, dict):
+            return {"node_id": self.node_id, "camera_id": camera_id, "running": False, "detections": []}
+        observed = entry.get("observed_at")
+        if type(observed) not in (int, float) or not math.isfinite(observed) or abs(time.time() - float(observed)) > 3.0:
+            return {"node_id": self.node_id, "camera_id": camera_id, "running": False, "detections": []}
+        return {
+            **identity,
+            "running": True,
+            "observed_at": _utc(float(observed)),
+            "frame_width": int(entry.get("frame_width", 1920)),
+            "frame_height": int(entry.get("frame_height", 1080)),
+            "detections": entry.get("detections") if isinstance(entry.get("detections"), list) else [],
+        }
+
     def capture_observation(self, *, defer_pending=False):
         with self.mutex:
             if self.result_context is None:
@@ -827,6 +890,9 @@ class EdgeServiceHandler(EdgeRegistryHandler):
             if method == "GET" and self.path == "/v1/node/status":
                 self._authorize()
                 result = self.server.supervisor.snapshot()
+            elif method == "GET" and self.path == "/v1/node/detections":
+                self._authorize()
+                result = self.server.supervisor.live_detections()
             elif method == "GET" and (match := re.fullmatch(
                 r"/v1/node/retired-executions/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", self.path
             )):

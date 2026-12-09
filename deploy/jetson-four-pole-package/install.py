@@ -32,6 +32,8 @@ OVERLAYS = (
     "application/src/core/_deepstream_event_queue.py",
     "application/src/core/event_dispatcher.py",
     "application/src/core/video_event_ingest.py",
+    "application/src/bootstrap/runtime.py",
+    "application/src/event_ingest_store.py",
     "application/src/core/deepstream_processor.py",
     "application/src/services/edge_shared_owner/partitioned_storage.py",
     "application/src/services/edge_shared_owner/owner_http_store.py",

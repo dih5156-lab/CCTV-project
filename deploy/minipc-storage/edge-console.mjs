@@ -13,13 +13,13 @@ const ARCHIVE_EVENT_META = {
   helmet: { label: "안전모 착용", level: "일반", tone: "good", color: "#1b8a5a" },
   person: { label: "사람", level: "일반", tone: "blue", color: "#2d68c4" },
 };
-// 현장 스마트폴 실장비 기준 기본 제원 (개발용 Jetson .126 제외, 실제 함체 A=.147 / B=.191 / C=.121 / D=.119 반영)
+// 현장에서 등록한 장비 주소만 표시한다. 저장된 제원이 없으면 입력란을 비워 둔다.
 const DEFAULT_HARDWARE_DEVICES = [
-  { device_id: "minipc-main", name: "미니PC 관제·보관 서버", device_type: "MiniPC", model: "x86_64 Linux MiniPC", ip: "192.168.88.136", cpu_ram: "미입력", storage: "미입력", location: "관제실", note: "통합 웹관제·보관함·TLS 프록시" },
-  { device_id: "jetson-a", name: "JETSON-A (함체 A · 주 AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "192.168.88.147", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 A", note: "4채널 DeepStream AI 추론 · etcd 멤버 A" },
-  { device_id: "jetson-b", name: "JETSON-B (함체 B · AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "192.168.88.191", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 B", note: "분산 오케스트레이션 · etcd 멤버 B" },
-  { device_id: "jetson-c", name: "JETSON-C (함체 C · AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "192.168.88.121", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 C", note: "분산 오케스트레이션 · etcd 멤버 C" },
-  { device_id: "jetson-d", name: "JETSON-D (함체 D · AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "192.168.88.119", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 D", note: "분산 오케스트레이션 AI 노드" },
+  { device_id: "minipc-main", name: "미니PC 관제·보관 서버", device_type: "MiniPC", model: "x86_64 Linux MiniPC", ip: "", cpu_ram: "미입력", storage: "미입력", location: "관제실", note: "통합 웹관제·보관함·TLS 프록시" },
+  { device_id: "jetson-a", name: "JETSON-A (함체 A · 주 AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 A", note: "4채널 DeepStream AI 추론 · etcd 멤버 A" },
+  { device_id: "jetson-b", name: "JETSON-B (함체 B · AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 B", note: "분산 오케스트레이션 · etcd 멤버 B" },
+  { device_id: "jetson-c", name: "JETSON-C (함체 C · AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 C", note: "분산 오케스트레이션 · etcd 멤버 C" },
+  { device_id: "jetson-d", name: "JETSON-D (함체 D · AI 노드)", device_type: "Jetson", model: "Jetson AGX Orin 64GB", ip: "", cpu_ram: "12-Core ARM / 64GB", storage: "NVMe / eMMC", location: "현장 함체 D", note: "분산 오케스트레이션 AI 노드" },
 ];
 
 const MODEL_SWITCH_DEFS = [
@@ -702,7 +702,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
 
       const nameInput = mkInput(item.name, 64, "장비 이름");
       const modelInput = mkInput(item.model, 64, "예: Jetson Orin AGX 64GB");
-      const ipInput = mkInput(item.ip, 64, "예: 192.168.88.147");
+      const ipInput = mkInput(item.ip, 64, "현장 장비 IP");
       const cpuRamInput = mkInput(item.cpu_ram, 64, "예: 12-Core ARM / 64GB");
       const storageInput = mkInput(item.storage, 64, "예: NVMe 1TB");
       const locInput = mkInput(item.location, 96, "예: 현장 함체 A");

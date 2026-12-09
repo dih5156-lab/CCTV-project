@@ -62,6 +62,9 @@ class EtcdTLS:
             raw = response.read(1048577)
             if len(raw) > 1048576:
                 raise ValueError('response too large')
+            # 조회의 일시 불가만 구별한다. 이 계층에서 요청이나 txn을 재전송하지 않는다.
+            if route == '/v3/kv/range' and response.status in (502, 503, 504):
+                raise ConnectionError('etcd range temporarily unavailable')
             if response.status != 200:
                 # 서버 오류 본문/토큰을 예외에 포함하지 않는다. redirect도 따라가지 않는다.
                 raise ValueError('etcd request rejected')

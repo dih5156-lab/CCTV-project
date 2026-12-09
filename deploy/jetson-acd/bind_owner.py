@@ -1,10 +1,14 @@
 """기존 제한 계정으로 인증·담당권 조회만 하고 새 제품 연결 설정을 만든다."""
 
 import argparse
+import errno
+import http.client
 import json
 import os
+import ssl
 import stat
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -67,30 +71,51 @@ def binding_config(directory, source, node_id):
     config = dict(config, endpoints=list(ENDPOINTS), cluster_id=cluster_id)
     client.private(source / "credentials.json")
     credentials = json.loads((source / "credentials.json").read_text())
-    endpoint = ENDPOINTS[0]
-    answer = client.api(endpoint, context, "/v3/auth/authenticate", {
-        "name": node_id, "password": credentials[node_id],
-    })
-    token = answer["token"]
-    if not isinstance(token, str) or not 0 < len(token) <= 8192 or any(not 32 < ord(c) < 127 for c in token):
-        raise ValueError("인증 토큰 형식 오류")
-    return config, context, token
+    return config, context, credentials[node_id]
+
+
+def verified_control(source, node_id, config, context, password, staging):
+    from src.services.edge_shared_owner.partitioned_storage import PartitionedStore
+
+    for endpoint in config["endpoints"]:
+        try:
+            # 장애 시 주소를 바꿔도 같은 클러스터인지 암호를 보내기 전에 확인한다.
+            status = client.api(endpoint, context, "/v3/maintenance/status", {})
+            cluster_id = config["cluster_id"]
+            if status.get("header", {}).get("cluster_id") != cluster_id:
+                raise ValueError("실제 etcd 클러스터 ID 불일치")
+            answer = client.api(endpoint, context, "/v3/auth/authenticate", {
+                "name": node_id, "password": password,
+            })
+            token = answer["token"]
+            if not isinstance(token, str) or not 0 < len(token) <= 8192 or any(not 32 < ord(c) < 127 for c in token):
+                raise ValueError("인증 토큰 형식 오류")
+            save(staging, token)
+            peer = EtcdTLS([endpoint], ca_file=str(source / "ca.crt"), token_file=staging,
+                           cluster_id=cluster_id, timeout=5)
+            peer.context = context
+            store = PartitionedStore(peer, cluster_id, None, clock=time.time)
+            control, revision = store.read("control")
+            validate_control(control)
+            return revision
+        except ssl.SSLError:
+            raise
+        except (ConnectionError, TimeoutError, http.client.IncompleteRead):
+            pass
+        except OSError as error:
+            if error.errno not in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN, errno.EHOSTDOWN):
+                raise
+        # 주소별로 인증부터 다시 확인한다. 설정·토큰은 정족수 조회 성공 뒤에만 교체한다.
+        staging.unlink(missing_ok=True)
+    raise ConnectionError("A/B/C의 기존 etcd 담당권 원장을 조회할 수 없음")
 
 
 def bind(directory, source, node_id, *, refresh=False):
-    config, context, token = binding_config(directory, source, node_id)
+    config, context, password = binding_config(directory, source, node_id)
     cluster_id = config["cluster_id"]
-    staging = directory / "owner-token.pending"
-    save(staging, token)
-    try:
-        peer = EtcdTLS(config["endpoints"], ca_file=str(source / "ca.crt"),
-                       token_file=staging, cluster_id=cluster_id, timeout=5)
-        peer.context = context
-        # 공용 저장소의 기존 읽기 검증을 재사용하며 txn/initialize는 호출하지 않는다.
-        from src.services.edge_shared_owner.partitioned_storage import PartitionedStore
-        store = PartitionedStore(peer, cluster_id, None, clock=time.time)
-        control, revision = store.read("control")
-        validate_control(control)
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        staging = Path(work) / "owner-token.pending"
+        revision = verified_control(source, node_id, config, context, password, staging)
         owner = {
             "endpoints": config["endpoints"], "cluster_id": cluster_id,
             "controller_boot_id": BOOT_ID, "ca_file": str(source / "ca.crt"),
@@ -110,8 +135,6 @@ def bind(directory, source, node_id, *, refresh=False):
         print(json.dumps({"status": "ETCD_BOUND_READ_ONLY", "node_id": node_id,
                           "cluster_id": cluster_id, "controller_boot_id": BOOT_ID,
                           "control_revision": revision, "runtime_ready": False}))
-    finally:
-        staging.unlink(missing_ok=True)
 
 
 def main():

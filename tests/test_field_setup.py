@@ -153,18 +153,22 @@ def test_dry_run_commands_cover_minipc_ssh_and_jetson(tmp_path: Path, capsys: py
     out_minipc = capsys.readouterr().out
     assert "setup_poc_minipc.py" in out_minipc
     assert "--minipc-ip 192.168.0.63" in out_minipc
+    assert "--field-camera-hosts 192.168.0.30 192.168.0.31 192.168.0.32 192.168.0.112" in out_minipc
     assert "--jetson-ip 192.168.0.53" in out_minipc
     assert str(camera_file) in out_minipc and "a-private-field-value" not in out_minipc
 
     assert mod.main(["setup-ssh", "--env", str(ENV_EXAMPLE), "--dry-run"]) == 0
     out_ssh_full = capsys.readouterr().out
-    assert "[DRY-RUN] ssh-copy-id -i /home/sawwave/.ssh/minipc_sender.pub sawwaveminipc1@192.168.0.61" in out_ssh_full
-    assert "[DRY-RUN] ssh-copy-id -i /home/sawwave/.ssh/minipc_sender.pub sawwaveminipc4@192.168.0.64" in out_ssh_full
+    copy_commands = [line for line in out_ssh_full.splitlines() if line.startswith("[DRY-RUN] ssh-copy-id")]
+    assert len(copy_commands) == 4
+    assert all("StrictHostKeyChecking=yes" in cmd for cmd in copy_commands)
+    assert copy_commands[0].endswith("sawwaveminipc1@192.168.0.61")
+    assert copy_commands[-1].endswith("sawwaveminipc4@192.168.0.64")
 
     assert mod.main(["setup-ssh", "--env", str(ENV_EXAMPLE), "--skip-copy-id", "--dry-run"]) == 0
     out_ssh = capsys.readouterr().out
     assert "[DRY-RUN] ssh-copy-id" not in out_ssh
-    assert "ssh-keyscan -t ed25519 192.168.0.61 192.168.0.62 192.168.0.63 192.168.0.64" in out_ssh
+    assert out_ssh.count("BatchMode=yes") == 4
 
     assert mod.main(["install-jetson", "--env", str(ENV_EXAMPLE), "--pole", "a", "--control-plane-only", "--dry-run"]) == 0
     out_jetson = capsys.readouterr().out
@@ -199,3 +203,22 @@ def test_minipc_access_exports_only_console_roles(tmp_path, monkeypatch):
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
     with pytest.raises(FileExistsError):
         export_minipc_access(auth, dest, names)
+
+
+def test_existing_directory_is_never_used_as_an_install_link(tmp_path):
+    mod = _load_field_setup()
+    occupied = tmp_path / "current"
+    occupied.mkdir()
+    site = tmp_path / "site.env"
+    site.write_text(ENV_EXAMPLE.read_text() + f"\nJETSON_CURRENT_LINK={occupied}\n")
+    with pytest.raises(ValueError, match="실행 링크"):
+        mod.main(["install-jetson", "--env", str(site), "--pole", "c"])
+    assert list(occupied.iterdir()) == []
+
+
+def test_field_rejects_unserved_controller_port(tmp_path):
+    mod = _load_field_setup()
+    env = tmp_path / "site.env"
+    env.write_text(ENV_EXAMPLE.read_text().replace("JETSON_CONTROLLER_PORT=18443", "JETSON_CONTROLLER_PORT=18444"))
+    with pytest.raises(ValueError, match="18443"):
+        mod.load_site_config(env)

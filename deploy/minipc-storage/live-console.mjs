@@ -33,12 +33,133 @@ export function liveOwnershipSummary(owner, fpsValue = null) {
   return {text: base + fpsPart, tone};
 }
 
+const DETECTION_STYLES = {
+  fall_detected: {label: '낙상 감지', color: '#ff2d95', lineWidth: 3},
+  head: {label: '헬멧 미착용', color: '#ff3b30', lineWidth: 2.5},
+  helmet: {label: '헬멧 착용', color: '#22c55e', lineWidth: 2},
+  person: {label: '사람', color: '#38bdf8', lineWidth: 2},
+};
+
+export function detectionStyle(label) {
+  const key = String(label || '').trim().toLowerCase();
+  return DETECTION_STYLES[key] || {label: key || '객체', color: '#f59e0b', lineWidth: 2};
+}
+
+export function formatDetectionLabel(label, confidence) {
+  const style = detectionStyle(label);
+  if (typeof confidence === 'number' && Number.isFinite(confidence)) {
+    return `${style.label} ${Math.round(confidence * 100)}%`;
+  }
+  return style.label;
+}
+
+function resolveVideoDrawRect(iframe, canvas, fallbackW = 1920, fallbackH = 1080) {
+  const cRect = canvas?.getBoundingClientRect?.();
+  if (!cRect || cRect.width <= 0 || cRect.height <= 0) return null;
+  let drawX = 0;
+  let drawY = 0;
+  let drawW = cRect.width;
+  let drawH = cRect.height;
+  let mediaRatio = fallbackW > 0 && fallbackH > 0 ? fallbackW / fallbackH : 16 / 9;
+  try {
+    const video = iframe?.contentDocument?.querySelector?.('video');
+    if (video) {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        mediaRatio = video.videoWidth / video.videoHeight;
+      }
+      const iRect = iframe.getBoundingClientRect?.();
+      const vRect = video.getBoundingClientRect?.();
+      if (iRect && vRect && vRect.width > 0 && vRect.height > 0) {
+        drawX = (iRect.left - cRect.left) + vRect.left;
+        drawY = (iRect.top - cRect.top) + vRect.top;
+        drawW = vRect.width;
+        drawH = vRect.height;
+      }
+    }
+  } catch {
+    // 동일 출처 iframe 준비 전에는 캔버스 영역 기준 비율 맞춤으로 fallback 한다.
+  }
+  const boxRatio = drawW / Math.max(1, drawH);
+  if (Math.abs(boxRatio - mediaRatio) > 0.01) {
+    if (boxRatio > mediaRatio) {
+      const fittedW = drawH * mediaRatio;
+      drawX += (drawW - fittedW) / 2;
+      drawW = fittedW;
+    } else {
+      const fittedH = drawW / mediaRatio;
+      drawY += (drawH - fittedH) / 2;
+      drawH = fittedH;
+    }
+  }
+  return {x: drawX, y: drawY, w: drawW, h: drawH, cw: cRect.width, ch: cRect.height};
+}
+
+function clearOverlayCanvas(canvas) {
+  if (!canvas || typeof canvas.getContext !== 'function') return;
+  const ctx = canvas.getContext('2d');
+  if (ctx) ctx.clearRect(0, 0, canvas.width || 0, canvas.height || 0);
+}
+
+function drawDetectionsOnCanvas(canvas, iframe, entry, dpr = 1) {
+  if (!canvas || typeof canvas.getContext !== 'function') return;
+  const list = Array.isArray(entry?.detections) ? entry.detections : [];
+  if (!list.length) {
+    clearOverlayCanvas(canvas);
+    return;
+  }
+  const rect = resolveVideoDrawRect(iframe, canvas, entry.frame_width || 1920, entry.frame_height || 1080);
+  if (!rect) return;
+  const scale = Math.max(1, Number(dpr) || 1);
+  const pixelW = Math.max(1, Math.round(rect.cw * scale));
+  const pixelH = Math.max(1, Math.round(rect.ch * scale));
+  if (canvas.width !== pixelW || canvas.height !== pixelH) {
+    canvas.width = pixelW;
+    canvas.height = pixelH;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.save();
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.clearRect(0, 0, rect.cw, rect.ch);
+  const fontSize = rect.cw >= 640 ? 13 : 11;
+  ctx.font = `600 ${fontSize}px Pretendard, "Malgun Gothic", system-ui, sans-serif`;
+  ctx.textBaseline = 'top';
+  for (const det of list) {
+    const box = det?.box;
+    if (!Array.isArray(box) || box.length !== 4) continue;
+    const x = rect.x + box[0] * rect.w;
+    const y = rect.y + box[1] * rect.h;
+    const w = box[2] * rect.w;
+    const h = box[3] * rect.h;
+    if (w < 2 || h < 2) continue;
+    const style = detectionStyle(det.label);
+    ctx.strokeStyle = style.color;
+    ctx.lineWidth = style.lineWidth;
+    ctx.strokeRect(x, y, w, h);
+
+    const text = formatDetectionLabel(det.label, det.confidence);
+    const padX = 5;
+    const padY = 2;
+    const textW = Math.ceil(ctx.measureText(text).width);
+    const pillW = textW + padX * 2;
+    const pillH = fontSize + padY * 2;
+    const pillX = Math.max(rect.x, Math.min(rect.x + rect.w - pillW, x));
+    const pillY = y >= rect.y + pillH + 2 ? y - pillH - 2 : y + 2;
+    ctx.fillStyle = style.color;
+    ctx.fillRect(pillX, pillY, pillW, pillH);
+    ctx.fillStyle = det.label === 'helmet' ? '#041b0c' : '#ffffff';
+    ctx.fillText(text, pillX + padX, pillY + padY);
+  }
+  ctx.restore();
+}
+
 export function mountLiveConsole(doc, {
   fetcher = fetch,
   subtle = globalThis.crypto?.subtle,
   urlApi = globalThis.URL,
   nodePollMs = 5000,
   previewPollMs = 2000,
+  detectionPollMs = 300,
   streamTimeoutMs = 12000,
 } = {}) {
   const form = doc.querySelector('[data-live-login]');
@@ -54,6 +175,10 @@ export function mountLiveConsole(doc, {
   const layout1Btn = doc.querySelector('[data-live-layout="1ch"]');
   const layout4Btn = doc.querySelector('[data-live-layout="4ch"]');
   const fullscreenBtn = doc.querySelector('[data-live-fullscreen]');
+  const qualityGroup = doc.querySelector('[data-live-quality-group]');
+  const qualityHdBtn = doc.querySelector('[data-live-quality="hd"]');
+  const qualityLiteBtn = doc.querySelector('[data-live-quality="lite"]');
+  const overlayToggleBtn = doc.querySelector('[data-live-overlay-toggle]');
   const liveStageEl = doc.querySelector('#tab-live .live-stage');
   const displayControls = doc.getElementById('live-display-controls');
   const displayTarget = doc.querySelector('[data-live-display-target]');
@@ -65,6 +190,7 @@ export function mountLiveConsole(doc, {
   const modalTitle = doc.getElementById('camera-modal-title');
   const modalId = doc.getElementById('camera-modal-id');
   const modalFrame = doc.getElementById('camera-modal-frame');
+  const modalOverlayCanvas = doc.getElementById('camera-modal-overlay');
   const modalPreviewImg = doc.getElementById('camera-modal-preview-image');
   const modalCloseBtn = doc.getElementById('camera-modal-close');
   const modalOpenBtn = doc.getElementById('camera-modal-open-stream');
@@ -75,10 +201,32 @@ export function mountLiveConsole(doc, {
   let previewConfigured = false;
   let nodeTimer = null;
   let nodeExpiry = null;
+  let detectionTimer = null;
+  let detectionAbort = null;
   let activeAbort = null;
   let modalCameraId = '';
   let suspendedGridGeneration = null;
   let modalReturnFocus = null;
+  let layoutMode = '4ch';
+  const QUALITY_STORAGE_KEY = 'cctv.live.gridQuality';
+  const OVERLAY_STORAGE_KEY = 'cctv.live.overlayEnabled';
+  function readSavedQuality() {
+    try {
+      return doc.defaultView?.localStorage?.getItem?.(QUALITY_STORAGE_KEY) === 'lite' ? 'lite' : 'hd';
+    } catch {
+      return 'hd';
+    }
+  }
+  function readSavedOverlay() {
+    try {
+      return doc.defaultView?.localStorage?.getItem?.(OVERLAY_STORAGE_KEY) !== 'off';
+    } catch {
+      return true;
+    }
+  }
+  let gridQuality = readSavedQuality();
+  let overlayEnabled = readSavedOverlay();
+  let latestDetections = {};
 
   // 카메라별 상태(모드, 타이머, blob URL, 프레임 순번)를 분리 관리해 전환·해제 시 누수를 막는다.
   const cardStates = new Map();
@@ -105,8 +253,95 @@ export function mountLiveConsole(doc, {
 
   function displayPath(state, grid = false) {
     if (state.raw && hasRawStream(state.camera)) return state.camera.raw_webrtc_path;
-    if (grid && state.camera.grid_webrtc_path) return state.camera.grid_webrtc_path;
+    // 기본 4분할은 고화질(webrtc_path)로 재생하고, 저사양 로컬 미니PC에서 경량 모드를 선택했을 때만 보조 경로를 사용한다.
+    if (grid && layoutMode !== '1ch' && gridQuality === 'lite' && state.camera.grid_webrtc_path) {
+      return state.camera.grid_webrtc_path;
+    }
     return state.camera.webrtc_path;
+  }
+
+  function syncQualityControls() {
+    if (!qualityGroup) return;
+    const hasGridOption = cameras.some(cam => Boolean(cam.grid_webrtc_path));
+    qualityGroup.hidden = !token || !hasGridOption;
+    qualityHdBtn?.setAttribute?.('aria-pressed', String(gridQuality !== 'lite'));
+    qualityLiteBtn?.setAttribute?.('aria-pressed', String(gridQuality === 'lite'));
+  }
+
+  function clearAllOverlays() {
+    for (const camState of cardStates.values()) {
+      clearOverlayCanvas(camState.overlayCanvas);
+    }
+    clearOverlayCanvas(modalOverlayCanvas);
+  }
+
+  function renderAllOverlays() {
+    const dpr = doc.defaultView?.devicePixelRatio || 1;
+    if (!overlayEnabled || !token) {
+      clearAllOverlays();
+      return;
+    }
+    for (const [camId, camState] of cardStates.entries()) {
+      const entry = latestDetections[camId];
+      const active = camState.mode === 'webrtc' && !camState.streamFailed && entry && Number(entry.age_seconds ?? 0) <= 2.5;
+      if (active && suspendedGridGeneration !== generation) {
+        drawDetectionsOnCanvas(camState.overlayCanvas, camState.iframe, entry, dpr);
+      } else {
+        clearOverlayCanvas(camState.overlayCanvas);
+      }
+    }
+    if (modalCameraId && modalOverlayCanvas) {
+      const modalState = cardStates.get(modalCameraId);
+      const entry = latestDetections[modalCameraId];
+      if (modalState?.mode === 'webrtc' && entry && Number(entry.age_seconds ?? 0) <= 2.5) {
+        drawDetectionsOnCanvas(modalOverlayCanvas, modalFrame, entry, dpr);
+      } else {
+        clearOverlayCanvas(modalOverlayCanvas);
+      }
+    } else {
+      clearOverlayCanvas(modalOverlayCanvas);
+    }
+  }
+
+  function syncOverlayControls() {
+    if (!overlayToggleBtn) return;
+    const enabled = Boolean(token) && doc.body.dataset.nodeStatus === 'enabled';
+    overlayToggleBtn.hidden = !enabled;
+    overlayToggleBtn.setAttribute('aria-pressed', String(overlayEnabled));
+    overlayToggleBtn.textContent = overlayEnabled ? '객체감시 ON' : '객체감시 OFF';
+  }
+
+  function setOverlayEnabled(nextEnabled) {
+    const next = Boolean(nextEnabled);
+    overlayEnabled = next;
+    try { doc.defaultView?.localStorage?.setItem?.(OVERLAY_STORAGE_KEY, next ? 'on' : 'off'); } catch {}
+    syncOverlayControls();
+    clearTimeout(detectionTimer);
+    detectionTimer = null;
+    detectionAbort?.abort();
+    detectionAbort = null;
+    if (!next) {
+      latestDetections = {};
+      clearAllOverlays();
+      return;
+    }
+    if (token && overlayToggleBtn && doc.body.dataset.nodeStatus === 'enabled') {
+      pollLiveDetections(generation);
+    }
+  }
+
+  function setGridQuality(mode) {
+    const next = mode === 'lite' ? 'lite' : 'hd';
+    const changed = gridQuality !== next;
+    gridQuality = next;
+    try { doc.defaultView?.localStorage?.setItem?.(QUALITY_STORAGE_KEY, next); } catch {}
+    syncQualityControls();
+    if (!changed || !token || layoutMode === '1ch' || suspendedGridGeneration === generation) return;
+    for (const camState of cardStates.values()) {
+      if (camState.mode === 'webrtc' && !camState.raw && camState.camera.grid_webrtc_path) {
+        applyCardMode(camState, 'webrtc', generation);
+      }
+    }
   }
 
   function clearCardTimers(camState) {
@@ -136,6 +371,7 @@ export function mountLiveConsole(doc, {
     dialog.classList.remove('show');
     if (dialog.open && typeof dialog.close === 'function') dialog.close();
     detachIframe(modalFrame);
+    clearOverlayCanvas(modalOverlayCanvas);
     if (modalFrame) modalFrame.hidden = false;
     if (modalPreviewImg) {
       modalPreviewImg.hidden = true;
@@ -183,12 +419,20 @@ export function mountLiveConsole(doc, {
     token = '';
     if (input) input.value = '';
     if (displayControls) displayControls.hidden = true;
+    if (qualityGroup) qualityGroup.hidden = true;
+    if (overlayToggleBtn) overlayToggleBtn.hidden = true;
     clearTimeout(nodeTimer);
     clearTimeout(nodeExpiry);
+    clearTimeout(detectionTimer);
+    detectionAbort?.abort();
     activeAbort?.abort();
     nodeTimer = null;
     nodeExpiry = null;
+    detectionTimer = null;
+    detectionAbort = null;
     activeAbort = null;
+    latestDetections = {};
+    clearAllOverlays();
     closeModal();
     setTopStatus(label, label.includes('실패') ? 'bad' : '');
     if (messageEl) messageEl.textContent = detail;
@@ -379,6 +623,7 @@ export function mountLiveConsole(doc, {
 
     if (nextMode === 'preview') {
       detachIframe(camState.iframe);
+      clearOverlayCanvas(camState.overlayCanvas);
       camState.iframe.hidden = true;
       camState.previewImg.hidden = true;
       camState.errorBox.textContent = '담당 노드의 추론 프리뷰를 조회하는 중입니다.';
@@ -468,6 +713,7 @@ export function mountLiveConsole(doc, {
         }
         modalFrame.hidden = false;
         modalFrame.src = displayPath(camState);
+        renderAllOverlays();
       }
     }
     modalCloseBtn?.focus();
@@ -501,7 +747,11 @@ export function mountLiveConsole(doc, {
       const zoomSurface = el('div', '', 'camera-zoom-surface');
       zoomSurface.setAttribute('aria-hidden', 'true');
       zoomSurface.title = '클릭하여 채널 확대';
-      viewport.append(iframe, previewImg, errorBox, zoomSurface);
+
+      const overlayCanvas = el('canvas', '', 'live-detection-overlay');
+      overlayCanvas.setAttribute('aria-hidden', 'true');
+      // 기존 카드 하위 인덱스(iframe=0, previewImg=1, errorBox=2, zoomSurface=3)를 유지하고 오버레이 캔버스를 뒤에 둔다.
+      viewport.append(iframe, previewImg, errorBox, zoomSurface, overlayCanvas);
 
       const caption = el('div', '', 'camera-caption');
       const titleWrap = el('div', '', 'camera-title-wrap');
@@ -539,6 +789,7 @@ export function mountLiveConsole(doc, {
         iframe,
         previewImg,
         errorBox,
+        overlayCanvas,
         modeBadge,
         ownerBadge,
         expandBtn,
@@ -617,6 +868,54 @@ export function mountLiveConsole(doc, {
     for (const camState of cardStates.values()) {
       camState.ownerBadge.className = 'badge warn';
       camState.ownerBadge.textContent = label;
+    }
+  }
+
+  async function pollLiveDetections(currentGen) {
+    if (generation !== currentGen || !token || !overlayEnabled || !overlayToggleBtn || doc.body.dataset.nodeStatus !== 'enabled') {
+      return;
+    }
+    const liveTab = doc.getElementById('tab-live');
+    const liveVisible = !doc.hidden && (!liveTab || liveTab.classList?.contains?.('active') !== false);
+    if (!liveVisible) {
+      detectionTimer = setTimeout(() => pollLiveDetections(currentGen), Math.max(detectionPollMs, 800));
+      return;
+    }
+    const abort = new AbortController();
+    detectionAbort = abort;
+    let nextDelay = detectionPollMs;
+    try {
+      const resp = await fetcher('/api/v1/live/detections', {
+        signal: abort.signal,
+        cache: 'no-store',
+        credentials: 'same-origin',
+        redirect: 'error',
+        headers: {Authorization: `Bearer ${token}`},
+      });
+      if (generation !== currentGen) return;
+      if (resp.status === 401) {
+        stop('인증 실패', '인증에 실패했습니다. 조회 토큰을 다시 입력해야 합니다.');
+        return;
+      }
+      if (!resp.ok) throw new Error('detections_failed');
+      const data = await resp.json();
+      if (generation !== currentGen) return;
+      // 구버전 제어기 혼합 구간에서는 300ms 재요청을 피하고 3초 간격으로 지원 전환을 감지한다.
+      if (data?.supported === false) {
+        nextDelay = Math.max(detectionPollMs, 3000);
+      }
+      latestDetections = data && typeof data.cameras === 'object' && data.cameras ? data.cameras : {};
+      renderAllOverlays();
+    } catch {
+      if (generation === currentGen) {
+        latestDetections = {};
+        clearAllOverlays();
+      }
+    } finally {
+      if (detectionAbort === abort) detectionAbort = null;
+      if (generation === currentGen && token && overlayEnabled && overlayToggleBtn && doc.body.dataset.nodeStatus === 'enabled') {
+        detectionTimer = setTimeout(() => pollLiveDetections(currentGen), nextDelay);
+      }
     }
   }
 
@@ -708,6 +1007,8 @@ export function mountLiveConsole(doc, {
         messageEl.textContent = '채널을 선택하면 영상을 확대합니다.';
       }
       renderCards(currentGen);
+      syncQualityControls();
+      syncOverlayControls();
       if (displayControls && displayTarget) {
         const all = el('option', '전체 채널');
         all.value = '__all__';
@@ -723,6 +1024,9 @@ export function mountLiveConsole(doc, {
       }
       if (doc.body.dataset.nodeStatus === 'enabled') {
         pollNodeOwnership(currentGen);
+        if (overlayToggleBtn && overlayEnabled) {
+          pollLiveDetections(currentGen);
+        }
       }
     } catch {
       if (generation === currentGen) {
@@ -753,14 +1057,28 @@ export function mountLiveConsole(doc, {
 
   // 현장 관제 화면의 1분할/4분할 레이아웃 전환과 전체화면 토글을 지원한다.
   function setLiveLayout(mode) {
-    const isOne = mode === '1ch';
+    const next = mode === '1ch' ? '1ch' : '4ch';
+    const changed = layoutMode !== next;
+    layoutMode = next;
+    const isOne = next === '1ch';
     root.classList?.toggle?.('grid-1ch', isOne);
     root.classList?.toggle?.('grid-4ch', !isOne);
     layout1Btn?.setAttribute?.('aria-pressed', String(isOne));
     layout4Btn?.setAttribute?.('aria-pressed', String(!isOne));
+    // 경량 4분할에서 1분할로 전환하면 고화질 주 스트림으로, 4분할 복귀 시 다시 보조 경로로 맞춘다.
+    if (changed && token && gridQuality === 'lite' && suspendedGridGeneration !== generation) {
+      for (const camState of cardStates.values()) {
+        if (camState.mode === 'webrtc' && !camState.raw && camState.camera.grid_webrtc_path) {
+          applyCardMode(camState, 'webrtc', generation);
+        }
+      }
+    }
   }
   layout1Btn?.addEventListener('click', () => setLiveLayout('1ch'));
   layout4Btn?.addEventListener('click', () => setLiveLayout('4ch'));
+  qualityHdBtn?.addEventListener('click', () => setGridQuality('hd'));
+  qualityLiteBtn?.addEventListener('click', () => setGridQuality('lite'));
+  overlayToggleBtn?.addEventListener('click', () => setOverlayEnabled(!overlayEnabled));
   fullscreenBtn?.addEventListener('click', () => {
     const target = liveStageEl || root;
     if (doc.fullscreenElement && typeof doc.exitFullscreen === 'function') {

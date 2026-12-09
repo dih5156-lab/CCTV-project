@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import ssl
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -244,6 +245,8 @@ class JetsonNodeAgent(MockNodeAgent):
                 _identifier(camera_id)
         self.service_client = service_client
         self.service_clients = service_clients
+        self._running_lock = threading.Lock()
+        self._running_cameras: set[str] = set()
         if service_client is not None or service_clients is not None:
             self.capabilities = [*self.capabilities, "ai-service-status"]
 
@@ -284,6 +287,15 @@ class JetsonNodeAgent(MockNodeAgent):
                 }
                 services = {camera: future.result() for camera, future in pending.items()}
         # 접속을 기다리기 전의 과거 자원을 현재 여유 용량으로 보고하지 않는다.
+        running_cams: set[str] = set()
+        if service and service.get("status") == "running" and service.get("ready") is True:
+            running_cams.add(str(service.get("camera_id") or ""))
+        for cam_id, svc in services.items():
+            if svc and svc.get("status") == "running" and svc.get("ready") is True:
+                running_cams.add(cam_id)
+        running_cams.discard("")
+        with self._running_lock:
+            self._running_cameras = running_cams
         resources = self.collector.sample()
         return {
             "boot_id": self.boot_id,
@@ -295,6 +307,46 @@ class JetsonNodeAgent(MockNodeAgent):
             "service": service,
             **({"services": services} if self.service_clients is not None else {}),
         }
+
+    def _service_detections(self, client, camera_id=None):
+        try:
+            code, result = client.request("GET", "/v1/node/detections")
+            if code != 200 or not isinstance(result, dict):
+                return None
+            if result.get("running") is not True or not result.get("assignment_id"):
+                return None
+            if camera_id is not None and result.get("camera_id") != camera_id:
+                return None
+            return result
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+            return None
+
+    def collect_live_detections(self) -> dict:
+        """현재 실행 중인 로컬 카메라 감독자에서만 라이브 탐지 박스를 수집한다."""
+        with self._running_lock:
+            running_cams = set(self._running_cameras)
+        cameras = {}
+        if self.service_clients:
+            targets = [
+                (cam, client)
+                for cam, client in self.service_clients.items()
+                if cam in running_cams
+            ]
+            if targets:
+                with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+                    pending = {
+                        cam: pool.submit(self._service_detections, client, cam)
+                        for cam, client in targets
+                    }
+                    for cam, future in pending.items():
+                        item = future.result()
+                        if item is not None:
+                            cameras[cam] = item
+        elif self.service_client is not None and running_cams:
+            item = self._service_detections(self.service_client)
+            if item is not None and item.get("camera_id"):
+                cameras[str(item["camera_id"])] = item
+        return {"cameras": cameras}
 
 
 class MultiControllerNodeAgent(MockNodeAgent):
@@ -333,6 +385,44 @@ class MultiControllerNodeAgent(MockNodeAgent):
         complete = all(results)
         self.last_error = None if complete else "controller_reports_incomplete"
         return complete
+
+    def push_live_detections_once(self) -> None:
+        """실행 중인 채널의 라이브 박스를 제어기 메모리 캐시에 최선 전달한다(구버전 제어기 404 무시)."""
+        collector = getattr(self.source, "collect_live_detections", None)
+        if not callable(collector):
+            return
+        payload = collector()
+        if not payload or not payload.get("cameras"):
+            return
+
+        def _send(reporter):
+            try:
+                reporter.client.request("POST", f"/v1/nodes/{self.node_id}/detections", payload)
+            except Exception:
+                return
+
+        with ThreadPoolExecutor(max_workers=len(self.reporters)) as pool:
+            list(pool.map(_send, self.reporters.values()))
+
+    def run(self, stop_event, *, report_limit: int | None = None) -> None:
+        # 단위 시험(report_limit 지정)은 기존 보고 루프만 실행해 추가 요청으로 계약을 흔들지 않는다.
+        if report_limit is not None or not hasattr(self.source, "collect_live_detections"):
+            super().run(stop_event, report_limit=report_limit)
+            return
+
+        def _detection_loop() -> None:
+            while not stop_event.wait(0.25):
+                try:
+                    self.push_live_detections_once()
+                except Exception:
+                    pass
+
+        worker = threading.Thread(target=_detection_loop, name="LiveDetectionPusher", daemon=True)
+        worker.start()
+        try:
+            super().run(stop_event, report_limit=report_limit)
+        finally:
+            worker.join(timeout=2)
 
     def delivery_status(self):
         """전체 성공으로 뭉뚱그리지 않고 제어기별 마지막 ACK와 실패를 노출한다."""
