@@ -13,7 +13,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from prepare_auth import save
-from topology import CAMERAS, CURRENT, LAYOUT, MODEL_TEMPLATES, NODES, RUNTIME
+from topology import (
+    _SAFE_DIR_NAME_RE,
+    CAMERAS,
+    CURRENT,
+    LAYOUT,
+    MODEL_TEMPLATES,
+    NODES,
+    RUNTIME,
+    node_python,
+    node_template_root,
+)
 
 
 def reader_sources(data, now):
@@ -37,7 +47,8 @@ def reader_sources(data, now):
 
 
 def runtime_configuration(origin, dest, manifest_data, environment, cameras, source, *, primary_interval=None,
-                          channel_id=None, metrics_port=None, product_main=None, direct_decoder_interval=None):
+                          channel_id=None, metrics_port=None, product_main=None, direct_decoder_interval=None,
+                          python_executable=None):
     """검증된 모델·추론 경로는 유지하고 입력과 출력 폴더·승인된 주 모델 추론 주기만 새 시험에 고정한다."""
     allowed_intervals = ('1', '2') if direct_decoder_interval is None else ('0', '1', '2')
     if primary_interval is not None and str(primary_interval) not in allowed_intervals:
@@ -50,6 +61,12 @@ def runtime_configuration(origin, dest, manifest_data, environment, cameras, sou
     cameras[0]['source'] = source
     data = dict(manifest_data)
     data['argv'] = list(data['argv'])
+    if python_executable is not None:
+        # 예비 보드나 스왑된 장비의 가상환경 이름이 템플릿 원본과 달라도 serve.py 검증 경로와 일치시킨다.
+        py_path = Path(python_executable)
+        if not py_path.is_absolute() or not py_path.is_file():
+            raise ValueError(f'{channel_id or "runtime"}: 제품 전용 Python 실행 파일이 없습니다')
+        data['argv'][0] = str(py_path)
     if product_main is not None:
         # 4폴의 모든 채널은 현장 모델을 유지하면서 같은 출고 코드로 기동한다.
         if data['argv'][1:3] != ['-B', str(origin / 'application/main.py')] or not product_main.is_file():
@@ -134,11 +151,15 @@ def select_helmet_engine(data, engine):
 
 
 def prepare(node, reader=None, *, site_dir=None, primary_interval=None, direct_decoder_interval=None,
-            helmet_engine=None, helmet_engine_sha256=None):
+            helmet_engine=None, helmet_engine_sha256=None, template_dir=None):
     home = Path.home()
     if (home != Path('/home/sawwave') or os.geteuid() == 0
             or Path('/etc/machine-id').read_text().strip() != NODES[node]['machine_id']):
         raise ValueError('장비/사용자 불일치')
+    if template_dir is not None and (
+        not isinstance(template_dir, str) or not _SAFE_DIR_NAME_RE.fullmatch(template_dir)
+    ):
+        raise ValueError('템플릿 폴더 이름은 경로 구분자가 없는 단일 폴더명이어야 합니다')
     if primary_interval is None:
         primary_interval = '2' if site_dir is None else '0'
     if site_dir is not None and direct_decoder_interval is None:
@@ -158,7 +179,8 @@ def prepare(node, reader=None, *, site_dir=None, primary_interval=None, direct_d
     output = RUNTIME
     if output.exists() or output.is_symlink():
         raise FileExistsError('기존 시험 설정을 덮지 않습니다')
-    original_root = home / ('product-four-' + node[-1] + '-01')
+    original_root = (home / template_dir) if template_dir is not None else node_template_root(node, home)
+    selected_python = node_python(node, home) if LAYOUT == 'four-pole' else None
     prepared = []
     for index, camera in enumerate(CAMERAS):
         template = MODEL_TEMPLATES[index % len(MODEL_TEMPLATES)]
@@ -181,6 +203,7 @@ def prepare(node, reader=None, *, site_dir=None, primary_interval=None, direct_d
             primary_interval=str(primary_interval), direct_decoder_interval=direct_decoder_interval,
             channel_id=camera if LAYOUT == 'four-pole' else None, metrics_port=18770 + index,
             product_main=CURRENT / 'application/main.py' if LAYOUT == 'four-pole' else None,
+            python_executable=selected_python,
         )
         if replacement is not None:
             select_helmet_engine(data, replacement)
@@ -215,8 +238,9 @@ if __name__ == '__main__':
                         help='직결 디코더가 원본 N개당 1개 전달. 기본 3, 0은 생략 없음')
     parser.add_argument('--helmet-engine', type=Path, help='이 장비에서 검증한 새 헬멧 엔진 절대 경로')
     parser.add_argument('--helmet-engine-sha256', help='검증한 엔진과 한 쌍으로 적용할 SHA256')
+    parser.add_argument('--template-dir', help='보드 스왑 시 참조할 홈 하위 템플릿 폴더명 (예: product-four-c-01)')
     args = parser.parse_args()
     os.umask(0o077)
     prepare(args.node, args.reader, site_dir=args.site_dir, primary_interval=args.primary_interval,
             direct_decoder_interval=args.decoder_drop_frame_interval, helmet_engine=args.helmet_engine,
-            helmet_engine_sha256=args.helmet_engine_sha256)
+            helmet_engine_sha256=args.helmet_engine_sha256, template_dir=args.template_dir)

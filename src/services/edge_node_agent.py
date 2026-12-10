@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -420,6 +421,11 @@ class MultiControllerNodeAgent(MockNodeAgent):
             reporter.node_ip = source.node_ip
             reporter.capabilities = list(source.capabilities)
             self.reporters[controller_id] = reporter
+        self._detection_lock = threading.Lock()
+        self._detection_inflight: set[str] = set()
+        self._detection_backoff_until: dict[str, float] = {}
+        self._detection_executor: ThreadPoolExecutor | None = None
+        self._zones_backoff_until: dict[str, float] = {}
 
     def report_once(self):
         # 표본 번호는 생성 시 증가한다. 한 목적지의 ACK 유실로 다른 보고 번호를 재사용하지 않는다.
@@ -436,35 +442,98 @@ class MultiControllerNodeAgent(MockNodeAgent):
         self.last_error = None if complete else "controller_reports_incomplete"
         return complete
 
-    def push_live_detections_once(self) -> None:
+    def _get_detection_executor(self) -> ThreadPoolExecutor:
+        with self._detection_lock:
+            if self._detection_executor is None:
+                self._detection_executor = ThreadPoolExecutor(
+                    max_workers=len(self.reporters),
+                    thread_name_prefix="LiveDetSend",
+                )
+            return self._detection_executor
+
+    def _close_detection_executor(self) -> None:
+        with self._detection_lock:
+            pool = self._detection_executor
+            self._detection_executor = None
+        if pool is not None:
+            pool.shutdown(wait=False)
+
+    def push_live_detections_once(
+        self,
+        *,
+        wait_timeout: float = 0.08,
+        failure_backoff: float = 3.0,
+    ) -> None:
         """실행 중인 채널의 라이브 박스를 제어기 메모리 캐시에 최선 전달한다(구버전 제어기 404 무시)."""
         collector = getattr(self.source, "collect_live_detections", None)
         if not callable(collector):
+            return
+        # 반출·장애로 오프라인인 피어 제어기(1초 connect timeout)가 온라인 제어기 실시간 푸시를 막지 않도록,
+        # 이미 전송 대기 중이거나 실패 백오프(기본 3초) 구간인 목적지는 건너뛰고 짧은 상한(80ms)만 대기한다.
+        now_mono = time.monotonic()
+        with self._detection_lock:
+            eligible_ids = [
+                cid
+                for cid in self.reporters
+                if cid not in self._detection_inflight
+                and now_mono >= self._detection_backoff_until.get(cid, 0.0)
+            ]
+        if not eligible_ids:
             return
         payload = collector()
         if not payload or not payload.get("cameras"):
             return
 
-        def _send(reporter):
+        targets = []
+        now_mono = time.monotonic()
+        with self._detection_lock:
+            for cid in eligible_ids:
+                if (
+                    cid not in self._detection_inflight
+                    and now_mono >= self._detection_backoff_until.get(cid, 0.0)
+                ):
+                    self._detection_inflight.add(cid)
+                    targets.append((cid, self.reporters[cid]))
+        if not targets:
+            return
+
+        def _send(cid, reporter):
             try:
-                reporter.client.request("POST", f"/v1/nodes/{self.node_id}/detections", payload)
+                code, _ = reporter.client.request("POST", f"/v1/nodes/{self.node_id}/detections", payload)
+                with self._detection_lock:
+                    if code == 404:
+                        self._detection_backoff_until[cid] = time.monotonic() + failure_backoff
+                    else:
+                        self._detection_backoff_until.pop(cid, None)
             except Exception:
-                return
+                with self._detection_lock:
+                    self._detection_backoff_until[cid] = time.monotonic() + failure_backoff
+            finally:
+                with self._detection_lock:
+                    self._detection_inflight.discard(cid)
 
-        with ThreadPoolExecutor(max_workers=len(self.reporters)) as pool:
-            list(pool.map(_send, self.reporters.values()))
+        pool = self._get_detection_executor()
+        futures = [pool.submit(_send, cid, reporter) for cid, reporter in targets]
+        futures_wait(futures, timeout=max(0.0, float(wait_timeout)))
 
-    def sync_zones_once(self) -> int:
-        """제어기 공용 etcd 구역 설정을 조회해 실행 중인 로컬 카메라에 최선 동기화한다(구버전 404 무시)."""
+    def sync_zones_once(self, *, failure_backoff: float = 5.0) -> int:
+        """제어기 공용 etcd 구역 설정을 조회해 실행 중인 로컬 카메라에 최선 동기화한다(구버전 404·오프라인 피어는 백오프)."""
         syncer = getattr(self.source, "sync_zones_to_services", None)
         if not callable(syncer):
             return 0
-        for reporter in self.reporters.values():
+        now_mono = time.monotonic()
+        for cid, reporter in self.reporters.items():
+            if now_mono < self._zones_backoff_until.get(cid, 0.0):
+                continue
             try:
                 code, payload = reporter.client.request("GET", f"/v1/nodes/{self.node_id}/zones")
                 if code == 200 and isinstance(payload, dict) and isinstance(payload.get("cameras"), dict):
+                    self._zones_backoff_until.pop(cid, None)
                     return syncer(payload["cameras"])
+                if code == 404:
+                    self._zones_backoff_until[cid] = time.monotonic() + failure_backoff
             except Exception:
+                self._zones_backoff_until[cid] = time.monotonic() + failure_backoff
                 continue
         return 0
 
@@ -474,27 +543,34 @@ class MultiControllerNodeAgent(MockNodeAgent):
             super().run(stop_event, report_limit=report_limit)
             return
 
+        # 10 FPS(100ms) 추론 갱신에 맞춰 120ms 주기로 최신 박스를 밀어 넣어 체감 지연을 최소화한다.
         def _detection_loop() -> None:
-            tick = 0
-            while not stop_event.wait(0.25):
-                tick += 1
+            while not stop_event.wait(0.12):
                 try:
                     self.push_live_detections_once()
                 except Exception:
                     pass
-                # 2초마다(8틱) 공용 구역 변경·대피 후 새 세션 시작 여부를 확인해 DeepStream에 반영한다.
-                if tick % 8 == 1:
-                    try:
-                        self.sync_zones_once()
-                    except Exception:
-                        pass
+
+        # 공용 구역 동기화(2초 주기)는 별도 스레드로 분리해 오프라인 피어 타임아웃이 120ms OSD 루프를 막지 않게 한다.
+        def _zones_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    self.sync_zones_once()
+                except Exception:
+                    pass
+                if stop_event.wait(2.0):
+                    break
 
         worker = threading.Thread(target=_detection_loop, name="LiveDetectionPusher", daemon=True)
+        zones_worker = threading.Thread(target=_zones_loop, name="ZoneSyncWorker", daemon=True)
         worker.start()
+        zones_worker.start()
         try:
             super().run(stop_event, report_limit=report_limit)
         finally:
             worker.join(timeout=2)
+            zones_worker.join(timeout=2)
+            self._close_detection_executor()
 
     def delivery_status(self):
         """전체 성공으로 뭉뚱그리지 않고 제어기별 마지막 ACK와 실패를 노출한다."""

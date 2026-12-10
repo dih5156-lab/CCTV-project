@@ -30,6 +30,7 @@ from topology import (
     TARGET,
     cluster_identity,
     expected_product,
+    node_python,
     peer_ips,
 )
 
@@ -232,12 +233,8 @@ class Session:
         self.services = {camera: 18444 + index for index, camera in enumerate(CAMERAS)}
         self.runtimes = {camera: RUNTIME / camera for camera in CAMERAS}
         self.runner = self.application / "runners/run_edge_orchestration.py"
-        # A·B는 deepstream71, C·D는 cctv-ds71 전용 제품 가상환경을 사용한다.
-        self.python = self.home / (
-            "venvs/deepstream71/bin/python3"
-            if node in ("jetson-a", "jetson-b")
-            else "venvs/cctv-ds71/bin/python3"
-        )
+        # 기본 역할별 가상환경(A·B deepstream71, C·D cctv-ds71)을 유지하되 예비 보드 교체 시 fleet.json 오버라이드를 허용한다.
+        self.python = node_python(node, self.home)
         self.env = host_environment(self.home, self.application, self.integration)
         self.minipc_storage = None if minipc_storage is None else Path(minipc_storage)
         self.minipc_template = None

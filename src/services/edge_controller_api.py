@@ -389,8 +389,8 @@ def create_controller_server(
         **options,
     )
     server.preview_relay = preview_relay
-    # 라이브 폴링이 공용 etcd 읽기를 과도하게 유발하지 않도록 활성 담당권 조회는 0.5초 주기로 캐시한다.
-    server.live_detections = LiveDetectionCache(owner_ttl_seconds=0.5)
+    # 120ms 라이브 폴링 중 0.5초마다 4채널 etcd mTLS 직렬 재조회 스파이크(150~188ms)가 나지 않도록 1.5초 주기로 캐시한다.
+    server.live_detections = LiveDetectionCache(owner_ttl_seconds=1.5)
     server.registry = registry
     server.ownership = ownership
     return server

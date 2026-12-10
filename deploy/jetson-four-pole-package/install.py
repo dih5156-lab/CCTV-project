@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,8 @@ OPTIONAL_OVERLAYS = (
     "integration/partitioned_storage.py",
 )
 NODES = ("jetson-a", "jetson-b", "jetson-c", "jetson-d")
+_MACHINE_ID_RE = re.compile(r"[0-9a-f]{32}")
+_SAFE_DIR_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def verify_runtime_python(application, manifest):
@@ -103,7 +106,46 @@ def write_private(path, text):
     path.chmod(0o600)
 
 
-def install(node, source, dest, fleet_layout=None, node_ips=None, *, control_plane_only=False):
+def _merge_node_overrides(layout_dict, layout_key, cli_map, validator, label):
+    """fleet-layout.json과 CLI 인자의 노드별 선택 오버라이드를 병합하고 키·형식을 검증한다."""
+    merged = dict(layout_dict.pop(layout_key, None) or {})
+    if cli_map:
+        merged.update(cli_map)
+    if merged:
+        unknown = sorted(set(merged) - set(NODES))
+        if unknown:
+            raise ValueError(f"알 수 없는 {layout_key} 키: {unknown}")
+        for target_node, raw_val in merged.items():
+            merged[target_node] = validator(target_node, raw_val, label)
+    return merged
+
+
+def _validate_machine_id(target_node, raw_val, label):
+    text = str(raw_val).strip()
+    if not _MACHINE_ID_RE.fullmatch(text):
+        raise ValueError(f"{target_node}: {label}는 32자리 소문자 16진수여야 합니다: {raw_val!r}")
+    return text
+
+
+def _validate_safe_dir_name(target_node, raw_val, label):
+    text = str(raw_val).strip()
+    if not _SAFE_DIR_NAME_RE.fullmatch(text):
+        raise ValueError(f"{target_node}: {label}는 경로 구분자가 없는 단일 폴더명이어야 합니다: {raw_val!r}")
+    return text
+
+
+def install(
+    node,
+    source,
+    dest,
+    fleet_layout=None,
+    node_ips=None,
+    *,
+    node_machine_ids=None,
+    node_venvs=None,
+    node_template_dirs=None,
+    control_plane_only=False,
+):
     verify_sums(HERE, "PACKAGE_SHA256SUMS")
     dest = Path(dest).expanduser().absolute()
     partial = dest.with_name(dest.name + ".partial")
@@ -116,7 +158,15 @@ def install(node, source, dest, fleet_layout=None, node_ips=None, *, control_pla
     if missing:
         raise ValueError(f"원본 제품 무결성 목록에 오버레이 대상이 없습니다: {missing}")
     layout = json.loads(Path(fleet_layout).read_text()) if fleet_layout else {}
-    if set(layout) - {"camera_layout", "pole_cameras", "node_ips"} or layout.get("camera_layout", "four-pole") != "four-pole":
+    allowed_layout_keys = {
+        "camera_layout",
+        "pole_cameras",
+        "node_ips",
+        "node_machine_ids",
+        "node_venvs",
+        "node_template_dirs",
+    }
+    if set(layout) - allowed_layout_keys or layout.get("camera_layout", "four-pole") != "four-pole":
         raise ValueError("fleet-layout은 configure_site.py가 만든 4폴 배치 항목이어야 합니다")
     override_ips = dict(layout.pop("node_ips", None) or {})
     if node_ips:
@@ -132,6 +182,27 @@ def install(node, source, dest, fleet_layout=None, node_ips=None, *, control_pla
             if str(addr) in seen_ips:
                 raise ValueError(f"중복된 노드 IP: {ip_text}")
             seen_ips.add(str(addr))
+    override_machine_ids = _merge_node_overrides(
+        layout, "node_machine_ids", node_machine_ids, _validate_machine_id, "machine_id"
+    )
+    override_venvs = _merge_node_overrides(
+        layout, "node_venvs", node_venvs, _validate_safe_dir_name, "venv"
+    )
+    override_template_dirs = _merge_node_overrides(
+        layout, "node_template_dirs", node_template_dirs, _validate_safe_dir_name, "template_dir"
+    )
+    if override_machine_ids and len(set(override_machine_ids.values())) != len(override_machine_ids):
+        raise ValueError("설치 대상 4폴 사이에 중복된 machine_id가 있습니다")
+    # 일부 폴만 예비 보드로 교체할 때도 기존 폴의 기본 machine_id와 충돌하지 않는지 설치 전에 검증한다.
+    base_fleet_path = HERE / "kit" / "fleet.json"
+    if override_machine_ids and base_fleet_path.is_file():
+        base_fleet = json.loads(base_fleet_path.read_text())
+        effective_mids = {
+            n: override_machine_ids.get(n, base_fleet["nodes"][n]["machine_id"])
+            for n in NODES
+        }
+        if len(set(effective_mids.values())) != len(NODES):
+            raise ValueError("설치 대상 4폴 사이에 중복된 machine_id가 있습니다")
 
     partial.mkdir(mode=0o700, parents=True)
     product = partial / "product"
@@ -185,6 +256,15 @@ def install(node, source, dest, fleet_layout=None, node_ips=None, *, control_pla
     fleet.update(layout, camera_layout="four-pole", product_root=str(dest / "product"))
     for target_node, ip_text in override_ips.items():
         fleet["nodes"][target_node]["last_reported_ip"] = str(ipaddress.IPv4Address(str(ip_text)))
+    for target_node, mid in override_machine_ids.items():
+        fleet["nodes"][target_node]["machine_id"] = mid
+    if len({fleet["nodes"][n]["machine_id"] for n in NODES}) != len(NODES):
+        shutil.rmtree(partial)
+        raise ValueError("설치 대상 4폴 사이에 중복된 machine_id가 있습니다")
+    for target_node, venv_name in override_venvs.items():
+        fleet["nodes"][target_node]["venv"] = venv_name
+    for target_node, tdir in override_template_dirs.items():
+        fleet["nodes"][target_node]["template_dir"] = tdir
     (kit / "fleet.json").write_text(json.dumps(fleet, ensure_ascii=False, indent=2) + "\n")
     reseal(kit, kit_names)
     os.replace(partial, dest)
@@ -224,8 +304,8 @@ def install(node, source, dest, fleet_layout=None, node_ips=None, *, control_pla
     return result
 
 
-def parse_node_ips(raw):
-    """--node-ips jetson-a=192.168.0.11,... 형식을 딕셔너리로 파싱한다."""
+def parse_node_map(raw):
+    """node=value,... 형식의 노드별 설정 문자열을 딕셔너리로 파싱한다."""
     if not raw:
         return None
     result = {}
@@ -234,10 +314,15 @@ def parse_node_ips(raw):
         if not item:
             continue
         if "=" not in item:
-            raise ValueError(f"node=ip 형식 필요: {item}")
+            raise ValueError(f"node=value 형식 필요: {item}")
         key, val = item.split("=", 1)
         result[key.strip()] = val.strip()
     return result
+
+
+def parse_node_ips(raw):
+    """--node-ips jetson-a=192.168.0.11,... 형식을 딕셔너리로 파싱한다."""
+    return parse_node_map(raw)
 
 
 def main():
@@ -247,6 +332,9 @@ def main():
     parser.add_argument("--source-product", default="~/product-owner-current", help="복사할 기존 제품 사본")
     parser.add_argument("--fleet-layout", help="configure_site.py가 만든 fleet-layout.json(생략 시 a-1~d-4)")
     parser.add_argument("--node-ips", help="현장 대역 전환 시 4노드 IP 지정 (예: jetson-a=192.168.0.11,jetson-b=192.168.0.12,...)")
+    parser.add_argument("--node-machine-ids", help="예비 보드 교체·스왑 시 노드별 32자리 /etc/machine-id 지정")
+    parser.add_argument("--node-venvs", help="보드 교체 시 노드별 ~/venvs/<이름> 지정 (예: jetson-a=cctv-ds71)")
+    parser.add_argument("--node-template-dirs", help="보드 스왑 시 노드별 ~/product-four-*-01 템플릿 폴더명 지정")
     parser.add_argument("--control-plane-only", action="store_true", help="제어 평면 전용 etcd + 미니PC 직송 저장 설정(control_plane_only.json) 생성")
     args = parser.parse_args()
     os.umask(0o077)
@@ -256,6 +344,9 @@ def main():
         args.dest,
         args.fleet_layout,
         parse_node_ips(args.node_ips),
+        node_machine_ids=parse_node_map(args.node_machine_ids),
+        node_venvs=parse_node_map(args.node_venvs),
+        node_template_dirs=parse_node_map(args.node_template_dirs),
         control_plane_only=args.control_plane_only,
     )
     print(json.dumps(result, ensure_ascii=False), flush=True)

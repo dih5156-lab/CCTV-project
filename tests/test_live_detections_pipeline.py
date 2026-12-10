@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 from src.core.deepstream_processor import DeepStreamProcessor
 from src.core.events import DetectionEvent, EventType
@@ -107,9 +107,11 @@ class TestDeepStreamLiveDetections(unittest.TestCase):
             server, thread = start_processor_metrics_server(proc, 0)
         try:
             host, port = server.server_address[:2]
-            with urlopen(f"http://{host}:{port}/metrics", timeout=5) as resp:
+            # 사내/샌드박스 HTTP_PROXY 환경변수가 로컬 루프백 검증을 가로채지 않도록 프록시를 비활성화한다.
+            opener = build_opener(ProxyHandler({}))
+            with opener.open(f"http://{host}:{port}/metrics", timeout=5) as resp:
                 self.assertIn(b"cctv_processor_frames_processed_total 12.0", resp.read())
-            with urlopen(f"http://{host}:{port}/detections", timeout=5) as resp:
+            with opener.open(f"http://{host}:{port}/detections", timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(body["cameras"]["camera_101"]["detections"][0]["label"], "helmet")
                 self.assertEqual(body["cameras"]["camera_101"]["detections"][0]["box"], [0.5, 0.5, 0.1, 0.1])
@@ -264,11 +266,86 @@ class TestControllerLiveDetectionCache(unittest.TestCase):
                 )
                 multi = MultiControllerNodeAgent(source, {"ctrl-a": node_client, "ctrl-old": _OldControllerClient()})
                 multi.push_live_detections_once()
+                self.assertGreaterEqual(server.live_detections.owner_ttl_seconds, 1.5)
             finally:
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
                 ownership.close()
+
+    def test_offline_peer_controllers_do_not_stall_online_live_detection_pushes(self):
+        # 반출·장애로 오프라인인 피어 제어기(예: 0.6~1.0초 connect timeout)가 있어도
+        # 온라인 제어기로 가는 실시간 OSD 박스 푸시가 블로킹되거나 스레드가 누적되지 않아야 한다.
+        online_calls = []
+        offline_calls = {"ctrl-b": 0, "ctrl-d": 0}
+        lock = threading.Lock()
+
+        class _FastOnlineClient:
+            def request(self, method, path, payload=None):
+                with lock:
+                    online_calls.append((method, path, payload))
+                return 200, {"status": "ok", "accepted": 1}
+
+        class _SlowOfflineClient:
+            def __init__(self, name):
+                self.name = name
+
+            def request(self, method, path, payload=None):
+                with lock:
+                    offline_calls[self.name] += 1
+                time.sleep(0.5)
+                raise TimeoutError("timed out")
+
+        seq = [0]
+
+        def _collect():
+            seq[0] += 1
+            return {
+                "cameras": {
+                    "camera_100": {
+                        "node_id": "jetson-a",
+                        "camera_id": "camera_100",
+                        "assignment_id": "assign-1",
+                        "epoch": seq[0],
+                        "session_id": "sess-1",
+                        "supervisor_boot_id": "boot-1",
+                        "observed_at": "2026-12-09T06:00:00+00:00",
+                        "detections": [],
+                    }
+                }
+            }
+
+        source = SimpleNamespace(
+            node_id="jetson-a",
+            interval=0.5,
+            boot_id="boot-1",
+            simulation=False,
+            node_ip="127.0.0.1",
+            capabilities=[],
+            collect_live_detections=_collect,
+        )
+        multi = MultiControllerNodeAgent(
+            source,
+            {
+                "ctrl-a": _FastOnlineClient(),
+                "ctrl-b": _SlowOfflineClient("ctrl-b"),
+                "ctrl-d": _SlowOfflineClient("ctrl-d"),
+            },
+        )
+        try:
+            started = time.monotonic()
+            for _ in range(5):
+                multi.push_live_detections_once(wait_timeout=0.05)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.25)
+            self.assertEqual(len(online_calls), 5)
+            with lock:
+                self.assertEqual(offline_calls["ctrl-b"], 1)
+                self.assertEqual(offline_calls["ctrl-d"], 1)
+        finally:
+            close_fn = getattr(multi, "_close_detection_executor", None)
+            if callable(close_fn):
+                close_fn()
 
 
 class TestArchiveScaleAndProxyDisconnect(unittest.TestCase):

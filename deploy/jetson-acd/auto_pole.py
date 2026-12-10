@@ -709,19 +709,20 @@ def run_evacuation(session, failed_node, *, cleanup_on_success=True, down_after_
 
 def default_daemon_policy():
     """상시 자동 오케스트레이션 데몬의 기본 정책(과부하 1채널 오프로딩 + 홈 폴 자동 복귀)을 반환한다."""
-    # 평상시 4채널 부하(GPU ~45~55%, CPU ~25~35%)에서는 불필요한 이동을 막고,
-    # 지속 고부하 때 한 채널만 이동하고, 여유가 회복되면 카메라별 원소속으로 복귀시킨다.
+    # 30W 모드(612MHz) 다인 검출 1채널만으로도 GPU가 60~80%를 오가며 원소속 복귀가 candidate_busy로 막히지 않도록
+    # 복귀 허용치(available_percent)를 80%로 두고, validate_policy의 available < overload 제약을 만족하도록
+    # 과부하 기준선(overload_percent)을 90%로 둔다(minimum_inference_fps=6.0 결합 시 6 FPS 미만 동반 때만 오프로딩).
     return {
         "camera_ids": list(CAMERAS),
         "manifests": dict.fromkeys(NODES, "product-pose-helmet-v1"),
         "overload_percent": {
-            "cpu_percent": 80.0,
-            "gpu_percent": 80.0,
+            "cpu_percent": 90.0,
+            "gpu_percent": 90.0,
             "memory_percent": 85.0,
         },
         "available_percent": {
-            "cpu_percent": 60.0,
-            "gpu_percent": 60.0,
+            "cpu_percent": 80.0,
+            "gpu_percent": 80.0,
             "memory_percent": 75.0,
         },
         "failback": {

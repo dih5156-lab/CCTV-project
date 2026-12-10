@@ -81,6 +81,8 @@ ZONE_CAMERA_RE = re.compile(r"/zone-api/cameras/([A-Za-z0-9][A-Za-z0-9_.-]{0,63}
 LIVE_PREVIEW_RE = re.compile(r"/api/v1/live/cameras/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})/inference-preview\Z")
 CAMERA_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 DEVICE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
+# Jetson edge_ownership.validate_camera_zones와 동일한 클래스명 규칙으로 사전 불일치(HTTP 400)를 차단한다.
+ZONE_CLASS_RE = re.compile(r"[a-z0-9_.-]{1,32}\Z")
 MODE_PATH = "/v1/orchestration/automatic-mode"
 AUTO_SESSION_PATH = "/api/v1/console/session"
 # 글꼴과 스타일은 고정된 두 경로로만 제공하며 조회 데이터의 인증은 유지한다.
@@ -1754,7 +1756,14 @@ class ArchiveAPI:
                 raise APIError(400, "INVALID_REQUEST")
             fw = raw.get("frame_width", 1920)
             fh = raw.get("frame_height", 1080)
-            if type(fw) not in (int, float) or type(fh) not in (int, float) or not 64 <= float(fw) <= 7680 or not 64 <= float(fh) <= 4320:
+            if (
+                type(fw) not in (int, float)
+                or type(fh) not in (int, float)
+                or not math.isfinite(float(fw))
+                or not math.isfinite(float(fh))
+                or not 64 <= float(fw) <= 7680
+                or not 64 <= float(fh) <= 4320
+            ):
                 raise APIError(400, "INVALID_REQUEST")
             fw_i, fh_i = int(round(float(fw))), int(round(float(fh)))
             poly = raw.get("polygon")
@@ -1765,7 +1774,12 @@ class ArchiveAPI:
                 if not isinstance(pt, (list, tuple)) or len(pt) != 2:
                     raise APIError(400, "INVALID_REQUEST")
                 px, py = pt[0], pt[1]
-                if type(px) not in (int, float) or type(py) not in (int, float):
+                if (
+                    type(px) not in (int, float)
+                    or type(py) not in (int, float)
+                    or not math.isfinite(float(px))
+                    or not math.isfinite(float(py))
+                ):
                     raise APIError(400, "INVALID_REQUEST")
                 pts.append([
                     int(round(max(0.0, min(float(fw_i), float(px))))),
@@ -1784,7 +1798,14 @@ class ArchiveAPI:
                 raw_w = raw.get("watch_classes", ["person"])
                 if not isinstance(raw_w, list) or not 1 <= len(raw_w) <= 16:
                     raise APIError(400, "INVALID_REQUEST")
-                entry["watch_classes"] = [str(x).strip().lower() for x in raw_w if str(x).strip()] or ["person"]
+                watch_classes = []
+                for item in raw_w:
+                    cls = str(item).strip().lower()
+                    if not isinstance(item, str) or not ZONE_CLASS_RE.fullmatch(cls):
+                        raise APIError(400, "INVALID_REQUEST")
+                    if cls not in watch_classes:
+                        watch_classes.append(cls)
+                entry["watch_classes"] = watch_classes
             elif mode == "crowd_count":
                 raw_c = raw.get("count_classes", ["person"])
                 if not isinstance(raw_c, list) or not 1 <= len(raw_c) <= 16:
@@ -1792,10 +1813,17 @@ class ArchiveAPI:
                 thr = raw.get("count_threshold", 5)
                 if type(thr) is not int or not 1 <= thr <= 500:
                     raise APIError(400, "INVALID_REQUEST")
-                entry["count_classes"] = [str(x).strip().lower() for x in raw_c if str(x).strip()] or ["person"]
+                count_classes = []
+                for item in raw_c:
+                    cls = str(item).strip().lower()
+                    if not isinstance(item, str) or not ZONE_CLASS_RE.fullmatch(cls):
+                        raise APIError(400, "INVALID_REQUEST")
+                    if cls not in count_classes:
+                        count_classes.append(cls)
+                entry["count_classes"] = count_classes
                 entry["count_threshold"] = thr
             cd = raw.get("alert_cooldown", 30.0)
-            if type(cd) not in (int, float) or not 1.0 <= float(cd) <= 3600.0:
+            if type(cd) not in (int, float) or not math.isfinite(float(cd)) or not 1.0 <= float(cd) <= 3600.0:
                 raise APIError(400, "INVALID_REQUEST")
             entry["alert_cooldown"] = round(float(cd), 2)
             cleaned.append(entry)
@@ -1812,7 +1840,7 @@ class ArchiveAPI:
             cameras = raw.get("cameras") if isinstance(raw, dict) else None
             return dict(cameras) if isinstance(cameras, dict) else {}
 
-    def _save_local_zones(self, camera_id, zones, version=None):
+    def _save_local_zones(self, camera_id, zones, version=None, *, pending_cluster_sync=False):
         with self._zones_lock:
             current = {}
             if self.camera_zones_file.is_file():
@@ -1825,6 +1853,9 @@ class ArchiveAPI:
             prev = current.get(camera_id) if isinstance(current.get(camera_id), dict) else {}
             next_ver = int(version) if version is not None else int(prev.get("version") or 0) + 1
             entry = {"zones": zones, "version": next_ver, "updated_at": timestamp()}
+            if pending_cluster_sync:
+                # 클러스터 쓰기 실패로 로컬에만 반영된 변경은 후속 조회에서 구버전 원격 값이 조용히 덮어쓰지 못하게 표식한다.
+                entry["pending_cluster_sync"] = True
             current[camera_id] = entry
             self.camera_zones_file.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self.camera_zones_file.with_suffix(".tmp")
@@ -1846,9 +1877,43 @@ class ArchiveAPI:
                 cluster_synced = True
                 for cam_id, r_entry in remote["cameras"].items():
                     if isinstance(r_entry, dict) and isinstance(r_entry.get("zones"), list):
-                        if int(r_entry.get("version") or 0) > 0 or cam_id not in merged:
+                        local_entry = merged.get(cam_id)
+                        remote_ver = int(r_entry.get("version") or 0)
+                        if isinstance(local_entry, dict) and local_entry.get("pending_cluster_sync"):
+                            # 미동기화 로컬 편집은 원격 버전이 실제로 더 높아진 경우에만 양보해 스플릿 브레인 유실을 막는다.
+                            local_ver = int(local_entry.get("version") or 0)
+                            if remote_ver > local_ver:
+                                merged[cam_id] = r_entry
+                            else:
+                                cluster_synced = False
+                        elif remote_ver > 0 or cam_id not in merged:
                             merged[cam_id] = r_entry
         return merged, cluster_synced
+
+    def _authorize_zone_request(self, method, environ):
+        """구역 조회는 reader/운영자 토큰을 허용하고, 클러스터 전역 구역 쓰기는 운영자 권한으로 제한한다."""
+        authorization = environ.get("HTTP_AUTHORIZATION", "").encode("utf-8")
+        if len(authorization) > 263:
+            raise APIError(401, "UNAUTHORIZED")
+        operator_auth = getattr(self.automatic, "authorization", None)
+        has_operator_role = isinstance(operator_auth, (bytes, bytearray))
+        is_reader = hmac.compare_digest(authorization, self.authorization)
+        is_operator = has_operator_role and hmac.compare_digest(authorization, operator_auth)
+        if method == "GET":
+            if not (is_reader or is_operator):
+                raise APIError(401, "UNAUTHORIZED")
+            return
+        if method == "POST":
+            if has_operator_role:
+                # 자동 모드 운영자 토큰이 분리된 배포에서는 운영자 토큰 또는 신뢰 관제PC CIDR(operator_auto)만 쓰기를 허용한다.
+                if is_operator or (is_reader and self._operator_auto_allowed(environ)):
+                    return
+                raise APIError(401, "UNAUTHORIZED")
+            if not is_reader:
+                raise APIError(401, "UNAUTHORIZED")
+            return
+        if not (is_reader or is_operator):
+            raise APIError(401, "UNAUTHORIZED")
 
     def _handle_camera_zones(self, camera_id, method, environ):
         if environ.get("HTTP_SEC_FETCH_SITE") not in (None, "same-origin", "none"):
@@ -1891,7 +1956,12 @@ class ArchiveAPI:
                         self.nodes._zones_backoff_until = 0.0
                 else:
                     cluster_error = str(resp)
-            saved = self._save_local_zones(camera_id, cleaned, version=cluster_version)
+            saved = self._save_local_zones(
+                camera_id,
+                cleaned,
+                version=cluster_version,
+                pending_cluster_sync=bool(self.automatic is not None and not cluster_synced),
+            )
             return {
                 "status": "ok",
                 "camera_id": camera_id,
@@ -1899,6 +1969,7 @@ class ArchiveAPI:
                 "version": saved["version"],
                 "updated_at": saved["updated_at"],
                 "cluster_synced": cluster_synced,
+                **({"pending_cluster_sync": True} if saved.get("pending_cluster_sync") else {}),
                 **({"cluster_sync_note": cluster_error} if cluster_error else {}),
             }
         raise APIError(405, "METHOD_NOT_ALLOWED")
@@ -2018,13 +2089,12 @@ class ArchiveAPI:
                 result = self.automatic.request(environ, allow_trusted=self._operator_auto_allowed(environ))
             elif self.edge_gateway is None and ZONE_CAMERA_RE.fullmatch(path):
                 # 현장 단독 모드에서는 .176 게이트웨이 없이 미니PC 로컬 저장 + 4폴 Jetson etcd 동기화로 /zone-api를 처리한다.
-                authorization = environ.get("HTTP_AUTHORIZATION", "").encode("utf-8")
-                if len(authorization) > 263 or not hmac.compare_digest(authorization, self.authorization):
-                    raise APIError(401, "UNAUTHORIZED")
+                method = environ.get("REQUEST_METHOD", "")
+                self._authorize_zone_request(method, environ)
                 if query:
                     raise APIError(400, "INVALID_REQUEST")
                 cam_id = ZONE_CAMERA_RE.fullmatch(path)[1]
-                result = self._handle_camera_zones(cam_id, environ.get("REQUEST_METHOD", ""), environ)
+                result = self._handle_camera_zones(cam_id, method, environ)
             elif is_edge_gateway_path(path):
                 if self.edge_gateway is None:
                     raise APIError(503, "EDGE_GATEWAY_NOT_CONFIGURED")

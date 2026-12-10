@@ -32,6 +32,11 @@ def run(cfg, args, execute):
     if (fleet.get("camera_layout") != "four-pole" or cfg.jetson_controller_port != 18443
             or addresses != {n: v["last_reported_ip"] for n, v in fleet["nodes"].items()}):
         raise ValueError("설치된 4폴 fleet IP와 site.env 또는 제어기 포트 불일치")
+    # 예비 보드 machine_id를 site.env에서 바꾼 경우 install-jetson으로 fleet.json까지 갱신됐는지 먼저 대조한다.
+    for pole_cfg in cfg.poles.values():
+        expected_mid = getattr(pole_cfg, "jetson_machine_id", None)
+        if expected_mid and fleet["nodes"][pole_cfg.jetson_id]["machine_id"] != expected_mid:
+            raise ValueError(f"설치된 4폴 fleet machine_id와 site.env 불일치: {pole_cfg.jetson_id}")
 
     dry = args.dry_run
     if args.command in ("start-member", "resume-member"):

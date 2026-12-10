@@ -29,8 +29,17 @@ from pathlib import Path
 from typing import Mapping
 
 POLES = ("a", "b", "c", "d")
+# 출고 기본 실물 보드 4대의 /etc/machine-id. 일부 폴만 예비 보드로 바꿀 때 중복 검출 기준으로 함께 사용한다.
+DEFAULT_MACHINE_IDS = {
+    "a": "0083100c0568429ea5d00c5a94d78708",
+    "b": "4cf640793258424f8ac8ddfc0b1fe89f",
+    "c": "ea81b569259f4827a7b64ff9f1d74250",
+    "d": "59be8f28d3464359bdff443a8a09da55",
+}
 _VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _USER_PATTERN = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_MACHINE_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+_SAFE_DIR_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 @dataclass(frozen=True)
@@ -44,6 +53,9 @@ class PoleConfig:
     minipc_ip: str
     minipc_user: str
     cameras: tuple[dict[str, str], ...]
+    jetson_machine_id: str | None = None
+    jetson_venv: str | None = None
+    jetson_template_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -187,6 +199,24 @@ def _require_username(value: str, label: str) -> str:
     return user
 
 
+def _optional_machine_id(value: str | None, label: str) -> str | None:
+    if value is None or not value.strip():
+        return None
+    cleaned = value.strip()
+    if not _MACHINE_ID_PATTERN.fullmatch(cleaned):
+        raise ValueError(f"{label}은(는) 32자리 소문자 16진수(/etc/machine-id)여야 합니다: {value!r}")
+    return cleaned
+
+
+def _optional_safe_dir_name(value: str | None, label: str) -> str | None:
+    if value is None or not value.strip():
+        return None
+    cleaned = value.strip()
+    if not _SAFE_DIR_PATTERN.fullmatch(cleaned):
+        raise ValueError(f"{label}은(는) 경로 구분자가 없는 단일 폴더명이어야 합니다: {value!r}")
+    return cleaned
+
+
 def _parse_bool(value: str) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
@@ -226,11 +256,24 @@ def load_site_config(env_path: Path, base_env: Mapping[str, str] | None = None) 
         return validated
 
     poles: dict[str, PoleConfig] = {}
+    seen_machine_ids: dict[str, str] = {}
     for pole in POLES:
         up = pole.upper()
         jetson_ip = _register_ip(_get(f"JETSON_{up}_IP"), f"JETSON_{up}_IP")
         minipc_ip = _register_ip(_get(f"MINIPC_{up}_IP"), f"MINIPC_{up}_IP")
         minipc_user = _require_username(_get(f"MINIPC_{up}_USER"), f"MINIPC_{up}_USER")
+        jetson_machine_id = _optional_machine_id(env.get(f"JETSON_{up}_MACHINE_ID"), f"JETSON_{up}_MACHINE_ID")
+        jetson_venv = _optional_safe_dir_name(env.get(f"JETSON_{up}_VENV"), f"JETSON_{up}_VENV")
+        jetson_template_dir = _optional_safe_dir_name(
+            env.get(f"JETSON_{up}_TEMPLATE_DIR"), f"JETSON_{up}_TEMPLATE_DIR"
+        )
+        effective_mid = jetson_machine_id or DEFAULT_MACHINE_IDS[pole]
+        mid_label = f"JETSON_{up}_MACHINE_ID" + ("" if jetson_machine_id else "(기본값)")
+        if effective_mid in seen_machine_ids:
+            raise ValueError(
+                f"중복된 Jetson machine_id입니다: {effective_mid} ({seen_machine_ids[effective_mid]} vs {mid_label})"
+            )
+        seen_machine_ids[effective_mid] = mid_label
         cameras = []
         for idx in range(1, 5):
             cam_ip = _register_ip(_get(f"CAM_{up}{idx}_IP"), f"CAM_{up}{idx}_IP")
@@ -244,6 +287,9 @@ def load_site_config(env_path: Path, base_env: Mapping[str, str] | None = None) 
             minipc_ip=minipc_ip,
             minipc_user=minipc_user,
             cameras=tuple(cameras),
+            jetson_machine_id=jetson_machine_id,
+            jetson_venv=jetson_venv,
+            jetson_template_dir=jetson_template_dir,
         )
 
     # 제어기 서비스·통신 인증과 미니PC 조회 경로는 같은 고정 포트를 사용한다.
@@ -362,6 +408,33 @@ def build_node_ips_arg(cfg: SiteConfig) -> str:
     return ",".join(f"{cfg.poles[p].jetson_id}={cfg.poles[p].jetson_ip}" for p in POLES)
 
 
+def build_node_machine_ids_arg(cfg: SiteConfig) -> str:
+    """예비 보드 교체·스왑이 지정된 폴만 `install.py --node-machine-ids` 인자 문자열로 생성한다."""
+    return ",".join(
+        f"{cfg.poles[p].jetson_id}={cfg.poles[p].jetson_machine_id}"
+        for p in POLES
+        if cfg.poles[p].jetson_machine_id
+    )
+
+
+def build_node_venvs_arg(cfg: SiteConfig) -> str:
+    """가상환경 오버라이드가 지정된 폴만 `install.py --node-venvs` 인자 문자열로 생성한다."""
+    return ",".join(
+        f"{cfg.poles[p].jetson_id}={cfg.poles[p].jetson_venv}"
+        for p in POLES
+        if cfg.poles[p].jetson_venv
+    )
+
+
+def build_node_template_dirs_arg(cfg: SiteConfig) -> str:
+    """템플릿 폴더 오버라이드가 지정된 폴만 `install.py --node-template-dirs` 인자 문자열로 생성한다."""
+    return ",".join(
+        f"{cfg.poles[p].jetson_id}={cfg.poles[p].jetson_template_dir}"
+        for p in POLES
+        if cfg.poles[p].jetson_template_dir
+    )
+
+
 def _write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -398,6 +471,17 @@ def _cmd_show(cfg: SiteConfig) -> int:
             f"MiniPC: {p.minipc_user}@{p.minipc_ip}"
         )
         print(f"         Cameras: {cams}")
+        overrides = [
+            f"{label}={val}"
+            for label, val in (
+                ("machine_id", p.jetson_machine_id),
+                ("venv", p.jetson_venv),
+                ("template_dir", p.jetson_template_dir),
+            )
+            if val
+        ]
+        if overrides:
+            print(f"         Overrides: {', '.join(overrides)}")
     print("-" * 78)
     print(f"--node-ips 값: {build_node_ips_arg(cfg)}")
     return 0
@@ -645,6 +729,13 @@ def _cmd_install_jetson(cfg: SiteConfig, args: argparse.Namespace) -> int:
         "--node-ips",
         build_node_ips_arg(cfg),
     ]
+    for flag, value in (
+        ("--node-machine-ids", build_node_machine_ids_arg(cfg)),
+        ("--node-venvs", build_node_venvs_arg(cfg)),
+        ("--node-template-dirs", build_node_template_dirs_arg(cfg)),
+    ):
+        if value:
+            inst_cmd.extend([flag, value])
     if cfg.jetson_control_plane_only or args.control_plane_only:
         inst_cmd.append("--control-plane-only")
     _run_or_print(inst_cmd, dry_run=args.dry_run, cwd=pkg_dir)

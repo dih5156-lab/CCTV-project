@@ -585,6 +585,149 @@ class TestAgentFailoverResyncAndMiniPCStandaloneZones(unittest.TestCase):
             status, _ = call_wsgi("GET", "/zone-api/cameras/camera_100/zones", token="x" * 40)
             self.assertEqual(status, 401)
 
+    def test_zone_write_auth_validation_parity_and_split_brain_protection(self):
+        # 1) 비유한 좌표(NaN/Inf)와 허용되지 않는 클래스명은 MiniPC 단계에서 400으로 거부해야 한다.
+        with self.assertRaises(archive_api.APIError):
+            archive_api.ArchiveAPI._validate_zones_list([
+                {"id": "z1", "mode": "danger", "polygon": [[float("nan"), 0], [10, 0], [10, 10]]}
+            ])
+        with self.assertRaises(archive_api.APIError):
+            archive_api.ArchiveAPI._validate_zones_list([
+                {
+                    "id": "z2",
+                    "mode": "crowd_count",
+                    "polygon": [[0, 0], [10, 0], [10, 10]],
+                    "count_classes": ["bad class!"],
+                    "count_threshold": 2,
+                }
+            ])
+
+        # 2) 운영자 토큰이 분리된 구성에서는 비신뢰 CIDR의 reader 토큰 쓰기를 401로 차단하고,
+        #    운영자 토큰 또는 신뢰 관제PC CIDR(operator_auto_cidrs)에서만 쓰기를 허용한다.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "archive"
+            root.mkdir()
+            secrets_dir = Path(tmp) / "secrets"
+            secrets_dir.mkdir()
+            reader_token = "r" * 40
+            operator_token = "o" * 40
+            write_state = {"ok": True, "version": 5}
+
+            fake_auto = SimpleNamespace(
+                authorization=("Bearer " + operator_token).encode("ascii"),
+                write_zones=lambda cam, zs: (
+                    (True, {"version": write_state["version"]})
+                    if write_state["ok"]
+                    else (False, "controller_unavailable")
+                ),
+            )
+            remote_state = {"cameras": {}}
+            fake_nodes = SimpleNamespace(
+                read_zones=lambda cam=None: ({"cameras": dict(remote_state["cameras"])}, True)
+            )
+            app = archive_api.ArchiveAPI(
+                root,
+                reader_token,
+                camera_locations_file=secrets_dir / "camera-locations.json",
+                operator_auto_cidrs="192.168.50.10/32",
+            )
+            app.automatic = fake_auto
+            app.nodes = fake_nodes
+
+            def call_wsgi(method: str, path: str, body=None, token=reader_token, remote_ip="192.168.50.99"):
+                raw = json.dumps(body).encode("utf-8") if body is not None else b""
+                env = {
+                    "REQUEST_METHOD": method,
+                    "PATH_INFO": path,
+                    "QUERY_STRING": "",
+                    "CONTENT_LENGTH": str(len(raw)),
+                    "REMOTE_ADDR": "127.0.0.1",
+                    "HTTP_X_FORWARDED_FOR": remote_ip,
+                    "HTTP_AUTHORIZATION": f"Bearer {token}",
+                    "wsgi.input": io.BytesIO(raw),
+                }
+                captured = {}
+
+                def start_response(status, headers):
+                    captured["status"] = int(status.split()[0])
+
+                resp_bytes = b"".join(app(env, start_response))
+                return captured["status"], json.loads(resp_bytes.decode("utf-8"))
+
+            # 비신뢰 IP + reader 토큰은 조회는 가능하지만 구역 쓰기는 401 차단.
+            status, _ = call_wsgi("GET", "/zone-api/cameras/camera_100/zones", token=reader_token)
+            self.assertEqual(status, 200)
+            status, _ = call_wsgi("POST", "/zone-api/cameras/camera_100/zones", {"zones": SAMPLE_ZONES}, token=reader_token)
+            self.assertEqual(status, 401)
+
+            # 신뢰 관제PC CIDR(192.168.50.10) + reader 토큰은 허용.
+            status, res = call_wsgi(
+                "POST",
+                "/zone-api/cameras/camera_100/zones",
+                {"zones": SAMPLE_ZONES},
+                token=reader_token,
+                remote_ip="192.168.50.10",
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(res["cluster_synced"])
+
+            # 비신뢰 IP라도 명시적 운영자 토큰이면 허용 + 클러스터 쓰기 실패 시 로컬 미동기화 편집이 구버전 원격에 덮이지 않아야 함.
+            remote_state["cameras"]["camera_100"] = {"zones": [SAMPLE_ZONES[0]], "version": 5}
+            write_state["ok"] = False
+            status, unsynced = call_wsgi(
+                "POST",
+                "/zone-api/cameras/camera_100/zones",
+                {"zones": SAMPLE_ZONES},
+                token=operator_token,
+            )
+            self.assertEqual(status, 200)
+            self.assertFalse(unsynced["cluster_synced"])
+            self.assertTrue(unsynced["pending_cluster_sync"])
+
+            status, got = call_wsgi("GET", "/zone-api/cameras/camera_100/zones", token=reader_token)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(got["zones"]), 2)
+            self.assertFalse(got["cluster_synced"])
+
+            # 원격 버전이 로컬보다 높게 갱신되면(타 운영자 저장) 원격 값을 수용한다.
+            remote_state["cameras"]["camera_100"] = {"zones": [SAMPLE_ZONES[0]], "version": 9}
+            status, got_newer = call_wsgi("GET", "/zone-api/cameras/camera_100/zones", token=reader_token)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(got_newer["zones"]), 1)
+            self.assertEqual(got_newer["version"], 9)
+            self.assertTrue(got_newer["cluster_synced"])
+
+    def test_sync_zones_once_backs_off_offline_and_404_peers(self):
+        # 오프라인·구버전(404) 제어기는 백오프해 후속 sync_zones_once 호출에서 즉시 건너뛰어야 한다.
+        calls = {"dead": 0, "ok": 0}
+
+        class _DeadCtrl:
+            def request(self, method, path, payload=None):
+                calls["dead"] += 1
+                raise TimeoutError("timed out")
+
+        class _OkCtrl:
+            def request(self, method, path, payload=None):
+                calls["ok"] += 1
+                return 200, {"cameras": {"camera_100": {"zones": SAMPLE_ZONES, "version": 3}}}
+
+        synced_versions = []
+        source = SimpleNamespace(
+            node_id="jetson-a",
+            interval=0.5,
+            boot_id="boot-1",
+            simulation=False,
+            node_ip="127.0.0.1",
+            capabilities=[],
+            sync_zones_to_services=lambda cams: (synced_versions.append(cams["camera_100"]["version"]), 1)[1],
+        )
+        multi = MultiControllerNodeAgent(source, {"ctrl-dead": _DeadCtrl(), "ctrl-ok": _OkCtrl()})
+        self.assertEqual(multi.sync_zones_once(failure_backoff=30.0), 1)
+        self.assertEqual(multi.sync_zones_once(failure_backoff=30.0), 1)
+        self.assertEqual(calls["dead"], 1)
+        self.assertEqual(calls["ok"], 2)
+        self.assertEqual(synced_versions, [3, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

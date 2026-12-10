@@ -251,7 +251,8 @@ export function mountLiveConsole(doc, {
   urlApi = globalThis.URL,
   nodePollMs = 5000,
   previewPollMs = 2000,
-  detectionPollMs = 300,
+  // 10 FPS 추론 박스가 실시간 영상 뒤에서 끊기지 않도록 120ms 주기로 조회한다(미지원 제어기는 3초 백오프 유지).
+  detectionPollMs = 120,
   zonePollMs = 5000,
   streamTimeoutMs = 12000,
 } = {}) {

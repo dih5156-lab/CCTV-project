@@ -2019,6 +2019,8 @@ def test_auto_daemon_policy_evacuation_leader_and_systemd_template(modules):
     validated = validate_policy(policy)
     assert set(validated["camera_ids"]) == {"camera_100", "camera_101", "camera_102", "camera_200"}
     assert validated["failback"]["camera_origins"]["camera_100"] == "jetson-a"
+    assert validated["available_percent"]["gpu_percent"] == 80.0
+    assert validated["overload_percent"]["gpu_percent"] > validated["available_percent"]["gpu_percent"]
 
     from datetime import datetime, timezone
     now = 1795000000.0
