@@ -562,6 +562,30 @@ class MiniPCSensorReadingsTest(unittest.TestCase):
             self.assertTrue(summary["success"])
             self.assertEqual(summary["recent_alerts"], [])
 
+    def test_mqtt_topic_resolution_and_multi_account_parsing(self) -> None:
+        # 16자리 hex LoRa 앱 계정은 TTS/dcaLPWAN 내장 MQTT 호환을 위해 '+/+/up'이 '{app_id}/+/up'으로 치환돼야 한다.
+        self.assertEqual(
+            sensor_mqtt_bridge.resolve_subscription_topics(["+/+/up"], "a000000000000001"),
+            ["a000000000000001/+/up"],
+        )
+        self.assertEqual(
+            sensor_mqtt_bridge.resolve_subscription_topics(["{app_id}/+/up"], "116de0a1425200d7"),
+            ["116de0a1425200d7/+/up"],
+        )
+        self.assertEqual(
+            sensor_mqtt_bridge.resolve_subscription_topics(["+/+/up"], "keti"),
+            ["+/+/up"],
+        )
+        self.assertEqual(
+            sensor_mqtt_bridge.resolve_subscription_topics(["+/+/up"], ""),
+            ["+/+/up"],
+        )
+        self.assertEqual(
+            sensor_mqtt_bridge.parse_mqtt_usernames("a000000000000001, 116de0a1425200d7"),
+            ["a000000000000001", "116de0a1425200d7"],
+        )
+        self.assertEqual(sensor_mqtt_bridge.parse_mqtt_usernames(""), [""])
+
 
 if __name__ == "__main__":
     unittest.main()

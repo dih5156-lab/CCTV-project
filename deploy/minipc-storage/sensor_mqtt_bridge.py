@@ -157,6 +157,37 @@ def _reason_code_int(reason_code: Any) -> int:
         return 1
 
 
+def resolve_subscription_topics(topics: list[str], username: str = "") -> list[str]:
+    """브로커 계정(App EUI/ID)에 맞춰 구독 토픽 필터를 정규화한다.
+
+    The Things Stack / dcaLPWAN 내장 MQTT 서버(예: 192.168.88.33:1883)는 선행 '+' 와일드카드('+/+/up')에
+    SUBACK은 성공으로 응답하지만 실제 업링크는 '{app_id}/+/up' 구독에만 전달하므로, 16자리 hex App ID
+    계정일 때 '+/+/up'을 '{username}/+/up'으로 치환하고 '{app_id}'/'{username}' 템플릿도 함께 치환한다.
+    """
+    user = username.strip()
+    is_eui_account = bool(user and _EUI16_RE.fullmatch(user))
+    resolved: list[str] = []
+    for raw in topics:
+        topic = raw.strip()
+        if not topic:
+            continue
+        if "{app_id}" in topic or "{username}" in topic:
+            if not user:
+                continue
+            topic = topic.replace("{app_id}", user).replace("{username}", user)
+        elif topic == "+/+/up" and is_eui_account:
+            topic = f"{user}/+/up"
+        if topic not in resolved:
+            resolved.append(topic)
+    return resolved
+
+
+def parse_mqtt_usernames(raw_username: str) -> list[str]:
+    """쉼표로 구분된 다중 MQTT 앱 계정(예: LAB_MQTT_ID,NS_PARK_MQTT_ID) 목록을 파싱한다."""
+    users = [u.strip() for u in raw_username.split(",") if u.strip()]
+    return users if users else [""]
+
+
 def run_mqtt_session(
     *,
     host: str,
@@ -172,6 +203,9 @@ def run_mqtt_session(
     max_messages: int | None = None,
 ) -> int:
     """paho-mqtt 클라이언트로 단일 MQTT v3.1.1 세션을 구동하고 QoS 1 수동 ACK로 유실을 방지한다."""
+    resolved_topics = resolve_subscription_topics(topics, username)
+    if not resolved_topics:
+        raise ValueError("at least one subscription topic required")
     mqtt = load_paho_mqtt()
     client = _create_paho_client(mqtt, client_id)
     # 로컬 API 저장 성공 후에만 QoS 1 PUBACK을 보내 일시 장애 시 브로커 메시지가 증발하지 않게 한다.
@@ -196,8 +230,14 @@ def run_mqtt_session(
             connect_error.append(RuntimeError(f"MQTT CONNACK rejected (rc={rc})"))
             return
         connected = True
-        cli.subscribe([(t, 1) for t in topics])
-        logger.info("MQTT 브로커 연결 완료: %s:%d topics=%s", host, port, ",".join(topics))
+        cli.subscribe([(t, 1) for t in resolved_topics])
+        logger.info(
+            "MQTT 브로커 연결 완료: %s:%d user=%s topics=%s",
+            host,
+            port,
+            username or "-",
+            ",".join(resolved_topics),
+        )
 
     def _on_disconnect(_cli: Any, _userdata: Any, *_args: Any) -> None:
         nonlocal disconnected
@@ -316,28 +356,54 @@ def main(argv: list[str] | None = None) -> int:
         body = mqtt_message_to_sensor_payload(topic, payload_bytes)
         post_sensor_reading(api_url, token, body)
 
-    backoff = 1.0
-    while not stop.is_set():
-        try:
-            run_mqtt_session(
-                host=host,
-                port=port,
-                topics=topics,
-                on_message=_forward,
-                username=env.get("MQTT_USERNAME", ""),
-                password=env.get("MQTT_PASSWORD", ""),
-                ca_file=ca_file,
-                client_id=client_id,
-                keepalive=keepalive,
-                stop_event=stop,
-            )
-            backoff = 1.0
-        except Exception as exc:
-            if stop.is_set():
-                break
-            logger.warning("MQTT 연결 중단(%s) — %.1f초 후 재연결", exc, backoff)
-            stop.wait(backoff)
-            backoff = min(backoff * 2.0, 30.0)
+    usernames = parse_mqtt_usernames(env.get("MQTT_USERNAME", ""))
+    password = env.get("MQTT_PASSWORD", "")
+
+    def _worker_loop(account_user: str, session_client_id: str) -> None:
+        backoff = 1.0
+        while not stop.is_set():
+            try:
+                run_mqtt_session(
+                    host=host,
+                    port=port,
+                    topics=topics,
+                    on_message=_forward,
+                    username=account_user,
+                    password=password,
+                    ca_file=ca_file,
+                    client_id=session_client_id,
+                    keepalive=keepalive,
+                    stop_event=stop,
+                )
+                backoff = 1.0
+            except Exception as exc:
+                if stop.is_set():
+                    break
+                logger.warning("MQTT 연결 중단(user=%s, %s) — %.1f초 후 재연결", account_user or "-", exc, backoff)
+                stop.wait(backoff)
+                backoff = min(backoff * 2.0, 30.0)
+
+    if len(usernames) == 1:
+        _worker_loop(usernames[0], client_id)
+        return 0
+
+    # 하나의 브로커에 여러 LoRa 앱 계정(예: LAB + NS_PARK)이 격리된 경우 각 계정을 고유 client_id로 병렬 구독한다.
+    threads: list[threading.Thread] = []
+    for idx, account_user in enumerate(usernames):
+        suffix = re.sub(r"[^A-Za-z0-9_-]", "", account_user)[:16] or str(idx)
+        t = threading.Thread(
+            target=_worker_loop,
+            args=(account_user, f"{client_id}-{suffix}"),
+            name=f"mqtt-sub-{suffix}",
+            daemon=True,
+        )
+        t.start()
+        threads.append(t)
+
+    while not stop.is_set() and any(t.is_alive() for t in threads):
+        stop.wait(0.5)
+    for t in threads:
+        t.join(timeout=2.0)
     return 0
 
 
