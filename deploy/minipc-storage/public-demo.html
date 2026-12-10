@@ -1919,7 +1919,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
             </div>
             <div class="scroll sensor-table-wrap">
               <table class="sensor-log-table">
-                <thead><tr><th>시각</th><th>장비</th><th>주요 측정값</th><th>세부 정보</th><th>상태</th></tr></thead>
+                <thead><tr><th class="col-time">시각</th><th class="col-device">장비</th><th>주요 측정값</th><th class="col-detail">세부 정보</th><th class="col-status">상태</th></tr></thead>
                 <tbody id="sensor-rows"><tr><td colspan="5" class="muted">로딩 중</td></tr></tbody>
               </table>
             </div>
@@ -4554,13 +4554,24 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
     function formatSensorReason(reason) {
       if (!reason) return "";
       const text = String(reason);
-      if (text === "unparsed_raw_payload") return "미등록 포맷(원문 보관)";
-      if (text.startsWith("co_ppm=")) return text.replace("co_ppm=", "CO ");
-      if (text.startsWith("o2_pct=")) return text.replace("o2_pct=", "O₂ ") + "%";
-      if (text.startsWith("temperature=")) return text.replace("temperature=", "온도 ") + "°C";
-      if (text.startsWith("tilt_deg=")) return text.replace("tilt_deg=", "기울기 ") + "°";
-      if (text.startsWith("vibration_delta_g=")) return text.replace("vibration_delta_g=", "진동 편차 ") + "g";
+      if (text === "unparsed_raw_payload") return "미등록 포맷 (원문 보관)";
       if (text === "fire_alarm=true") return "화재 신호 감지";
+      const m = text.match(/^([a-z0-9_]+)=([^\s]+)\s*(>=|<=|>|<)\s*([^\s]+)$/);
+      if (m) {
+        const [, key, val, op, thr] = m;
+        const sym = op === ">=" ? "≥" : op === "<=" ? "≤" : op;
+        const labels = {
+          co_ppm: ["CO", " ppm"],
+          o2_pct: ["O₂", "%"],
+          temperature: ["온도", "°C"],
+          tilt_deg: ["기울기", "°"],
+          vibration_delta_g: ["진동 편차", "g"],
+        };
+        if (labels[key]) {
+          const [name, unit] = labels[key];
+          return `${name} ${val}${unit} (기준 ${sym}${thr}${unit})`;
+        }
+      }
       return text;
     }
     function sensorRowTone(item) {
@@ -4610,12 +4621,13 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       });
 
       const alertTone = alertCount > 0 ? (rows.some((r) => r?.severity === "critical") ? "bad" : "warn") : "";
+      const fmtInt = (n) => Number(n || 0).toLocaleString("ko-KR");
       $("sensor-kpi-strip").innerHTML = [
-        `<span class="sensor-kpi-pill">누적 <strong>${escapeHtml(totalCount ?? rows.length)}</strong>건</span>`,
-        `<span class="sensor-kpi-pill">표시 <strong>${escapeHtml(filtered.length)}</strong>건</span>`,
-        `<span class="sensor-kpi-pill">활성 장비 <strong>${escapeHtml(latestByDevice.size)}</strong>대</span>`,
-        `<span class="sensor-kpi-pill ${alertTone}">경고·위험 <strong>${escapeHtml(alertCount)}</strong>건</span>`,
-        unparsedCount > 0 ? `<span class="sensor-kpi-pill warn">미해석 <strong>${escapeHtml(unparsedCount)}</strong>건</span>` : "",
+        `<span class="sensor-kpi-pill"><span>누적</span><span><strong>${escapeHtml(fmtInt(totalCount ?? rows.length))}</strong>건</span></span>`,
+        `<span class="sensor-kpi-pill"><span>표시</span><span><strong>${escapeHtml(fmtInt(filtered.length))}</strong>건</span></span>`,
+        `<span class="sensor-kpi-pill"><span>활성 장비</span><span><strong>${escapeHtml(fmtInt(latestByDevice.size))}</strong>대</span></span>`,
+        `<span class="sensor-kpi-pill ${alertTone}"><span>경고·위험</span><span><strong>${escapeHtml(fmtInt(alertCount))}</strong>건</span></span>`,
+        unparsedCount > 0 ? `<span class="sensor-kpi-pill warn"><span>미해석</span><span><strong>${escapeHtml(fmtInt(unparsedCount))}</strong>건</span></span>` : "",
       ].filter(Boolean).join("");
 
       $("sensor-device-cards").innerHTML = latestByDevice.size ? Array.from(latestByDevice.entries()).map(([devKey, item]) => {
@@ -4637,7 +4649,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
               ${metrics.length ? metrics.map((m) => `
                 <div class="sensor-card-metric ${m.tone}">
                   <span class="sensor-card-metric-label">${escapeHtml(m.label)}</span>
-                  <span class="sensor-card-metric-val">${escapeHtml(m.value)}${m.unit ? escapeHtml(m.unit) : ""}</span>
+                  <span class="sensor-card-metric-val">${escapeHtml(m.value)}${m.unit ? `<span class="sensor-card-metric-unit">${escapeHtml(m.unit)}</span>` : ""}</span>
                 </div>
               `).join("") : '<div class="sensor-card-metric muted"><span class="sensor-card-metric-label">데이터</span><span class="sensor-card-metric-val">세부 확인</span></div>'}
             </div>

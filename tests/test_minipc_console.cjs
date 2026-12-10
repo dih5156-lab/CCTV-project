@@ -160,7 +160,8 @@ test('센서 수신 로그 가독성 UI는 장비 요약 카드·한글 측정�
   assert.match(cardsHtml, /SNIOT-F-RVM-002/);
   assert.match(cardsHtml, /미연결/);
   assert.match(kpiHtml, /558/);
-  assert.match(kpiHtml, /활성 장비 <strong>2<\/strong>대/);
+  assert.match(kpiHtml, /활성 장비.*<strong>2<\/strong>대/);
+  assert.match(rowsHtml, /CO 210 ppm \(기준 ≥200 ppm\)/);
   assert.match(rowsHtml, /sensor-chip bad/);
   assert.match(rowsHtml, /210\.0.*ppm/);
   assert.match(rowsHtml, /sensor-detail-box/);
