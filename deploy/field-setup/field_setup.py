@@ -85,6 +85,10 @@ class SiteConfig:
     jetson_current_link: str
     jetson_control_plane_only: bool
     poles: dict[str, PoleConfig]
+    sensor_mqtt_host: str = ""
+    sensor_mqtt_port: int = 1883
+    sensor_mqtt_topics: str = "+/+/up"
+    sensor_mqtt_username: str = ""
 
 
 def _strip_inline_comment(value: str) -> str:
@@ -297,6 +301,14 @@ def load_site_config(env_path: Path, base_env: Mapping[str, str] | None = None) 
     if controller_port != 18443:
         raise ValueError("현장 Jetson 제어기는 JETSON_CONTROLLER_PORT=18443 설정이 필요합니다")
     home_dir = (base_env or os.environ).get("HOME", str(Path.home()))
+    sensor_mqtt_host = env.get("SENSOR_MQTT_HOST", "").strip()
+    if sensor_mqtt_host and (
+        any(ch.isspace() for ch in sensor_mqtt_host) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,253}", sensor_mqtt_host)
+    ):
+        raise ValueError(f"SENSOR_MQTT_HOST 형식이 잘못되었습니다: {sensor_mqtt_host!r}")
+    sensor_mqtt_port = _require_port(_get("SENSOR_MQTT_PORT", "1883"), "SENSOR_MQTT_PORT")
+    sensor_mqtt_topics = _get("SENSOR_MQTT_TOPICS", "+/+/up")
+    sensor_mqtt_username = env.get("SENSOR_MQTT_USERNAME", "").strip()
     return SiteConfig(
         subnet_prefix=subnet_prefix,
         auto_session_cidr=auto_cidr,
@@ -322,6 +334,10 @@ def load_site_config(env_path: Path, base_env: Mapping[str, str] | None = None) 
         jetson_current_link=_get("JETSON_CURRENT_LINK", f"{home_dir}/four-pole-current"),
         jetson_control_plane_only=_parse_bool(env.get("JETSON_CONTROL_PLANE_ONLY", "0")),
         poles=poles,
+        sensor_mqtt_host=sensor_mqtt_host,
+        sensor_mqtt_port=sensor_mqtt_port,
+        sensor_mqtt_topics=sensor_mqtt_topics,
+        sensor_mqtt_username=sensor_mqtt_username,
     )
 
 
@@ -556,6 +572,26 @@ def _cmd_install_minipc(cfg: SiteConfig, args: argparse.Namespace) -> int:
     if args.camera_inputs:
         # 설치 로그에는 비공개 파일의 경로만 남기고 카메라 주소·계정은 출력하지 않는다.
         cmd.extend(["--camera-inputs", str(args.camera_inputs.expanduser().absolute())])
+    sensor_host = (args.sensor_mqtt_host or cfg.sensor_mqtt_host).strip()
+    if sensor_host:
+        cmd.extend(
+            [
+                "--sensor-mqtt-host",
+                sensor_host,
+                "--sensor-mqtt-port",
+                str(cfg.sensor_mqtt_port),
+                "--sensor-mqtt-topics",
+                cfg.sensor_mqtt_topics,
+            ]
+        )
+        if cfg.sensor_mqtt_username:
+            cmd.extend(["--sensor-mqtt-username", cfg.sensor_mqtt_username])
+        if args.sensor_mqtt_password_file:
+            cmd.extend(["--sensor-mqtt-password-file", str(args.sensor_mqtt_password_file.expanduser().absolute())])
+    elif args.sensor_mqtt_password_file:
+        raise ValueError("--sensor-mqtt-password-file은 SENSOR_MQTT_HOST 또는 --sensor-mqtt-host와 함께 지정하세요")
+    if args.sensor_devices_file:
+        cmd.extend(["--sensor-devices-file", str(args.sensor_devices_file.expanduser().absolute())])
     if args.no_systemd:
         cmd.append("--no-systemd")
 
@@ -774,6 +810,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_minipc.add_argument("--jetson-reader-token", type=Path)
     p_minipc.add_argument("--jetson-auto-token", type=Path)
     p_minipc.add_argument("--camera-inputs", type=Path, help="장비에 보관한 카메라 4대 주소·회전 ID JSON (0600)")
+    p_minipc.add_argument("--sensor-mqtt-host", help="로컬 saw-enc(127.0.0.1) 등 센서 MQTT 브로커 주소 덮어쓰기")
+    p_minipc.add_argument("--sensor-mqtt-password-file", type=Path, help="센서 MQTT 비밀번호 파일 (0600)")
+    p_minipc.add_argument("--sensor-devices-file", type=Path, help="센서 장비명 매핑 JSON (sensor-devices.json)")
     p_minipc.add_argument("--no-systemd", action="store_true")
     p_minipc.add_argument(
         "--with-failover-templates",

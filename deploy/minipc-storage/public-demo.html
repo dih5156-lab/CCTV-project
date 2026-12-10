@@ -1899,19 +1899,28 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
 </div></details>
 </section>
       <section id="tab-sensors" class="tab" role="tabpanel">
+<div id="sensor-device-cards" class="sensor-device-grid" aria-label="활성 센서 현황"></div>
 <div class="panel">
-            <div class="panel-head"><h2>센서 수신 로그 (TLV)</h2><button id="refresh-sensors">조회</button></div>
+            <div class="panel-head">
+              <h2>센서 수신 로그</h2>
+              <div id="sensor-kpi-strip" class="sensor-kpi-strip" aria-live="polite"></div>
+            </div>
             <div class="panel-body">
-              <div class="form-grid" style="grid-template-columns:1fr 1fr 1fr">
-                <div class="field"><label>장비 ID</label><input id="sensor-device" placeholder="전체"></div>
-                <div class="field"><label>테이블</label><input id="sensor-table" placeholder="전체"></div>
-                <div class="field"><label>개수</label><select id="sensor-limit"><option>20</option><option selected>50</option><option>100</option><option>200</option></select></div>
+              <div class="sensor-toolbar">
+                <div class="field"><label for="sensor-device">장비 ID / 이름</label><input id="sensor-device" placeholder="전체"></div>
+                <div class="field"><label for="sensor-table">테이블</label><input id="sensor-table" placeholder="전체 (예: t34959)"></div>
+                <div class="field"><label for="sensor-status-filter">상태</label><select id="sensor-status-filter"><option value="">전체 상태</option><option value="alert">경고·위험만</option><option value="normal">정상만</option><option value="unparsed">미해석만</option></select></div>
+                <div class="field"><label for="sensor-limit">개수</label><select id="sensor-limit"><option>20</option><option selected>50</option><option>100</option><option>200</option></select></div>
+                <div class="sensor-toolbar-actions">
+                  <button class="primary" id="refresh-sensors" type="button">조회</button>
+                  <button id="sensor-reset-filter" type="button">초기화</button>
+                </div>
               </div>
             </div>
-            <div class="scroll">
-              <table>
-                <thead><tr><th>시각</th><th>장비명</th><th>장비 ID</th><th>테이블</th><th>측정값</th><th>상태</th></tr></thead>
-                <tbody id="sensor-rows"><tr><td colspan="6" class="muted">로딩 중</td></tr></tbody>
+            <div class="scroll sensor-table-wrap">
+              <table class="sensor-log-table">
+                <thead><tr><th>시각</th><th>장비</th><th>주요 측정값</th><th>세부 정보</th><th>상태</th></tr></thead>
+                <tbody id="sensor-rows"><tr><td colspan="5" class="muted">로딩 중</td></tr></tbody>
               </table>
             </div>
           </div>
@@ -4401,8 +4410,9 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       try {
         const body = await request("/api/v1/sensor-readings" + query(params));
         state.sensorReadings = body.items || [];
-        $("stat-sensors").textContent = String(body.total ?? state.sensorReadings.length);
-        renderSensorRows(state.sensorReadings);
+        state.sensorTotal = body.total ?? state.sensorReadings.length;
+        $("stat-sensors").textContent = String(state.sensorTotal);
+        renderSensorWorkspace(state.sensorReadings, state.sensorTotal);
         if (!ARCHIVE_ONLY || document.body.dataset.edgeGateway === "enabled") updateOpsSummary();
       } catch (error) {
         if (error?.status === 401 || error?.status === 403) {
@@ -4410,59 +4420,259 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
           return;
         }
         state.sensorReadings = [];
-        $("sensor-rows").innerHTML = `<tr><td colspan="6">${emptyState("센서 로그 조회 실패", "미니PC 센서 API 연결 상태를 확인하세요.", "bad")}</td></tr>`;
+        state.sensorTotal = 0;
+        $("sensor-device-cards").innerHTML = "";
+        $("sensor-kpi-strip").innerHTML = "";
+        $("sensor-rows").innerHTML = `<tr><td colspan="5">${emptyState("센서 로그 조회 실패", "미니PC 센서 API 연결 상태를 확인하세요.", "bad")}</td></tr>`;
         $("stat-sensors").textContent = "-";
         if (!ARCHIVE_ONLY || document.body.dataset.edgeGateway === "enabled") updateOpsSummary();
         showToast("TLV 로그 조회 실패: " + error.message);
       }
     }
-    function renderSensorRows(items) {
-      const rows = items || [];
-      $("sensor-rows").innerHTML = rows.length ? rows.map((item) => `
-        <tr>
-          <td>${fmtTime(item.received_at || item.timestamp)}</td>
-          <td>${escapeHtml(item.device_name || "-")}</td>
-          <td><code>${escapeHtml(item.device_id || "-")}</code></td>
-          <td>${badge(item.table || "-", "blue")}</td>
-          <td>${sensorValueSummary(item.data || {})}${item.reason ? `<br><span class="muted">${escapeHtml(item.reason)}</span>` : ""}</td>
-          <td>${sensorStatusBadge(item)}</td>
-        </tr>
-      `).join("") : '<tr><td colspan="6" class="muted">수신된 센서 로그가 없습니다. MQTT 브리지 또는 아래 시연 입력으로 전송하면 즉시 표시됩니다.</td></tr>';
+    // 센서 측정값의 한국어 라벨·단위·임계 강조와 세부 진단 항목을 분리해 표 가독성을 높인다.
+    function sensorNum(source, keys) {
+      for (const key of keys) {
+        const raw = source[key];
+        if (raw === undefined || raw === null || raw === "") continue;
+        const num = Number(raw);
+        if (Number.isFinite(num)) return num;
+      }
+      return null;
+    }
+    function fmtSensorClock(value) {
+      if (!value) return { date: "-", time: "-" };
+      const date = typeof value === "number" ? new Date(value * 1000) : new Date(value);
+      if (Number.isNaN(date.getTime())) return { date: "", time: String(value) };
+      const pad = (n) => String(n).padStart(2, "0");
+      return {
+        date: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+        time: `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,
+      };
+    }
+    function sensorMetricEntries(data) {
+      const src = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+      const metrics = [];
+      const co = sensorNum(src, ["co_ppm", "co"]);
+      if (co !== null) {
+        const tone = co >= 200 ? "bad" : co >= 30 ? "warn" : "ok";
+        metrics.push({ key: "co", label: "CO", value: co.toFixed(1), unit: "ppm", tone });
+      } else if (src.co_status === "timeout" || src.co_status === "disconnected") {
+        metrics.push({ key: "co", label: "CO", value: "미연결", unit: "", tone: "muted" });
+      }
+      const o2 = sensorNum(src, ["o2_pct", "o2"]);
+      if (o2 !== null) {
+        const tone = (o2 < 18 || o2 >= 23.5) ? "bad" : o2 < 19.5 ? "warn" : "ok";
+        metrics.push({ key: "o2", label: "O₂", value: o2.toFixed(1), unit: "%", tone });
+      } else if (src.o2_status === "timeout" || src.o2_status === "disconnected") {
+        metrics.push({ key: "o2", label: "O₂", value: "미연결", unit: "", tone: "muted" });
+      }
+      const temp = sensorNum(src, ["temperature_c", "temperature", "temp"]);
+      if (temp !== null) {
+        const tone = temp >= 70 ? "bad" : temp >= 50 ? "warn" : "ok";
+        metrics.push({ key: "temp", label: "온도", value: temp.toFixed(1), unit: "°C", tone });
+      }
+      const hum = sensorNum(src, ["humidity_pct", "humidity"]);
+      if (hum !== null) {
+        metrics.push({ key: "hum", label: "습도", value: hum.toFixed(1), unit: "%", tone: "ok" });
+      }
+      const tiltDirect = sensorNum(src, ["tilt_deg"]);
+      const ax = sensorNum(src, ["angle_x_deg", "angle_x", "tilt_x"]);
+      const ay = sensorNum(src, ["angle_y_deg", "angle_y", "tilt_y"]);
+      const tilt = tiltDirect !== null ? tiltDirect : (ax !== null || ay !== null ? Math.max(Math.abs(ax || 0), Math.abs(ay || 0)) : null);
+      if (tilt !== null) {
+        const tone = Math.abs(tilt) >= 45 ? "bad" : Math.abs(tilt) >= 30 ? "warn" : "ok";
+        metrics.push({ key: "tilt", label: "기울기", value: tilt.toFixed(1), unit: "°", tone });
+      }
+      if (src.fire_alarm === true || String(src.fire_alarm || "").toLowerCase() === "true") {
+        metrics.push({ key: "fire", label: "화재", value: "감지", unit: "", tone: "bad" });
+      }
+      const bat = sensorNum(src, ["battery_level_pct", "battery"]);
+      if (bat !== null) {
+        const tone = bat <= 15 ? "bad" : bat <= 30 ? "warn" : "ok";
+        metrics.push({ key: "bat", label: "배터리", value: String(Math.round(bat)), unit: "%", tone });
+      }
+      const evCode = sensorNum(src, ["event_code"]);
+      if (evCode !== null && evCode > 0) {
+        metrics.push({ key: "event", label: "이벤트", value: String(Math.round(evCode)), unit: "", tone: "warn" });
+      }
+      return metrics;
     }
     function sensorValueSummary(data) {
-      const source = data && typeof data === "object" && !Array.isArray(data) ? data : {};
-      const preferred = [
-        "co_ppm", "co_status", "o2_pct", "o2_status",
-        "temperature", "temperature_c", "humidity", "humidity_pct",
-        "tilt_deg", "angle_x", "angle_x_deg", "angle_y", "angle_y_deg",
-        "acc_x_g", "acc_y_g", "acc_z_g",
-        "fire_alarm", "event_code", "battery", "battery_level_pct",
-        "f_port", "f_cnt", "raw_hex",
-      ];
-      const formatVal = (value) => (typeof value === "number" && !Number.isInteger(value) ? value.toFixed(2) : value);
-      const formatPart = (key, value) => `${escapeHtml(key)}=${escapeHtml(formatVal(value))}`;
-      const parts = preferred
-        .filter((key) => source[key] !== undefined && source[key] !== null && source[key] !== "")
-        .map((key) => formatPart(key, source[key]));
-      if (!parts.length) {
-        Object.entries(source).slice(0, 4).forEach(([key, value]) => parts.push(formatPart(key, value)));
+      const metrics = sensorMetricEntries(data);
+      if (metrics.length) {
+        return `<div class="sensor-chip-row">${metrics.map((m) => `
+          <span class="sensor-chip ${m.tone}">
+            <span class="sensor-chip-label">${escapeHtml(m.label)}</span>
+            <span class="sensor-chip-val">${escapeHtml(m.value)}${m.unit ? `<span class="sensor-chip-unit">${escapeHtml(m.unit)}</span>` : ""}</span>
+          </span>
+        `).join("")}</div>`;
       }
-      return parts.join("<br>") || "-";
+      const src = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+      if (src.raw_hex) {
+        const preview = String(src.raw_hex).slice(0, 20) + (String(src.raw_hex).length > 20 ? "…" : "");
+        return `<div class="sensor-chip-row"><span class="sensor-chip muted"><span class="sensor-chip-label">원문</span><span class="sensor-chip-val">${escapeHtml(preview)}</span></span></div>`;
+      }
+      const fallback = Object.entries(src).slice(0, 4);
+      if (!fallback.length) return '<span class="muted">-</span>';
+      return `<div class="sensor-chip-row">${fallback.map(([k, v]) => `
+        <span class="sensor-chip ok"><span class="sensor-chip-label">${escapeHtml(k)}</span><span class="sensor-chip-val">${escapeHtml(v)}</span></span>
+      `).join("")}</div>`;
+    }
+    function sensorDetailPanel(item) {
+      const data = item?.data && typeof item.data === "object" ? item.data : {};
+      const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
+      const rows = [];
+      const ax = sensorNum(data, ["angle_x_deg", "angle_x"]);
+      const ay = sensorNum(data, ["angle_y_deg", "angle_y"]);
+      if (ax !== null || ay !== null) {
+        rows.push(["X / Y 각도", `${ax !== null ? ax.toFixed(2) : "-"}° / ${ay !== null ? ay.toFixed(2) : "-"}°`]);
+      }
+      const gx = sensorNum(data, ["acc_x_g", "acc_x"]);
+      const gy = sensorNum(data, ["acc_y_g", "acc_y"]);
+      const gz = sensorNum(data, ["acc_z_g", "acc_z"]);
+      if (gx !== null && gy !== null && gz !== null) {
+        const delta = Math.abs(Math.hypot(gx, gy, gz) - 1.0);
+        rows.push(["가속도 (X/Y/Z)", `${gx.toFixed(2)} / ${gy.toFixed(2)} / ${gz.toFixed(2)} g`]);
+        rows.push(["진동 편차", `${delta.toFixed(3)} g`]);
+      }
+      const rx = Array.isArray(payload.rx_metadata) && payload.rx_metadata[0] ? payload.rx_metadata[0] : null;
+      const gwEui = rx?.gateway_info?.gw_eui || payload.gateway_id;
+      if (gwEui) rows.push(["게이트웨이", String(gwEui)]);
+      if (rx && (rx.rssi !== undefined || rx.snr !== undefined)) {
+        rows.push(["무선 신호", `RSSI ${rx.rssi ?? "-"} dBm / SNR ${rx.snr ?? "-"}`]);
+      }
+      if (payload.f_port !== undefined || payload.f_cnt_up !== undefined || data.f_cnt !== undefined) {
+        rows.push(["포트 / 카운트", `FPort ${payload.f_port ?? data.f_port ?? "-"} / FCnt ${payload.f_cnt_up ?? data.f_cnt ?? "-"}`]);
+      }
+      if (data.crc16) rows.push(["CRC-16", String(data.crc16)]);
+      if (data.raw_hex) rows.push(["원문 HEX", String(data.raw_hex)]);
+      if (!rows.length) return '<span class="muted">-</span>';
+      return `<details class="sensor-detail-box"><summary>세부 값 (${rows.length})</summary><div class="sensor-detail-list">${rows.map(([k, v]) => `
+        <div class="sensor-detail-row"><span>${escapeHtml(k)}</span><strong>${escapeHtml(v)}</strong></div>
+      `).join("")}</div></details>`;
+    }
+    function formatSensorReason(reason) {
+      if (!reason) return "";
+      const text = String(reason);
+      if (text === "unparsed_raw_payload") return "미등록 포맷(원문 보관)";
+      if (text.startsWith("co_ppm=")) return text.replace("co_ppm=", "CO ");
+      if (text.startsWith("o2_pct=")) return text.replace("o2_pct=", "O₂ ") + "%";
+      if (text.startsWith("temperature=")) return text.replace("temperature=", "온도 ") + "°C";
+      if (text.startsWith("tilt_deg=")) return text.replace("tilt_deg=", "기울기 ") + "°";
+      if (text.startsWith("vibration_delta_g=")) return text.replace("vibration_delta_g=", "진동 편차 ") + "g";
+      if (text === "fire_alarm=true") return "화재 신호 감지";
+      return text;
+    }
+    function sensorRowTone(item) {
+      if (item?.status === "unparsed") return "unparsed";
+      if (item?.status === "alert") return statusTone(item.severity || "warning") === "bad" ? "bad" : "warn";
+      return "good";
     }
     function sensorStatusBadge(item) {
       const data = item?.data && typeof item.data === "object" ? item.data : {};
       const payload = item?.payload && typeof item.payload === "object" ? item.payload : {};
-      if (item?.status === "unparsed") return badge("미해석(원문)", "warn");
-      if (item?.status === "alert") return badge(eventLabel(item.event_type), statusTone(item.severity || "warning"));
+      if (item?.status === "unparsed") return badge("미해석", "warn");
+      if (item?.status === "alert") {
+        const tone = statusTone(item.severity || "warning");
+        const prefix = tone === "bad" ? "위험 · " : "경고 · ";
+        return badge(prefix + eventLabel(item.event_type), tone);
+      }
       if (item?.event_type) return badge(eventLabel(item.event_type), statusTone(item.severity || "normal"));
-      const temp = Number(data.temperature);
-      const angleX = Math.abs(Number(data.angle_x || 0));
-      const angleY = Math.abs(Number(data.angle_y || 0));
+      const temp = sensorNum(data, ["temperature_c", "temperature"]);
+      const tilt = sensorNum(data, ["tilt_deg"]) ?? Math.max(Math.abs(sensorNum(data, ["angle_x_deg", "angle_x"]) || 0), Math.abs(sensorNum(data, ["angle_y_deg", "angle_y"]) || 0));
       const type = payload.type || payload.event_type;
       if (type) return badge(eventLabel(type), statusTone(payload.severity || "warn"));
-      if (Number.isFinite(temp) && temp >= 60) return badge("고온", "bad");
-      if (Math.max(angleX, angleY) >= 30) return badge("기울기", "bad");
-      return badge("수신", "good");
+      if (temp !== null && temp >= 70) return badge("위험 · 고온", "bad");
+      if (temp !== null && temp >= 50) return badge("경고 · 고온", "warn");
+      if (tilt >= 45) return badge("위험 · 기울기", "bad");
+      if (tilt >= 30) return badge("경고 · 기울기", "warn");
+      return badge("정상", "good");
+    }
+    function renderSensorWorkspace(items, totalCount) {
+      const rows = items || [];
+      const activeFilter = $("sensor-device").value.trim().toLowerCase();
+      const statusFilter = $("sensor-status-filter").value;
+      const latestByDevice = new Map();
+      let alertCount = 0;
+      let unparsedCount = 0;
+      rows.forEach((item) => {
+        if (item?.status === "alert") alertCount += 1;
+        else if (item?.status === "unparsed") unparsedCount += 1;
+        const devKey = String(item.device_id || item.dev_eui || "unknown");
+        if (!latestByDevice.has(devKey)) latestByDevice.set(devKey, item);
+      });
+
+      const filtered = rows.filter((item) => {
+        if (statusFilter === "alert") return item?.status === "alert";
+        if (statusFilter === "normal") return item?.status !== "alert" && item?.status !== "unparsed";
+        if (statusFilter === "unparsed") return item?.status === "unparsed";
+        return true;
+      });
+
+      const alertTone = alertCount > 0 ? (rows.some((r) => r?.severity === "critical") ? "bad" : "warn") : "";
+      $("sensor-kpi-strip").innerHTML = [
+        `<span class="sensor-kpi-pill">누적 <strong>${escapeHtml(totalCount ?? rows.length)}</strong>건</span>`,
+        `<span class="sensor-kpi-pill">표시 <strong>${escapeHtml(filtered.length)}</strong>건</span>`,
+        `<span class="sensor-kpi-pill">활성 장비 <strong>${escapeHtml(latestByDevice.size)}</strong>대</span>`,
+        `<span class="sensor-kpi-pill ${alertTone}">경고·위험 <strong>${escapeHtml(alertCount)}</strong>건</span>`,
+        unparsedCount > 0 ? `<span class="sensor-kpi-pill warn">미해석 <strong>${escapeHtml(unparsedCount)}</strong>건</span>` : "",
+      ].filter(Boolean).join("");
+
+      $("sensor-device-cards").innerHTML = latestByDevice.size ? Array.from(latestByDevice.entries()).map(([devKey, item]) => {
+        const tone = sensorRowTone(item);
+        const clock = fmtSensorClock(item.received_at || item.timestamp);
+        const metrics = sensorMetricEntries(item.data || {}).slice(0, 4);
+        const isSelected = activeFilter && activeFilter === devKey.toLowerCase();
+        const title = item.device_name || devKey;
+        return `
+          <button type="button" class="sensor-device-card tone-${tone}${isSelected ? " is-selected" : ""}" data-sensor-pick="${escapeHtml(devKey)}" aria-pressed="${isSelected ? "true" : "false"}">
+            <div class="sensor-device-head">
+              <div class="sensor-device-title">
+                <strong>${escapeHtml(title)}</strong>
+                <span class="sensor-device-meta"><span>${escapeHtml(devKey)}</span><span class="sensor-table-tag">${escapeHtml(item.table || "-")}</span></span>
+              </div>
+              ${sensorStatusBadge(item)}
+            </div>
+            <div class="sensor-device-metrics">
+              ${metrics.length ? metrics.map((m) => `
+                <div class="sensor-card-metric ${m.tone}">
+                  <span class="sensor-card-metric-label">${escapeHtml(m.label)}</span>
+                  <span class="sensor-card-metric-val">${escapeHtml(m.value)}${m.unit ? escapeHtml(m.unit) : ""}</span>
+                </div>
+              `).join("") : '<div class="sensor-card-metric muted"><span class="sensor-card-metric-label">데이터</span><span class="sensor-card-metric-val">세부 확인</span></div>'}
+            </div>
+            <div class="sensor-device-foot">
+              <span>최근 수신 ${escapeHtml(clock.time)}</span>
+              <span>${isSelected ? "필터 해제" : "이 장비만 보기"}</span>
+            </div>
+          </button>
+        `;
+      }).join("") : "";
+
+      renderSensorRows(filtered);
+    }
+    function renderSensorRows(items) {
+      const rows = items || [];
+      $("sensor-rows").innerHTML = rows.length ? rows.map((item) => {
+        const clock = fmtSensorClock(item.received_at || item.timestamp);
+        const tone = sensorRowTone(item);
+        const rowClass = tone === "bad" ? "sensor-row-bad" : tone === "warn" ? "sensor-row-warn" : tone === "unparsed" ? "sensor-row-unparsed" : "";
+        const devName = item.device_name || item.device_id || "-";
+        const devId = item.device_id || "-";
+        const reason = formatSensorReason(item.reason);
+        return `
+          <tr class="${rowClass}">
+            <td class="sensor-time-cell"><span class="sensor-time-main">${escapeHtml(clock.time)}</span><span class="sensor-time-sub">${escapeHtml(clock.date)}</span></td>
+            <td class="sensor-device-cell">
+              <span class="sensor-device-name">${escapeHtml(devName)}</span>
+              <span class="sensor-device-sub"><code>${escapeHtml(devId)}</code><span class="sensor-table-tag">${escapeHtml(item.table || "-")}</span></span>
+            </td>
+            <td>${sensorValueSummary(item.data || {})}</td>
+            <td>${sensorDetailPanel(item)}</td>
+            <td class="sensor-status-cell">${sensorStatusBadge(item)}${reason ? `<span class="sensor-reason-text">${escapeHtml(reason)}</span>` : ""}</td>
+          </tr>
+        `;
+      }).join("") : '<tr><td colspan="5" class="muted">조건에 맞는 센서 수신 로그가 없습니다.</td></tr>';
     }
     async function sendDemoSensor() {
       const payload = {
@@ -5239,8 +5449,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       });
       $("refresh-events").addEventListener("click", (event) => runAction(event.currentTarget, "조회 중", loadEvents));
       $("send-demo-event").addEventListener("click", (event) => runAction(event.currentTarget, "전송 중", sendDemoEvent));
-      $("refresh-sensors").addEventListener("click", (event) => runAction(event.currentTarget, "조회 중", loadSensorReadings));
-      $("send-demo-sensor").addEventListener("click", (event) => runAction(event.currentTarget, "전송 중", sendDemoSensor));
+      bindSensorControls();
       $("refresh-appearance").addEventListener("click", (event) => runAction(event.currentTarget, "조회 중", loadAppearanceStatus));
       $("load-conditions").addEventListener("click", (event) => runAction(event.currentTarget, "불러오는 중", loadConditions));
       $("create-condition").addEventListener("click", (event) => runAction(event.currentTarget, "등록 중", createCondition));
@@ -5317,6 +5526,37 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       });
     }
 
+    function bindSensorControls() {
+      $("refresh-sensors").addEventListener("click", (event) => runAction(event.currentTarget, "조회 중", loadSensorReadings));
+      $("send-demo-sensor").addEventListener("click", (event) => runAction(event.currentTarget, "전송 중", sendDemoSensor));
+      ["sensor-device", "sensor-table"].forEach((id) => {
+        $(id).addEventListener("keydown", (event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            loadSensorReadings();
+          }
+        });
+      });
+      $("sensor-limit").addEventListener("change", () => { if (apiKey()) loadSensorReadings(); });
+      $("sensor-status-filter").addEventListener("change", () => renderSensorWorkspace(state.sensorReadings, state.sensorTotal));
+      $("sensor-reset-filter").addEventListener("click", () => {
+        $("sensor-device").value = "";
+        $("sensor-table").value = "";
+        $("sensor-status-filter").value = "";
+        if (apiKey()) loadSensorReadings();
+        else renderSensorWorkspace(state.sensorReadings, state.sensorTotal);
+      });
+      $("sensor-device-cards").addEventListener("click", (event) => {
+        const card = event.target?.closest ? event.target.closest("[data-sensor-pick]") : null;
+        if (!card) return;
+        const picked = card.dataset.sensorPick || "";
+        const current = $("sensor-device").value.trim();
+        $("sensor-device").value = current.toLowerCase() === picked.toLowerCase() ? "" : picked;
+        if (apiKey()) loadSensorReadings();
+        else renderSensorWorkspace(state.sensorReadings, state.sensorTotal);
+      });
+    }
+
     function initializeArchiveConsole() {
       // 기존 수신기의 토큰·이미지 검증을 재사용하고 시연 데이터와 섞지 않는다.
       const systemEnabled = document.body.dataset.nodeStatus === "enabled" || document.body.dataset.automaticMode === "enabled";
@@ -5344,17 +5584,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         document.querySelectorAll("[data-jump]").forEach((button) => {
           button.addEventListener("click", () => switchTab(button.dataset.jump));
         });
-        $("refresh-sensors").addEventListener("click", (event) => runAction(event.currentTarget, "조회 중", loadSensorReadings));
-        $("send-demo-sensor").addEventListener("click", (event) => runAction(event.currentTarget, "전송 중", sendDemoSensor));
-        ["sensor-device", "sensor-table"].forEach((id) => {
-          $(id).addEventListener("keydown", (event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-              loadSensorReadings();
-            }
-          });
-        });
-        $("sensor-limit").addEventListener("change", () => { if (apiKey()) loadSensorReadings(); });
+        bindSensorControls();
         $("refresh-cameras").addEventListener("click", (event) => runAction(event.currentTarget, "갱신 중", loadCameras));
         $("load-zone-editor").addEventListener("click", (event) => runAction(event.currentTarget, "불러오는 중", loadZoneEditor));
         $("refresh-zone-list").addEventListener("click", (event) => runAction(event.currentTarget, "갱신 중", loadZoneEditor));

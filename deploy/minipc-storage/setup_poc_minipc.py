@@ -257,11 +257,71 @@ def _merge_console_env(previous: str, defaults: dict[str, str], changes: dict[st
     return "\n".join(lines) + "\n", existing
 
 
-def _apply_user_units(configure_media: bool) -> list[str]:
-    """콘솔과 TLS는 현재 릴리스를 다시 읽고, 영상 입력을 생략하면 중계기의 가동 상태는 유지한다."""
+def _validate_mqtt_host(value: str) -> str:
+    """센서 MQTT 브로커 주소(로컬 enc 127.0.0.1·사설 IP·호스트명)에 개행·공백이 섞이지 않게 검증한다."""
+    host = value.strip()
+    if not host or any(ch.isspace() for ch in host) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,253}", host):
+        raise ValueError("sensor-mqtt-host 형식이 잘못되었습니다")
+    return host
+
+
+def _read_sensor_password(path: Path) -> str:
+    """MQTT 비밀번호는 CLI 인자가 아닌 0600 소유자 전용 파일에서만 읽는다."""
+    raw = _read_private_text(path)
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) != 1 or any(ch in lines[0] for ch in ("\r", "\n")):
+        raise ValueError("sensor-mqtt-password-file은 비밀번호 한 줄만 담아야 합니다")
+    return lines[0]
+
+
+def _read_sensor_devices_json(path: Path) -> str:
+    """센서 장비명 매핑 파일(sensor-devices.json)의 JSON 유효성을 확인해 정규화한다."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("sensor-devices-file은 일반 JSON 파일이어야 합니다")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, (dict, list)):
+        raise ValueError("sensor-devices-file은 JSON 객체 또는 배열이어야 합니다")
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def _render_sensor_mqtt_env(
+    *,
+    host: str,
+    port: int,
+    topics: str,
+    archive_port: int,
+    token_file: Path,
+    username: str | None = None,
+    password: str | None = None,
+) -> str:
+    """미니PC 단독 센서 MQTT 브리지용 0600 환경 파일을 생성한다."""
+    lines = [
+        "# 현장 미니PC 단독 센서 MQTT 브리지 설정 (권한 0600 필수)",
+        f"MQTT_HOST={host}",
+        f"MQTT_PORT={port}",
+        f"MQTT_TOPICS={topics}",
+    ]
+    if username:
+        lines.append(f"MQTT_USERNAME={username}")
+    if password:
+        lines.append(f"MQTT_PASSWORD={password}")
+    lines.extend(
+        [
+            "MQTT_KEEPALIVE=30",
+            f"ARCHIVE_API_URL=http://127.0.0.1:{archive_port}/api/v1/sensor-readings",
+            f"ARCHIVE_TOKEN_FILE={token_file}",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _apply_user_units(configure_media: bool, configure_sensor: bool = False) -> list[str]:
+    """콘솔과 TLS는 현재 릴리스를 다시 읽고, 영상·센서 설정이 있을 때만 해당 서비스를 함께 기동한다."""
     services = ["cctv-minipc-console.service", "cctv-minipc-tls-proxy.service"]
     if configure_media:
         services.append("cctv-minipc-mediamtx.service")
+    if configure_sensor:
+        services.append("cctv-minipc-sensor-mqtt.service")
     timer = "cctv-minipc-prune.timer"
     systemctl = ["systemctl", "--user"]
     subprocess.run([*systemctl, "daemon-reload"], check=True)
@@ -292,8 +352,14 @@ def setup_minipc(
     camera_inputs: Path | None = None,
     apply_systemd: bool = True,
     field_camera_hosts: list[str] | None = None,
+    sensor_mqtt_host: str | None = None,
+    sensor_mqtt_port: int = 1883,
+    sensor_mqtt_topics: str = "+/+/up",
+    sensor_mqtt_username: str | None = None,
+    sensor_mqtt_password_file: Path | None = None,
+    sensor_devices_file: Path | None = None,
 ) -> dict[str, object]:
-    """단일 현장 미니PC의 저장소·콘솔·TLS·MediaMTX·30일 정리 타이머를 일괄 구성한다."""
+    """단일 현장 미니PC의 저장소·콘솔·TLS·MediaMTX·센서 브리지·30일 정리 타이머를 일괄 구성한다."""
     if pole not in POLE_TO_NODE:
         raise ValueError("pole은 a, b, c, d 중 하나여야 합니다")
     minipc_ip = _validate_private_ipv4(minipc_ip, "minipc-ip")
@@ -302,6 +368,27 @@ def setup_minipc(
         raise ValueError("포트 번호는 1024~65535 범위여야 합니다")
     if len({https_port, archive_port, webrtc_port}) != 3:
         raise ValueError("HTTPS·콘솔·WebRTC 포트는 서로 달라야 합니다")
+
+    mqtt_host_clean: str | None = None
+    mqtt_topics_clean = (sensor_mqtt_topics or "+/+/up").strip()
+    mqtt_user_clean = (sensor_mqtt_username or "").strip() or None
+    mqtt_password_clean: str | None = None
+    if sensor_mqtt_host is not None and sensor_mqtt_host.strip():
+        mqtt_host_clean = _validate_mqtt_host(sensor_mqtt_host)
+        if not (1 <= int(sensor_mqtt_port) <= 65535):
+            raise ValueError("sensor-mqtt-port는 1~65535 범위여야 합니다")
+        if not mqtt_topics_clean or any(ch in mqtt_topics_clean for ch in ("\r", "\n")):
+            raise ValueError("sensor-mqtt-topics 형식이 잘못되었습니다")
+        if mqtt_user_clean and any(ch in mqtt_user_clean for ch in ("\r", "\n")):
+            raise ValueError("sensor-mqtt-username 형식이 잘못되었습니다")
+        if sensor_mqtt_password_file is not None:
+            mqtt_password_clean = _read_sensor_password(sensor_mqtt_password_file)
+    elif sensor_mqtt_password_file is not None:
+        raise ValueError("--sensor-mqtt-password-file은 --sensor-mqtt-host와 함께 지정하세요")
+
+    sensor_devices_text: str | None = None
+    if sensor_devices_file is not None:
+        sensor_devices_text = _read_sensor_devices_json(sensor_devices_file)
 
     auto_cidrs = _validate_cidrs(auto_session_cidr)
     op_cidrs = _validate_cidrs(operator_auto_cidr)
@@ -516,6 +603,25 @@ def setup_minipc(
 
     _write_private(live_cfg_path, json.dumps(live_cfg, ensure_ascii=False, indent=2) + "\n")
 
+    # 4-1. 선택적 로컬 LoRa Edge(saw-enc Docker) 센서 MQTT 브리지 설정 및 장비명 매핑 저장.
+    sensor_mqtt_env_path = secrets_dir / "sensor-mqtt.env"
+    if mqtt_host_clean is not None:
+        _write_private(
+            sensor_mqtt_env_path,
+            _render_sensor_mqtt_env(
+                host=mqtt_host_clean,
+                port=int(sensor_mqtt_port),
+                topics=mqtt_topics_clean,
+                archive_port=archive_port,
+                token_file=storage / "reader.token",
+                username=mqtt_user_clean,
+                password=mqtt_password_clean,
+            ),
+        )
+    sensor_devices_dst = secrets_dir / "sensor-devices.json"
+    if sensor_devices_text is not None:
+        _write_private(sensor_devices_dst, sensor_devices_text)
+
     # 5. 현장 단독 관제 console.env 생성 (개발용 .176 ARCHIVE_EDGE_GATEWAY_CONFIG 미포함).
     env_defaults = {
         "ARCHIVE_ROOT": str(data_root), "ARCHIVE_TOKEN_FILE": str(storage / "reader.token"),
@@ -523,6 +629,8 @@ def setup_minipc(
     }
     # 현장 재설치는 개발 게이트웨이 연결만 끊고 저장소와 제어기 등 기존 운영 설정은 유지한다.
     env_changes = {"ARCHIVE_PORT": str(archive_port), "ARCHIVE_EDGE_GATEWAY_CONFIG": ""}
+    if sensor_devices_dst.is_file():
+        env_changes["ARCHIVE_SENSOR_DEVICES_FILE"] = str(sensor_devices_dst)
     if rtsp_map or field_camera_hosts is not None:
         env_changes["ARCHIVE_LIVE_CONFIG"] = str(live_cfg_path)
     if nodes_cfg_path:
@@ -583,6 +691,12 @@ def setup_minipc(
     )
     _write_private(unit_dir / "cctv-minipc-mediamtx.service", mediamtx_unit)
 
+    sensor_unit_src = console_dir / "cctv-minipc-sensor-mqtt.service"
+    sensor_unit_installed = False
+    if sensor_unit_src.is_file():
+        _write_private(unit_dir / "cctv-minipc-sensor-mqtt.service", sensor_unit_src.read_text(encoding="utf-8"))
+        sensor_unit_installed = True
+
     _write_private(
         unit_dir / "cctv-minipc-prune.service",
         (storage / "cctv-minipc-prune.service.example").read_text(encoding="utf-8"),
@@ -595,7 +709,13 @@ def setup_minipc(
     linger_enabled = None
     systemd_active: list[str] = []
     if apply_systemd:
-        systemd_active = _apply_user_units(bool(rtsp_map) and mediamtx_installed and mediamtx_active_cfg.is_file())
+        configure_media = bool(rtsp_map) and mediamtx_installed and mediamtx_active_cfg.is_file()
+        configure_sensor = sensor_unit_installed and sensor_mqtt_env_path.is_file()
+        systemd_active = (
+            _apply_user_units(configure_media, configure_sensor)
+            if configure_sensor
+            else _apply_user_units(configure_media)
+        )
         linger_probe = subprocess.run(
             ["loginctl", "show-user", user, "-p", "Linger"],
             capture_output=True,
@@ -615,6 +735,8 @@ def setup_minipc(
         "cert_created": cert_created,
         "mediamtx_installed": mediamtx_installed,
         "mediamtx_configured": mediamtx_active_cfg.is_file(),
+        "sensor_mqtt_configured": sensor_mqtt_env_path.is_file(),
+        "sensor_devices_configured": sensor_devices_dst.is_file(),
         "nodes_configured": "ARCHIVE_NODES_CONFIG" in env_keys,
         "console_env": str(env_file),
         "systemd_enabled": systemd_active,
@@ -647,6 +769,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jetson-reader-token", type=Path, help="Jetson controller reader 토큰 파일 (선택)")
     parser.add_argument("--jetson-auto-token", type=Path, help="Jetson automatic-mode 토큰 파일 (선택)")
     parser.add_argument("--field-camera-hosts", nargs=4, metavar="IP", help="현장 대장의 이 폴 1~4번 카메라 IP")
+    parser.add_argument("--sensor-mqtt-host", help="로컬 saw-enc Docker(127.0.0.1) 등 센서 MQTT 브로커 주소 (선택)")
+    parser.add_argument("--sensor-mqtt-port", type=int, default=1883, help="센서 MQTT 브로커 포트 (기본 1883)")
+    parser.add_argument("--sensor-mqtt-topics", default="+/+/up", help="센서 MQTT 구독 토픽(쉼표 구분)")
+    parser.add_argument("--sensor-mqtt-username", help="센서 MQTT 앱 계정(다중 계정은 쉼표 구분)")
+    parser.add_argument("--sensor-mqtt-password-file", type=Path, help="센서 MQTT 비밀번호 파일(0600)")
+    parser.add_argument("--sensor-devices-file", type=Path, help="센서 장비명 매핑 JSON 파일(sensor-devices.json)")
     camera_group = parser.add_mutually_exclusive_group()
     camera_group.add_argument("--rtsp-url", action="append", help="현장 카메라 RTSP (예: --rtsp-url a-1=rtsp://...)")
     camera_group.add_argument("--camera-inputs", type=Path, help="카메라 4대 주소·회전 ID를 담은 장비 계정 전용 JSON")
@@ -673,6 +801,12 @@ def main(argv: list[str] | None = None) -> int:
         rtsp_urls=rtsp_urls,
         camera_inputs=args.camera_inputs,
         field_camera_hosts=args.field_camera_hosts,
+        sensor_mqtt_host=args.sensor_mqtt_host,
+        sensor_mqtt_port=args.sensor_mqtt_port,
+        sensor_mqtt_topics=args.sensor_mqtt_topics,
+        sensor_mqtt_username=args.sensor_mqtt_username,
+        sensor_mqtt_password_file=args.sensor_mqtt_password_file,
+        sensor_devices_file=args.sensor_devices_file,
         apply_systemd=not args.no_systemd,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))

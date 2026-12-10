@@ -222,3 +222,44 @@ def test_field_rejects_unserved_controller_port(tmp_path):
     env.write_text(ENV_EXAMPLE.read_text().replace("JETSON_CONTROLLER_PORT=18443", "JETSON_CONTROLLER_PORT=18444"))
     with pytest.raises(ValueError, match="18443"):
         mod.load_site_config(env)
+
+
+def test_field_setup_forwards_local_enc_sensor_mqtt_options(tmp_path, capsys):
+    mod = _load_field_setup()
+    env = tmp_path / "site.env"
+    env.write_text(
+        ENV_EXAMPLE.read_text(encoding="utf-8").replace("SENSOR_MQTT_HOST=", "SENSOR_MQTT_HOST=127.0.0.1"),
+        encoding="utf-8",
+    )
+    pw_file = tmp_path / "mqtt.pw"
+    pw_file.write_text("demo-pw\n", encoding="utf-8")
+    pw_file.chmod(0o600)
+    dev_file = tmp_path / "sensor-devices.json"
+    dev_file.write_text('{"0080e11505c9e579": "factory-09"}\n', encoding="utf-8")
+
+    cfg = mod.load_site_config(env, base_env={"HOME": str(tmp_path)})
+    assert cfg.sensor_mqtt_host == "127.0.0.1"
+    assert cfg.sensor_mqtt_port == 1883
+    assert cfg.sensor_mqtt_username == "a000000000000001,116de0a1425200d7"
+
+    rc = mod.main(
+        [
+            "install-minipc",
+            "--env",
+            str(env),
+            "--pole",
+            "a",
+            "--sensor-mqtt-password-file",
+            str(pw_file),
+            "--sensor-devices-file",
+            str(dev_file),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "--sensor-mqtt-host 127.0.0.1" in out
+    assert "--sensor-mqtt-port 1883" in out
+    assert "--sensor-mqtt-username a000000000000001,116de0a1425200d7" in out
+    assert "--sensor-mqtt-password-file" in out
+    assert "--sensor-devices-file" in out

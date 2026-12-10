@@ -320,6 +320,85 @@ systemctl --user is-active cctv-minipc-mediamtx.service cctv-minipc-tls-proxy.se
 
 브라우저에서 **`https://192.168.50.61:8443/console`**(각 미니PC IP)을 열어 4분할 1080p 라이브 영상이 나오는지 확인합니다.
 
+### 5-3. 로컬 LoRa Edge (`saw-enc` Docker) 및 센서 MQTT 브리지 설치 (미니PC 4대 공통)
+
+현장 미니PC 4대는 출고 기준 Docker 엔진이 미설치 상태이므로, 반입 전 준비 PC(`.136` 등)에서 오프라인 이미지·설정 번들을 추출한 뒤 각 미니PC에 동일하게 배포합니다.
+
+#### ① 반입 전 1회: 오프라인 `saw-enc` 이미지·번들 준비 (`.136` 기준)
+
+```bash
+# Docker 이미지 2종(saw-enc + redis:7)을 단일 오프라인 아카이브로 저장
+docker save -o enc-images.tar saw-enc:latest redis:7
+sha256sum enc-images.tar > enc-images.tar.sha256
+
+# ~/enc 설정 디렉터리(docker-compose.yml, config/server.yml, 인증서, 초기 Redis 스냅샷 포함) 패키징
+tar -czf enc-bundle.tar.gz -C "$HOME" enc
+sha256sum enc-bundle.tar.gz > enc-bundle.tar.gz.sha256
+```
+
+> [!WARNING]
+> **보안 주의**: `sensor-mqtt.password`(MQTT 비밀번호)와 `enc-bundle.tar.gz`(TLS 키/클러스터 키)는 `0600` 권한으로 관리하고 Git이나 공용 저장소에 올리지 마세요.
+
+#### ② 각 현장 미니PC(1~4번)에서 `saw-enc` Docker 로드·기동
+
+```bash
+# 1) Docker Engine / Compose 플러그인 확인 (폐쇄망이면 사전에 준비한 .deb 번들로 설치)
+docker --version && docker compose version
+
+# 2) 오프라인 이미지 로드 및 번들 해제
+sha256sum -c enc-images.tar.sha256 enc-bundle.tar.gz.sha256
+docker load -i enc-images.tar
+tar -xzf enc-bundle.tar.gz -C "$HOME"
+
+# 3) 로컬 LoRa Edge(enc + redis) 기동 및 상태 확인
+cd "$HOME/enc"
+docker compose up -d
+docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+ss -tuln | grep -E ':(1700|1883|8883) '
+```
+
+**정상 출력 기준:** `enc` 상태 `healthy`, `redis` 상태 `Up`, 호스트 포트 `0.0.0.0:1700/udp`, `0.0.0.0:1883/tcp` 리슨 확인.
+
+#### ③ `site.env` + `field_setup.py`로 로컬 센서 MQTT 브리지(`127.0.0.1:1883`) 자동 연동
+
+`~/field-setup/site.env`에 아래 4줄을 채우고 MQTT 비밀번호 파일(`0600`)과 장비명 매핑 파일(`sensor-devices.json`)을 준비한 뒤 `install-minipc`에 인자를 추가해 실행합니다.
+
+```ini
+# ~/field-setup/site.env (로컬 enc Docker 기준)
+SENSOR_MQTT_HOST=127.0.0.1
+SENSOR_MQTT_PORT=1883
+SENSOR_MQTT_TOPICS=+/+/up
+SENSOR_MQTT_USERNAME=a000000000000001,116de0a1425200d7
+```
+
+```bash
+# MQTT 비밀번호를 0600 파일로 1회 저장 (CLI 인자로 직접 노출 금지)
+install -m 600 /dev/null "$HOME/CCTV-Console-Secrets/sensor-mqtt.password"
+nano "$HOME/CCTV-Console-Secrets/sensor-mqtt.password"
+
+cd ~/field-setup
+pole=a   # 미니PC 1=a, 2=b, 3=c, 4=d
+access="$HOME/field-minipc-access"
+
+python3 -B field_setup.py install-minipc --env site.env --pole "$pole" \
+  --jetson-ca "$access/controller-ca.crt" \
+  --jetson-reader-token "$access/controller-$pole-reader.token" \
+  --jetson-auto-token "$access/controller-$pole-auto.token" \
+  --camera-inputs "$HOME/field-camera-inputs.json" \
+  --sensor-mqtt-password-file "$HOME/CCTV-Console-Secrets/sensor-mqtt.password" \
+  --sensor-devices-file "$HOME/CCTV-Console-Secrets/sensor-devices.json"
+
+# 4개 서비스 모두 active 확인 (센서 MQTT 브리지 포함)
+systemctl --user is-active \
+  cctv-minipc-mediamtx.service cctv-minipc-tls-proxy.service \
+  cctv-minipc-console.service cctv-minipc-sensor-mqtt.service
+```
+
+#### ④ 함체 게이트웨이(`lab_GW_1_4`~`4_4`) 연결 확인
+- 각 폴 함체 LoRa 게이트웨이의 Semtech UDP Packet Forwarder 목적지를 **해당 폴 미니PC 고정 IP:1700** (`예: 192.168.50.61:1700`)으로 설정합니다.
+- 미니PC 웹(`https://<미니PC_IP>:8443/console` → `센서 수신 로그` 탭)에서 상단 장비 요약 카드와 측정값 칩(CO·O₂·온도·기울기)이 실시간 갱신되는지 확인합니다.
+- `cctv-minipc-sensor-mqtt.service`는 1~30초 자동 재연결 백오프가 내장되어 있어, 미니PC 재부팅 직후 `enc` Docker가 늦게 기동되더라도 무인 복구됩니다.
+
 ---
 
 ## 6단계: Jetson → 미니PC 4대 SSH 송신 신뢰 등록
@@ -391,6 +470,7 @@ python3 -B field_setup.py assign-origin --env site.env --pole "$pole"
 | 3 | 원소속 미니PC 저장·검색 | 보관 사건 탭 필터 검색 → 상세·스냅샷 | 사건 ID·이미지 정상 조회, 중복·누락 없음 |
 | 4 | 자동 오프로딩·장애 대피·복귀 | 시스템 탭 자동 모드 `ON` → 1노드 중지/부하 → 복구 | 타 폴 인계 후에도 **원소속 미니PC**에 저장, 복구 후 원소속 자동 복귀 |
 | 5 | 재부팅 무인 복구 | A/B/C 중 2대 생존 상태에서 1대씩 재부팅 | 부팅 후 etcd·감독자·자동 판단기·웹 관제 자동 복구 |
+| 6 | 로컬 LoRa Edge·센서 로그 | `docker ps`(`enc` healthy) + 웹 `센서 수신 로그` 탭 + 외부망 단절 재부팅 | 함체 GW `:1700/udp` → 로컬 `:1883` 수신, 장비 카드·측정값 정상 표시 및 재부팅 후 자동 재연결 |
 
 ---
 

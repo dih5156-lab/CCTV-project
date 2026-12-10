@@ -103,6 +103,51 @@ def test_service_activation_is_single_pass_and_does_not_start_unspecified_media(
     assert included == [*services, "cctv-minipc-prune.timer"]
 
 
+def test_sensor_mqtt_helpers_enforce_private_password_and_enable_unit(tmp_path, monkeypatch):
+    mod = _load_setup_module()
+    assert mod._validate_mqtt_host("127.0.0.1") == "127.0.0.1"
+    with pytest.raises(ValueError):
+        mod._validate_mqtt_host("127.0.0.1\nMQTT_HOST=evil")
+
+    pw_file = tmp_path / "mqtt.pw"
+    pw_file.write_text("demo-secret-pw\n", encoding="utf-8")
+    pw_file.chmod(0o644)
+    with pytest.raises(ValueError, match="0600"):
+        mod._read_sensor_password(pw_file)
+    pw_file.chmod(0o600)
+    assert mod._read_sensor_password(pw_file) == "demo-secret-pw"
+
+    dev_file = tmp_path / "sensor-devices.json"
+    dev_file.write_text(json.dumps({"0080e11505c9e579": "factory-09"}), encoding="utf-8")
+    assert "factory-09" in mod._read_sensor_devices_json(dev_file)
+
+    rendered = mod._render_sensor_mqtt_env(
+        host="127.0.0.1",
+        port=1883,
+        topics="+/+/up",
+        archive_port=8090,
+        token_file=tmp_path / "reader.token",
+        username="a000000000000001,116de0a1425200d7",
+        password="demo-secret-pw",
+    )
+    assert "MQTT_HOST=127.0.0.1" in rendered
+    assert "MQTT_USERNAME=a000000000000001,116de0a1425200d7" in rendered
+    assert "ARCHIVE_API_URL=http://127.0.0.1:8090/api/v1/sensor-readings" in rendered
+
+    commands = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda args, check: commands.append(args[2:]))
+    included = mod._apply_user_units(True, configure_sensor=True)
+    assert "cctv-minipc-sensor-mqtt.service" in included
+    assert commands[1] == [
+        "enable",
+        "cctv-minipc-console.service",
+        "cctv-minipc-tls-proxy.service",
+        "cctv-minipc-mediamtx.service",
+        "cctv-minipc-sensor-mqtt.service",
+        "cctv-minipc-prune.timer",
+    ]
+
+
 def test_console_env_keeps_custom_roots_token_role_and_optional_settings():
     mod = _load_setup_module()
     previous = "# test\nARCHIVE_ROOT=/field/mount\nexport ARCHIVE_TOKEN='example'\nARCHIVE_AUTO_SESSION_CIDRS=127.0.0.1/32\n"

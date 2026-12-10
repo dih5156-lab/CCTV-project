@@ -117,3 +117,60 @@ test('현장 단독 모드는 핵심 7개 탭(센서·카메라 구역 포함)�
   context.switchTab('settings');
   assert.equal(elements.get('tab-settings').classList.contains('active'), true);
 });
+
+test('센서 수신 로그 가독성 UI는 장비 요약 카드·한글 측정값 칩·세부 접이식·상태 필터를 정상 렌더링한다', () => {
+  const {context, elements} = setup(true, {liveStreams: 'enabled', standaloneConsole: 'enabled'});
+  elements.get('sensor-device').value = '';
+  elements.get('sensor-status-filter').value = '';
+  const items = [
+    {
+      received_at: '2026-12-10T17:04:10+09:00',
+      device_id: '0080e11505c9e579',
+      device_name: 'factory-09',
+      table: 't34959',
+      status: 'alert',
+      severity: 'critical',
+      event_type: 'co_alert',
+      reason: 'co_ppm=210 >= 200',
+      data: {
+        co_ppm: 210, co_status: 'ok', o2_pct: 20.9, o2_status: 'ok',
+        temperature_c: 24.5, tilt_deg: 2.36, angle_x_deg: 0.52, angle_y_deg: 2.3,
+        acc_x_g: 0.01, acc_y_g: 1.0, acc_z_g: 0.04, crc16: '0x0d0f',
+      },
+      payload: { f_port: 2, f_cnt_up: 97, rx_metadata: [{ gateway_info: { gw_eui: '0016c001f15671c5' }, rssi: -65, snr: 14 }] },
+    },
+    {
+      received_at: '2026-12-10T17:03:26+09:00',
+      device_id: '0080e11505c9dfe8',
+      device_name: 'SNIOT-F-RVM-002',
+      table: 't34959',
+      status: 'normal',
+      severity: 'normal',
+      data: { co_status: 'timeout', o2_status: 'timeout', temperature_c: 23.72, tilt_deg: 2.75 },
+      payload: {},
+    },
+  ];
+  context.renderSensorWorkspace(items, 558);
+
+  const cardsHtml = elements.get('sensor-device-cards').innerHTML;
+  const kpiHtml = elements.get('sensor-kpi-strip').innerHTML;
+  const rowsHtml = elements.get('sensor-rows').innerHTML;
+
+  assert.match(cardsHtml, /factory-09/);
+  assert.match(cardsHtml, /SNIOT-F-RVM-002/);
+  assert.match(cardsHtml, /미연결/);
+  assert.match(kpiHtml, /558/);
+  assert.match(kpiHtml, /활성 장비 <strong>2<\/strong>대/);
+  assert.match(rowsHtml, /sensor-chip bad/);
+  assert.match(rowsHtml, /210\.0.*ppm/);
+  assert.match(rowsHtml, /sensor-detail-box/);
+  assert.match(rowsHtml, /0016c001f15671c5/);
+  assert.match(rowsHtml, /위험 · 일산화탄소 이상/);
+  assert.doesNotMatch(rowsHtml, /co_status=timeout/);
+
+  // 상태 필터(경고·위험만) 적용 시 정상 행은 숨기고 경고·위험 행만 남긴다.
+  elements.get('sensor-status-filter').value = 'alert';
+  context.renderSensorWorkspace(items, 558);
+  assert.match(elements.get('sensor-rows').innerHTML, /factory-09/);
+  assert.doesNotMatch(elements.get('sensor-rows').innerHTML, /SNIOT-F-RVM-002/);
+});
