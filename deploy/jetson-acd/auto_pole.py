@@ -854,6 +854,67 @@ def select_stalled_local_cameras_for_recovery(
     return ready
 
 
+def select_local_guest_cameras_for_off_failback(
+    local_node,
+    entries,
+    progress_by_camera,
+    policy,
+    *,
+    retry_after=None,
+    now=None,
+):
+    """공용 자동 모드 OFF 상태에서 현재 노드가 임시 보유 중인 게스트 채널 중 원소속 폴이 온라인·대기 중인 대상을 선별한다."""
+    recovery = (policy or {}).get("failback") or {}
+    if "camera_origins" in recovery:
+        origins = dict(recovery["camera_origins"])
+    elif recovery.get("preferred_node"):
+        monitored = policy.get("camera_ids") or [policy["camera_id"]]
+        origins = dict.fromkeys(monitored, recovery["preferred_node"])
+    else:
+        return []
+
+    current_time = time.monotonic() if now is None else float(now)
+    backoff = retry_after if retry_after is not None else {}
+    by_id = {entry["node_id"]: entry for entry in entries if isinstance(entry, dict) and "node_id" in entry}
+    returns = []
+    for cam in sorted(progress_by_camera):
+        origin_node = origins.get(cam)
+        if not origin_node or origin_node == local_node:
+            backoff.pop(cam, None)
+            continue
+        if current_time < backoff.get(cam, 0.0):
+            continue
+        prog = progress_by_camera.get(cam) or {}
+        active = prog.get("active")
+        if (
+            prog.get("pending") is not None
+            or prog.get("accepting_results") is not True
+            or not isinstance(active, dict)
+            or active.get("node_id") != local_node
+            or not prog.get("controller_boot_id")
+            or not active.get("assignment_id")
+            or type(active.get("epoch")) is not int
+        ):
+            continue
+        origin_entry = by_id.get(origin_node) or {}
+        report = origin_entry.get("report")
+        services = report.get("services") if isinstance(report, dict) else None
+        origin_svc = services.get(cam) if isinstance(services, dict) else None
+        # 현장에 출고되어 오프라인인 폴(예: jetson-b/d)로는 절대 반환하지 않고 온라인·정지(직전 정지 assignment_id 보유 포함) 상태인 전담 폴로만 복귀시킨다.
+        if (
+            origin_entry.get("freshness") != "online"
+            or not isinstance(report, dict)
+            or report.get("simulation") is not False
+            or not isinstance(origin_svc, dict)
+            or origin_svc.get("status") != "stopped"
+            or origin_svc.get("ready") is True
+            or origin_svc.get("session_id") is not None
+        ):
+            continue
+        returns.append((cam, origin_node, prog["controller_boot_id"], active["assignment_id"], active["epoch"]))
+    return returns
+
+
 def _write_or_replace_private_json(path, value):
     """데몬 재시작 시에도 동일 정책 파일을 안전하게(0600) 갱신한다."""
     tmp_path = Path(str(path) + f".tmp-{os.getpid()}-{time.time_ns()}")
@@ -1003,6 +1064,7 @@ def run_auto_daemon(
 
     last_key = None
     observed_stalled = {}
+    off_failback_backoff = {}
     poll_seconds = float(policy.get("poll_seconds", 1.0))
     try:
         while not stop.is_set():
@@ -1013,6 +1075,7 @@ def run_auto_daemon(
                     print("AUTO_STEP:", json.dumps(step_out, ensure_ascii=False), flush=True)
                     last_key = key
                 if step_out.get("status") != "disabled":
+                    off_failback_backoff.clear()
                     entries = read(reader, "/v1/nodes")["nodes"]
                     monitored = policy.get("camera_ids") or [policy["camera_id"]]
                     progress_by_cam = {cam: read(reader, f"/v1/cameras/{cam}/progress") for cam in monitored}
@@ -1135,6 +1198,84 @@ def run_auto_daemon(
                                     )
                                 finally:
                                     task.close()
+                elif not stop.is_set() and step_out.get("reason") == "shared_mode_off":
+                    # 오케스트레이션을 OFF로 전환하면 임시 보유 중인 게스트 채널을 온라인 전담 폴로 되돌린 뒤 고정한다.
+                    entries = read(reader, "/v1/nodes")["nodes"]
+                    monitored = policy.get("camera_ids") or [policy["camera_id"]]
+                    progress_by_cam = {cam: read(reader, f"/v1/cameras/{cam}/progress") for cam in monitored}
+                    off_returns = select_local_guest_cameras_for_off_failback(
+                        node,
+                        entries,
+                        progress_by_cam,
+                        policy,
+                        retry_after=off_failback_backoff,
+                    )
+                    if off_returns:
+                        manifests = policy.get("manifests") or {}
+                        max_age = float(policy.get("max_report_age_seconds", 10.0))
+                        cooldown_sec = float(policy.get("cooldown_seconds", 20.0))
+                        timeout_sec = float(policy.get("handoff_timeout_seconds", 150.0))
+                        print(
+                            "AUTO_OFF_FAILBACK_START:",
+                            json.dumps(
+                                {
+                                    "node": node,
+                                    "returns": [{"camera": c, "target": t} for c, t, *_ in off_returns],
+                                },
+                                ensure_ascii=False,
+                            ),
+                            flush=True,
+                        )
+                        ret_dir = root / f"off-failback-{node}-{int(time.time())}"
+                        ret_dir.mkdir(mode=0o700, exist_ok=True)
+                        for cam_id, target_node, ctrl_boot, assign_id, epoch in off_returns:
+                            if stop.is_set():
+                                break
+                            mode = read(reader, "/v1/orchestration/automatic-mode/status")
+                            if mode.get("enabled") is not False:
+                                break
+                            now_ts = time.time()
+                            expected_owner = {
+                                "controller_boot_id": ctrl_boot,
+                                "assignment_id": assign_id,
+                                "epoch": epoch,
+                                "decided_at": now_ts,
+                                "expires_at": now_ts + max_age,
+                            }
+                            task = EdgeHandoff.from_file(
+                                auth / "handoff.json",
+                                ret_dir / f"handoff-{cam_id}-{target_node}",
+                            )
+                            try:
+                                out = task.run(
+                                    cam_id,
+                                    target_node,
+                                    manifests.get(target_node, "product-pose-helmet-v1"),
+                                    expected_owner=expected_owner,
+                                    drain_previous=True,
+                                    allow_restarted_previous=True,
+                                    timeout=timeout_sec,
+                                    stop=stop,
+                                )
+                                print(
+                                    "AUTO_OFF_FAILBACK_RESULT:",
+                                    json.dumps(
+                                        {
+                                            "camera": cam_id,
+                                            "target": target_node,
+                                            "status": out.get("status"),
+                                            "error": out.get("last_error"),
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    flush=True,
+                                )
+                                if out.get("status") == "complete":
+                                    off_failback_backoff.pop(cam_id, None)
+                                else:
+                                    off_failback_backoff[cam_id] = time.monotonic() + cooldown_sec
+                            finally:
+                                task.close()
             except Exception as err:
                 err_key = ("error", type(err).__name__, str(err))
                 if err_key != last_key:

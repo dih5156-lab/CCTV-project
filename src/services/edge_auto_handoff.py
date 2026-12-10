@@ -569,7 +569,7 @@ class EdgeAutoHandoff:
                 and all(owner.get(key) == value for key, value in recovery["active"].items())
             )
             evac = self.completed_evacuations.get(self.policy["camera_id"])
-            # 장애 대피 완료 증거가 있고, 재기동된 이전 노드가 새 boot에서 stopped·비배정 상태를 신선하게 보고할 때만 복귀를 허용한다.
+            # 장애 대피 완료 증거가 있고, 재기동된 이전 노드가 새 boot에서 정지 상태(후보 abort 후 직전 assignment_id 유지 포함)를 신선하게 보고할 때만 복귀를 허용한다.
             evacuated_here = (
                 evac is not None
                 and evac["controller_boot_id"] == current["controller_boot_id"]
@@ -577,7 +577,9 @@ class EdgeAutoHandoff:
                 and all(previous.get(key) == value for key, value in evac["previous"].items())
                 and all(owner.get(key) == value for key, value in evac["active"].items())
                 and service.get("status") == "stopped"
-                and service.get("assignment_id") is None
+                and service.get("ready") is not True
+                and service.get("session_id") is None
+                and service.get("assignment_id") != previous["assignment_id"]
                 and service.get("supervisor_boot_id") != previous["supervisor_boot_id"]
             )
             if not (stopped or replaced_here or recovered_here or evacuated_here
@@ -592,9 +594,11 @@ class EdgeAutoHandoff:
             key for key in _RESOURCES
             if source_resources[key] >= self.policy["overload_percent"][key]
         }
+        had_resource_pressure = bool(signals)
         if signals and minimum_fps is not None:
             if quality[(source, self.policy["camera_id"])][1]["fps"] >= minimum_fps:
-                return self._wait("source_quality_healthy")
+                # 추론 FPS가 기준 이상이면 과부하 오프로딩은 생략하되, 게스트 노드인 경우 원소속 복귀 판단으로 이어간다.
+                signals = set()
             # FPS 저하만으로 네트워크 문제를 과부하로 단정하지 않는다. 자원 압력도 함께 지속돼야 한다.
         elif minimum_fps is not None and "failback" not in self.policy:
             return self._wait("no_resource_pressure")
@@ -603,6 +607,8 @@ class EdgeAutoHandoff:
         if not signals:
             recovery = self.policy.get("failback")
             if not recovery or source == recovery["preferred_node"]:
+                if had_resource_pressure and minimum_fps is not None:
+                    return self._wait("source_quality_healthy")
                 return self._wait("below_threshold")
             target = recovery["preferred_node"]
             if target not in candidates:
@@ -816,7 +822,7 @@ class EdgeAutoHandoff:
                     and all(owner.get(key) == value for key, value in recovery["active"].items())
                 )
                 evac = self.completed_evacuations.get(cam)
-                # 장애 대피 완료 증거가 있고 재기동된 원소속 노드가 새 boot에서 stopped·비배정 상태면 자동 복귀를 허용한다.
+                # 장애 대피 완료 증거가 있고 재기동된 원소속 노드가 새 boot에서 정지 상태(후보 abort 후 직전 assignment_id 유지 포함)면 자동 복귀를 허용한다.
                 evacuated_here = (
                     evac is not None
                     and evac["controller_boot_id"] == current["controller_boot_id"]
@@ -824,7 +830,9 @@ class EdgeAutoHandoff:
                     and all(previous.get(key) == value for key, value in evac["previous"].items())
                     and all(owner.get(key) == value for key, value in evac["active"].items())
                     and prev_service.get("status") == "stopped"
-                    and prev_service.get("assignment_id") is None
+                    and prev_service.get("ready") is not True
+                    and prev_service.get("session_id") is None
+                    and prev_service.get("assignment_id") != previous["assignment_id"]
                     and prev_service.get("supervisor_boot_id") != previous["supervisor_boot_id"]
                 )
                 if not (stopped or replaced_here or recovered_here or evacuated_here
@@ -899,15 +907,18 @@ class EdgeAutoHandoff:
             key for key in _RESOURCES
             if source_resources[key] >= self.policy["overload_percent"][key]
         }
+        had_resource_pressure = bool(signals)
         sustain_seconds = self.policy["sustain_seconds"]
         collecting_reason, confirmed_reason = "collecting_overload_samples", "overload_confirmed"
         failback_cam = None
         slow_now = None
         if signals and minimum_fps is not None:
             # 다른 채널이 임계치 경계를 넘나들더라도 계속 기준 미만인 채널의 지속 시간은 이어서 추적한다.
+            # 모든 채널이 기준 FPS 이상이면 과부하 신호만 비워 임시 게스트 채널의 원소속 복귀 창이 초기화되지 않게 한다.
             slow_now = [cam for cam in eligible if quality[(source, cam)][1]["fps"] < minimum_fps]
             if not slow_now:
-                return self._wait("source_quality_healthy")
+                signals = set()
+                slow_now = None
         if not signals:
             recovery = self.policy.get("failback")
             if recovery:
@@ -920,6 +931,8 @@ class EdgeAutoHandoff:
             else:
                 guest_cameras = []
             if not guest_cameras:
+                if had_resource_pressure and minimum_fps is not None:
+                    return self._wait("source_quality_healthy")
                 if not candidates:
                     return self._wait(next(iter(rejected.values())))
                 return self._wait("no_resource_pressure" if minimum_fps is not None else "below_threshold")

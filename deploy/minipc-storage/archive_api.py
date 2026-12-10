@@ -121,6 +121,31 @@ def parse_json(data):
     return json.loads(data, object_pairs_hook=receive.unique_object, parse_constant=invalid_constant)
 
 
+def _read_verified_readonly_file(path, limit):
+    """커밋 시점에 이미 fsync된 보관 파일을 무결성·심볼릭링크·변경 검증만 거쳐 읽기 전용으로 읽는다.
+
+    receive.read_file은 업로드 확정 전 디스크 플러시(os.fsync)를 포함하므로,
+    목록 조회(50건×4파일)에서 반복 호출하면 불필요한 SSD 쓰기 배리어로 수 초가 지연된다.
+    """
+    receive.plain_path(path)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError("single-link regular file required")
+        if before.st_size > limit:
+            raise ValueError("file exceeds limit")
+        data = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size,
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        ) or len(data) != before.st_size:
+            raise ValueError("file changed during validation")
+    return data
+
+
 class Reader:
     """요청별 읽기 예산을 공유해 손상되거나 비대해진 archive를 무제한 읽지 않는다."""
 
@@ -132,7 +157,7 @@ class Reader:
         receive.plain_path(path)
         if path.stat().st_size > self.remaining:
             raise APIError(503, "QUERY_BUDGET_EXCEEDED")
-        data = receive.read_file(path, limit)
+        data = _read_verified_readonly_file(path, limit)
         self.remaining -= len(data)
         return data
 
@@ -393,12 +418,26 @@ _INDEX_SYNC_LOCKS_GUARD = threading.Lock()
 _INDEX_SYNC_LOCKS = {}
 _BACKGROUND_WARMED_AT = {}
 _BACKGROUND_INDEX_INTERVAL = {}
+_KNOWN_BATCHES_CACHE = {}
+_LAST_RECEIPTS_STAMP = {}
 _SUMMARY_CACHE = {}
 _SUMMARY_CACHE_GUARD = threading.Lock()
 _REQUIRED_INDEX_OBJECTS = frozenset({
-    "batches", "events", "event_camera", "event_identity", "batch_day", "batch_stamp", "event_kind_batch",
+    "batches",
+    "events",
+    "incidents",
+    "event_camera",
+    "event_identity",
+    "batch_day",
+    "batch_stamp",
+    "event_kind_batch",
+    "incident_stamp",
+    "incident_day_stamp",
+    "incident_camera_stamp",
+    "incident_kind_stamp",
 })
 _INDEX_COMMIT_CHUNK = 16
+_INCIDENT_REFRESH_CHUNK = 400
 
 
 def _index_sync_lock(path):
@@ -409,6 +448,26 @@ def _index_sync_lock(path):
             lock = threading.Lock()
             _INDEX_SYNC_LOCKS[key] = lock
         return lock
+
+
+def _refresh_incidents(db, affected_incidents):
+    """변경된 사건 키만 대표 행(position=1)을 재계산해 incidents 요약 색인을 원자적으로 갱신한다."""
+    items = [inc for inc in affected_incidents if inc is not None]
+    for idx in range(0, len(items), _INCIDENT_REFRESH_CHUNK):
+        part = items[idx:idx + _INCIDENT_REFRESH_CHUNK]
+        placeholders = ",".join("?" for _ in part)
+        db.execute(f"DELETE FROM incidents WHERE incident IN ({placeholders})", part)
+        db.execute(
+            f"INSERT INTO incidents (incident, batch, line, stamp, day, camera, kind) "
+            f"SELECT incident, batch, line, stamp, day, camera, kind FROM ("
+            f" SELECT events.incident, events.batch, events.line, batches.stamp, batches.day,"
+            f" events.camera, events.kind,"
+            f" row_number() OVER (PARTITION BY events.incident ORDER BY"
+            f" CASE events.role WHEN 'detection' THEN 0 ELSE 1 END, batches.stamp, events.batch, events.line) AS position"
+            f" FROM events JOIN batches USING(batch) WHERE events.incident IN ({placeholders})"
+            f") WHERE position = 1",
+            part,
+        )
 
 
 def _ensure_search_schema(db):
@@ -424,10 +483,12 @@ def _ensure_search_schema(db):
     }
     if _REQUIRED_INDEX_OBJECTS.issubset(existing):
         return
+    had_incidents = "incidents" in existing
     db.execute("BEGIN IMMEDIATE")
     try:
         db.execute("CREATE TABLE IF NOT EXISTS batches (batch TEXT PRIMARY KEY, inode INTEGER, modified INTEGER, day TEXT, stamp REAL, indexed INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS events (batch TEXT, line INTEGER, camera TEXT, kind TEXT, incident TEXT, role TEXT, digest TEXT, rule_id TEXT, origin TEXT, node TEXT, PRIMARY KEY(batch,line))")
+        db.execute("CREATE TABLE IF NOT EXISTS incidents (incident TEXT PRIMARY KEY, batch TEXT, line INTEGER, stamp REAL, day TEXT, camera TEXT, kind TEXT)")
         db.execute("CREATE INDEX IF NOT EXISTS event_camera ON events(camera,kind,batch)")
         db.execute("CREATE INDEX IF NOT EXISTS event_identity ON events(incident)")
         # 날짜 범위 조건에서 후보 사건을 먼저 좁힐 수 있도록 저장일 인덱스를 둔다.
@@ -435,6 +496,24 @@ def _ensure_search_schema(db):
         # 최신순 조회·위험 알림·시간별 집계가 25만 건 전체 정렬을 피하도록 저장시각·유형 인덱스를 둔다.
         db.execute("CREATE INDEX IF NOT EXISTS batch_stamp ON batches(stamp DESC,batch)")
         db.execute("CREATE INDEX IF NOT EXISTS event_kind_batch ON events(kind,batch)")
+        # 기존 v2 DB에서 업그레이드될 때 원본 JSONL 재파싱 없이 SQLite 내부에서 사건 대표 행을 1회 백필한 뒤 보조 인덱스를 만든다.
+        # 랜덤 UUID 인덱스(event_identity) 대신 기본키(batch,line) 순차 스캔 2패스(detection 우선 -> 기타)를 사용해 디스크 캐시 스래싱을 막는다.
+        if not had_incidents and db.execute("SELECT 1 FROM events LIMIT 1").fetchone() is not None:
+            db.execute("PRAGMA temp_store=MEMORY")
+            db.execute("PRAGMA cache_size=-131072")
+            for role_clause in ("events.role = 'detection'", "coalesce(events.role, '') != 'detection'"):
+                db.execute(
+                    "INSERT OR IGNORE INTO incidents (incident, batch, line, stamp, day, camera, kind) "
+                    "SELECT events.incident, events.batch, events.line, batches.stamp, batches.day, "
+                    "events.camera, events.kind "
+                    "FROM batches CROSS JOIN events INDEXED BY sqlite_autoindex_events_1 USING(batch) "
+                    "WHERE " + role_clause + " "
+                    "ORDER BY batches.stamp ASC, batches.batch ASC, events.line ASC"
+                )
+        db.execute("CREATE INDEX IF NOT EXISTS incident_stamp ON incidents(stamp DESC,batch,line)")
+        db.execute("CREATE INDEX IF NOT EXISTS incident_day_stamp ON incidents(day,stamp DESC,batch,line)")
+        db.execute("CREATE INDEX IF NOT EXISTS incident_camera_stamp ON incidents(camera,stamp DESC,batch,line)")
+        db.execute("CREATE INDEX IF NOT EXISTS incident_kind_stamp ON incidents(kind,stamp DESC,batch,line)")
         db.execute("COMMIT")
     except Exception:
         if db.in_transaction:
@@ -442,11 +521,36 @@ def _ensure_search_schema(db):
         raise
 
 
-def _sync_search_index(db, root, index_where, index_args):
+def _sync_search_index(db, root, index_where, index_args, *, background=False):
     """영수증 검증과 미색인 묶음 파싱은 쓰기 잠금 밖에서 수행하고, 반영할 변경만 짧게 커밋한다."""
-    known = {b: (ino, ns) for b, ino, ns in db.execute("SELECT batch,inode,modified FROM batches")}
     receipts = root / ".receipts"
     receive.plain_path(receipts)
+    db_path = root.with_name(root.name + "-Search") / "events-v2.sqlite3"
+    db_key = str(db_path.resolve())
+    dir_info = receipts.stat()
+    dir_stamp = (dir_info.st_ino, dir_info.st_mtime_ns)
+    last_stamp = _LAST_RECEIPTS_STAMP.get(db_key)
+    # 백그라운드 주기 실행에서 영수증 디렉터리 변경이 없고 미색인 묶음도 없으면 6만 개 반복 scandir을 건너뛴다.
+    if (
+        background
+        and index_where == "1"
+        and last_stamp is not None
+        and last_stamp[0] == dir_stamp
+        and (time.monotonic() - last_stamp[1]) < 120.0
+        and db.execute("SELECT 1 FROM batches WHERE indexed=0 LIMIT 1").fetchone() is None
+    ):
+        _BACKGROUND_WARMED_AT[db_key] = time.monotonic()
+        return
+
+    db_ino = db_path.stat().st_ino if db_path.exists() else None
+    db_batch_count = int(db.execute("SELECT count(*) FROM batches").fetchone()[0] or 0)
+    cached = _KNOWN_BATCHES_CACHE.get(db_key)
+    if cached is not None and cached["db_ino"] == db_ino and len(cached["known"]) == db_batch_count:
+        known_map = cached["known"]
+    else:
+        known_map = {b: (ino, ns) for b, ino, ns in db.execute("SELECT batch,inode,modified FROM batches")}
+
+    seen = set()
     changed = []
     with os.scandir(receipts) as entries:
         for entry in entries:
@@ -456,7 +560,8 @@ def _sync_search_index(db, root, index_where, index_args):
             batch = entry.name[:-5]
             info = entry.stat(follow_symlinks=False)
             checked(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
-            if known.pop(batch, None) == (info.st_ino, info.st_mtime_ns):
+            seen.add(batch)
+            if known_map.get(batch) == (info.st_ino, info.st_mtime_ns):
                 continue
             receipt = Reader(root).receipt(batch)
             if receipt["status"] == "stored":
@@ -464,10 +569,15 @@ def _sync_search_index(db, root, index_where, index_args):
                 changed.append((batch, info.st_ino, info.st_mtime_ns, saved.date().isoformat(), saved.timestamp()))
             else:
                 changed.append((batch, None, None, None, None))
-    removed = list(known)
+    removed = [b for b in known_map if b not in seen]
     if changed or removed:
         db.execute("BEGIN IMMEDIATE")
         try:
+            affected = set()
+            for batch, *_ in changed:
+                affected.update(r[0] for r in db.execute("SELECT DISTINCT incident FROM events WHERE batch=?", (batch,)))
+            for batch in removed:
+                affected.update(r[0] for r in db.execute("SELECT DISTINCT incident FROM events WHERE batch=?", (batch,)))
             for batch, ino, ns, day, stamp in changed:
                 db.execute("DELETE FROM events WHERE batch=?", (batch,))
                 if ino is not None:
@@ -477,16 +587,32 @@ def _sync_search_index(db, root, index_where, index_args):
             for batch in removed:
                 db.execute("DELETE FROM events WHERE batch=?", (batch,))
                 db.execute("DELETE FROM batches WHERE batch=?", (batch,))
+            _refresh_incidents(db, affected)
             db.execute("COMMIT")
         except Exception:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
+        for batch, ino, ns, _, _ in changed:
+            if ino is not None:
+                known_map[batch] = (ino, ns)
+            else:
+                known_map.pop(batch, None)
+        for batch in removed:
+            known_map.pop(batch, None)
+
+    _KNOWN_BATCHES_CACHE[db_key] = {
+        "db_ino": db_path.stat().st_ino if db_path.exists() else None,
+        "known": known_map,
+    }
 
     unindexed = [row[0] for row in db.execute(
         "SELECT batch FROM batches WHERE indexed=0 AND " + index_where, index_args
     ).fetchall()]
     if not unindexed:
+        if index_where == "1":
+            _LAST_RECEIPTS_STAMP[db_key] = (dir_stamp, time.monotonic())
+            _BACKGROUND_WARMED_AT[db_key] = time.monotonic()
         return
     # 파일 읽기·SHA256 검증·파싱을 쓰기 잠금 밖에서 묶어 처리해 동시 조회의 503(database is locked)을 막는다.
     for start in range(0, len(unindexed), _INDEX_COMMIT_CHUNK):
@@ -504,16 +630,23 @@ def _sync_search_index(db, root, index_where, index_args):
             prepared.append((batch, rows))
         db.execute("BEGIN IMMEDIATE")
         try:
+            affected = set()
             for batch, rows in prepared:
+                affected.update(r[0] for r in db.execute("SELECT DISTINCT incident FROM events WHERE batch=?", (batch,)))
                 db.execute("DELETE FROM events WHERE batch=?", (batch,))
                 if rows:
                     db.executemany("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
+                    affected.update(r[4] for r in rows)
                 db.execute("UPDATE batches SET indexed=1 WHERE batch=?", (batch,))
+            _refresh_incidents(db, affected)
             db.execute("COMMIT")
         except Exception:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
+    if index_where == "1":
+        _LAST_RECEIPTS_STAMP[db_key] = (dir_stamp, time.monotonic())
+        _BACKGROUND_WARMED_AT[db_key] = time.monotonic()
 
 
 def _recent_incidents_fast(db, limit, offset):
@@ -566,27 +699,40 @@ def history_page(reader, options):
         receive.plain_path(path)
         checked(path.is_file() and path.stat().st_nlink == 1)
     try:
-        # 재구축 가능한 검색 색인 DB는 WAL+짧은 쓰기 커밋으로 읽기·쓰기 경합(503)을 분리한다.
-        with closing(sqlite3.connect(path, timeout=15, isolation_level=None)) as db:
+        dates, args = [], []
+        for field, clause in (("stored_from", "day >= ?"), ("stored_to", "day <= ?")):
+            if options.get(field):
+                dates.append(clause)
+                args.append(options[field])
+        where = " AND ".join(dates) or "1"
+        index_where, index_args = ("1", []) if options.get("incidents") else (where, list(args))
+        db_key = str(path.resolve())
+        bg_active = _BACKGROUND_INDEX_INTERVAL.get(db_key, 0.0) > 0.0
+
+        # 백그라운드 색인기가 활성화된 운영 환경에서 색인 DB가 이미 준비되어 있으면
+        # HTTP 조회 스레드는 _index_sync_lock 대기나 6만 개 영수증 scandir 없이 WAL 읽기 전용 스냅샷만 조회한다.
+        # 단위 시험처럼 백그라운드 색인기가 없는 환경에서는 기존 동기 색인을 그대로 수행한다.
+        use_ro_snapshot = False
+        if bg_active and path.is_file():
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5, isolation_level=None)) as probe_db:
+                probe_tables = {name for (name,) in probe_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                use_ro_snapshot = {"batches", "events"}.issubset(probe_tables)
+
+        conn_target = path.as_uri() + "?mode=ro" if use_ro_snapshot else path
+        with closing(sqlite3.connect(conn_target, uri=use_ro_snapshot, timeout=15, isolation_level=None)) as db:
             db.execute("PRAGMA busy_timeout=15000")
-
-            dates, args = [], []
-            for field, clause in (("stored_from", "day >= ?"), ("stored_to", "day <= ?")):
-                if options.get(field):
-                    dates.append(clause)
-                    args.append(options[field])
-            where = " AND ".join(dates) or "1"
-            # 백그라운드 색인기가 설정 주기 안에 증분 반영을 끝냈다면 수만 건 영수증 반복 scandir을 건너뛴다.
-            # 단위 시험처럼 백그라운드 색인기가 없는 환경에서는 매 요청 동기 반영을 유지한다.
-            index_where, index_args = ("1", []) if options.get("incidents") else (where, args)
-            db_key = str(path.resolve())
-            warmed_at = _BACKGROUND_WARMED_AT.get(db_key, 0.0)
-            fresh_window = max(10.0, _BACKGROUND_INDEX_INTERVAL.get(db_key, 0.0) + 15.0)
-            if not path.exists() or warmed_at <= 0.0 or (time.monotonic() - warmed_at) > fresh_window:
+            if not use_ro_snapshot:
                 with _index_sync_lock(path):
-                    _ensure_search_schema(db)
-                    _sync_search_index(db, reader.root, index_where, index_args)
+                    if bg_active and path.is_file():
+                        cur_tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        need_sync = not {"batches", "events"}.issubset(cur_tables)
+                    else:
+                        need_sync = True
+                    if need_sync:
+                        _ensure_search_schema(db)
+                        _sync_search_index(db, reader.root, index_where, index_args)
 
+            existing_tables = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for field, clause in (("camera_id", "camera=?"), ("event_type", "kind=?")):
                 if options.get(field):
                     where += " AND " + clause
@@ -594,46 +740,68 @@ def history_page(reader, options):
 
             # 조회 단계는 쓰기 잠금 없는 WAL 읽기 스냅샷으로 실행한다.
             if options.get("incidents"):
-                fast_hits = None
-                if where == "1":
-                    fast_hits, total = _recent_incidents_fast(db, options["limit"], options["offset"])
-                if fast_hits is not None:
-                    hits = fast_hits
+                if "incidents" in existing_tables:
+                    total = int(db.execute("SELECT count(*) FROM incidents WHERE " + where, args).fetchone()[0] or 0)
+                    if total == 0 or options["offset"] >= total:
+                        hits = []
+                    else:
+                        use_stamp_index = False
+                        if (
+                            where != "1"
+                            and not options.get("camera_id")
+                            and not options.get("event_type")
+                            and total > 2000
+                            and (options["offset"] + options["limit"]) <= 500
+                        ):
+                            max_day_row = db.execute("SELECT max(day) FROM batches").fetchone()
+                            max_day = max_day_row[0] if max_day_row else None
+                            if not options.get("stored_to") or (max_day is not None and options["stored_to"] >= max_day):
+                                use_stamp_index = True
+                        hint = " INDEXED BY incident_stamp" if use_stamp_index else ""
+                        hits = db.execute(
+                            "SELECT batch, line, incident FROM incidents" + hint + " WHERE " + where
+                            + " ORDER BY stamp DESC, batch, line LIMIT ? OFFSET ?",
+                            [*args, options["limit"], options["offset"]],
+                        ).fetchall()
                 else:
-                    # 대표 행(position=1)이 where를 만족하려면 해당 사건에 where를 만족하는 행이 최소 1개 존재한다.
-                    # 후보 사건을 먼저 좁힌 뒤 그 사건의 전체 기간·역할 행으로 순위를 매겨 날짜 경계 묶음을 그대로 보존한다.
-                    if where != "1":
-                        ranked = (
-                            "WITH candidates AS ("
-                            " SELECT DISTINCT events.incident FROM batches JOIN events USING(batch) WHERE " + where +
-                            "), ranked AS ("
-                            " SELECT events.*, batches.stamp, batches.day,"
-                            " row_number() OVER (PARTITION BY events.incident ORDER BY"
-                            " CASE events.role WHEN 'detection' THEN 0 ELSE 1 END, batches.stamp, events.batch, events.line) AS position"
-                            " FROM candidates JOIN events USING(incident) JOIN batches USING(batch))"
-                        )
-                        ranked_args = [*args, *args]
+                    fast_hits = None
+                    if where == "1":
+                        fast_hits, total = _recent_incidents_fast(db, options["limit"], options["offset"])
+                    if fast_hits is not None:
+                        hits = fast_hits
                     else:
-                        ranked = """WITH ranked AS (
-                            SELECT events.*, stamp, day,
-                                   row_number() OVER (PARTITION BY incident ORDER BY
-                                       CASE role WHEN 'detection' THEN 0 ELSE 1 END,stamp,batch,line) AS position
-                            FROM events JOIN batches USING(batch))
-                        """
-                        ranked_args = list(args)
-                    primary = " FROM ranked WHERE position=1 AND " + where
-                    rows = db.execute(
-                        ranked + "SELECT batch,line,incident,count(*) OVER () AS total_count" + primary +
-                        " ORDER BY stamp DESC,batch,line LIMIT ? OFFSET ?",
-                        [*ranked_args, options["limit"], options["offset"]],
-                    ).fetchall()
-                    if rows:
-                        total = rows[0][3]
-                    elif options["offset"] == 0:
-                        total = 0
-                    else:
-                        total = db.execute(ranked + "SELECT count(*)" + primary, ranked_args).fetchone()[0]
-                    hits = [(batch, line, incident) for batch, line, incident, _ in rows]
+                        if where != "1":
+                            ranked = (
+                                "WITH candidates AS ("
+                                " SELECT DISTINCT events.incident FROM batches JOIN events USING(batch) WHERE " + where +
+                                "), ranked AS ("
+                                " SELECT events.*, batches.stamp, batches.day,"
+                                " row_number() OVER (PARTITION BY events.incident ORDER BY"
+                                " CASE events.role WHEN 'detection' THEN 0 ELSE 1 END, batches.stamp, events.batch, events.line) AS position"
+                                " FROM candidates JOIN events USING(incident) JOIN batches USING(batch))"
+                            )
+                            ranked_args = [*args, *args]
+                        else:
+                            ranked = """WITH ranked AS (
+                                SELECT events.*, stamp, day,
+                                       row_number() OVER (PARTITION BY incident ORDER BY
+                                           CASE role WHEN 'detection' THEN 0 ELSE 1 END,stamp,batch,line) AS position
+                                FROM events JOIN batches USING(batch))
+                            """
+                            ranked_args = list(args)
+                        primary = " FROM ranked WHERE position=1 AND " + where
+                        rows = db.execute(
+                            ranked + "SELECT batch,line,incident,count(*) OVER () AS total_count" + primary +
+                            " ORDER BY stamp DESC,batch,line LIMIT ? OFFSET ?",
+                            [*ranked_args, options["limit"], options["offset"]],
+                        ).fetchall()
+                        if rows:
+                            total = rows[0][3]
+                        elif options["offset"] == 0:
+                            total = 0
+                        else:
+                            total = db.execute(ranked + "SELECT count(*)" + primary, ranked_args).fetchone()[0]
+                        hits = [(batch, line, incident) for batch, line, incident, _ in rows]
                 for batch, line, incident in hits:
                     records, variants, rules = db.execute(
                         """SELECT count(*), count(DISTINCT CASE WHEN role='detection' THEN digest END),
@@ -650,10 +818,26 @@ def history_page(reader, options):
                                                 "rules": sorted(rules.split(",")) if rules else []}
                 hits = [(batch, line) for batch, line, _ in hits]
             else:
-                source_sql = " FROM batches JOIN events USING(batch) WHERE " + where
-                total = db.execute("SELECT count(*)" + source_sql, args).fetchone()[0]
-                hits = db.execute("SELECT batch,line" + source_sql + " ORDER BY stamp DESC,batch,line LIMIT ? OFFSET ?",
-                                  [*args, options["limit"], options["offset"]]).fetchall()
+                if where == "1":
+                    total = int(db.execute("SELECT count(*) FROM events").fetchone()[0] or 0)
+                else:
+                    total = int(db.execute("SELECT count(*) FROM batches JOIN events USING(batch) WHERE " + where, args).fetchone()[0] or 0)
+                if total == 0 or options["offset"] >= total:
+                    hits = []
+                elif total <= 2000:
+                    hits = db.execute(
+                        "SELECT batches.batch, events.line FROM batches JOIN events USING(batch) WHERE " + where
+                        + " ORDER BY batches.stamp DESC, batches.batch, events.line LIMIT ? OFFSET ?",
+                        [*args, options["limit"], options["offset"]],
+                    ).fetchall()
+                else:
+                    # 대량 결과에서는 batch_stamp 내림차순 + events 기본키 조회를 강제해 75만 건 임시 B-tree 정렬을 막는다.
+                    hits = db.execute(
+                        "SELECT batches.batch, events.line "
+                        "FROM batches CROSS JOIN events INDEXED BY sqlite_autoindex_events_1 USING(batch) WHERE " + where
+                        + " ORDER BY batches.stamp DESC, batches.batch, events.line LIMIT ? OFFSET ?",
+                        [*args, options["limit"], options["offset"]],
+                    ).fetchall()
     except sqlite3.Error as error:
         raise APIError(503, "SEARCH_INDEX_UNAVAILABLE") from error
     items = []
@@ -691,7 +875,8 @@ def warm_search_index(root):
         with closing(sqlite3.connect(path, timeout=15, isolation_level=None)) as db:
             db.execute("PRAGMA busy_timeout=15000")
             _ensure_search_schema(db)
-            _sync_search_index(db, root, "1", [])
+            _sync_search_index(db, root, "1", [], background=True)
+        _BACKGROUND_WARMED_AT[str(path.resolve())] = time.monotonic()
         return True
     finally:
         lock.release()
@@ -707,14 +892,17 @@ def start_background_indexer(root, *, interval=30.0):
     _BACKGROUND_INDEX_INTERVAL[db_key] = float(interval)
 
     def _loop():
-        # 기동 직후 1회 예열한 뒤 지정 주기마다 증분 색인을 이어가고 완료 시각을 기록한다.
-        while not stop.is_set():
-            try:
-                if warm_search_index(root):
-                    _BACKGROUND_WARMED_AT[db_key] = time.monotonic()
-            except (APIError, OSError, ValueError, sqlite3.Error) as error:
-                logging.getLogger(__name__).warning("background search index skipped: %s", type(error).__name__)
-            stop.wait(interval)
+        # 기동 직후 1회 예열한 뒤 지정 주기마다 증분 색인을 이어가고, 종료 시 등록 상태를 정리한다.
+        try:
+            while not stop.is_set():
+                try:
+                    if warm_search_index(root):
+                        _BACKGROUND_WARMED_AT[db_key] = time.monotonic()
+                except (APIError, OSError, ValueError, sqlite3.Error) as error:
+                    logging.getLogger(__name__).warning("background search index skipped: %s", type(error).__name__)
+                stop.wait(interval)
+        finally:
+            _BACKGROUND_INDEX_INTERVAL.pop(db_key, None)
 
     worker = threading.Thread(target=_loop, name="archive-search-indexer", daemon=True)
     worker.start()
@@ -933,9 +1121,11 @@ def archive_summary(root):
                         "SELECT DISTINCT camera FROM events ORDER BY camera LIMIT 64"
                     )]
                     placeholders = ",".join("?" for _ in ALERT_EVENT_TYPES)
+                    # ALERT_EVENT_TYPES 항목이 늘어나도 대용량 events 테이블 전체에 임시 AUTOMATIC COVERING INDEX를
+                    # 매번 생성하지 않도록 v2 기본키(batch,line) 인덱스를 강제해 스레드 풀 고갈과 센서 POST 지연을 막는다.
                     for record_id, cam, kind, stamp, day in db.execute(
                         f"SELECT events.batch || ':' || events.line, events.camera, events.kind, batches.stamp, batches.day "
-                        f"FROM batches CROSS JOIN events USING(batch) WHERE events.kind IN ({placeholders}) "
+                        f"FROM batches CROSS JOIN events INDEXED BY sqlite_autoindex_events_1 USING(batch) WHERE events.kind IN ({placeholders}) "
                         f"ORDER BY batches.stamp DESC, batches.batch DESC, events.line DESC LIMIT 10",
                         ALERT_EVENT_TYPES,
                     ):

@@ -2009,6 +2009,128 @@ def test_daemon_evacuation_pins_shared_mode_at_reservation(modules, tmp_path, mo
         assert task.run.call_args.kwargs["allow_down_previous"] is True
 
 
+def test_daemon_off_returns_online_guest_cameras_to_origin_and_skips_offline_origin(
+    modules, tmp_path, monkeypatch
+):
+    """공용 자동 모드가 OFF로 전환되면 온라인 원소속 폴을 가진 로컬 게스트 채널만 전담 노드로 복귀시킨 뒤 고정한다."""
+    from unittest.mock import Mock
+
+    from src.services.edge_auto_handoff import EdgeAutoHandoff
+    from src.services.edge_handoff import EdgeHandoff
+
+    auto = importlib.import_module("auto_pole")
+    serve = importlib.import_module("serve")
+    acceptance = importlib.import_module("acceptance")
+    auth = tmp_path / "nodes" / "jetson-c"
+    auth.mkdir(parents=True)
+    for name in ("auto-handoff.json", "handoff.json"):
+        (auth / name).touch()
+    monkeypatch.setattr(serve, "CURRENT", tmp_path)
+    monkeypatch.setattr(serve, "TARGET", tmp_path)
+    monkeypatch.setattr(auto.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(EdgeHandoff, "read_config", lambda _: ({"reader": None}, {}, None))
+
+    # camera_100(원소속 online jetson-a)과 camera_102(원소속 offline jetson-b), camera_200(원소속 자기 자신 jetson-c)을 보유 중
+    state_owner_100 = ["jetson-c"]
+
+    def fake_read(_, path):
+        if path.endswith("automatic-mode/status"):
+            return {"enabled": False, "revision": "21", "controller_boot_id": "boot-ctrl"}
+        if path == "/v1/nodes":
+            return {
+                "nodes": [
+                    {
+                        "node_id": "jetson-a",
+                        "freshness": "online",
+                        "report": {
+                            "simulation": False,
+                            "services": {
+                                "camera_100": {
+                                    "status": "stopped" if state_owner_100[0] == "jetson-c" else "running",
+                                    "ready": state_owner_100[0] != "jetson-c",
+                                    "session_id": None if state_owner_100[0] == "jetson-c" else "sess-a",
+                                    # 정상 오프로딩·후보 abort 후 정지된 EdgeService는 직전 assignment_id를 유지한다.
+                                    "assignment_id": "assign-prev-stopped" if state_owner_100[0] == "jetson-c" else "assign-a-new",
+                                }
+                            },
+                        },
+                    },
+                    {"node_id": "jetson-b", "freshness": "stale", "report": {"simulation": False, "services": {}}},
+                    {
+                        "node_id": "jetson-c",
+                        "freshness": "online",
+                        "report": {"simulation": False, "services": {}},
+                    },
+                ]
+            }
+        cam = path.split("/")[3]
+        owners = {
+            "camera_100": state_owner_100[0],
+            "camera_101": "jetson-a",
+            "camera_102": "jetson-c",
+            "camera_200": "jetson-c",
+        }
+        return {
+            "controller_boot_id": "boot-ctrl",
+            "pending": None,
+            "accepting_results": True,
+            "active": {
+                "node_id": owners[cam],
+                "camera_id": cam,
+                "assignment_id": f"assign-{cam}",
+                "epoch": 5,
+            },
+        }
+
+    monkeypatch.setattr(acceptance, "read", fake_read)
+
+    daemon = Mock()
+
+    def tick(stop):
+        if daemon.step.call_count >= 2:
+            stop.set()
+        return {"status": "disabled", "reason": "shared_mode_off", "revision": "21"}
+
+    daemon.step.side_effect = tick
+    monkeypatch.setattr(EdgeAutoHandoff, "from_file", lambda *_, **kw: daemon)
+
+    task = Mock()
+
+    def run_handoff(cam_id, target_node, *_a, **_kw):
+        assert cam_id == "camera_100"
+        assert target_node == "jetson-a"
+        state_owner_100[0] = "jetson-a"
+        return {"status": "complete"}
+
+    task.run.side_effect = run_handoff
+    factory = Mock(return_value=task)
+    monkeypatch.setattr(EdgeHandoff, "from_file", factory)
+
+    base_policy = dict(auto.default_daemon_policy(), poll_seconds=0)
+    base_policy["failback"] = {
+        "camera_origins": {
+            "camera_100": "jetson-a",
+            "camera_101": "jetson-a",
+            "camera_102": "jetson-b",
+            "camera_200": "jetson-c",
+        },
+        "sustain_seconds": 15,
+    }
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps(base_policy))
+
+    auto.run_auto_daemon("jetson-c", policy_file=policy, home=tmp_path)
+
+    assert factory.call_count == 1
+    assert task.run.call_count == 1
+    assert factory.call_args.args[0] == auth / "handoff.json"
+    kwargs = task.run.call_args.kwargs
+    assert "automatic_revision" not in kwargs or kwargs["automatic_revision"] is None
+    assert kwargs["drain_previous"] is True
+    assert kwargs["allow_restarted_previous"] is True
+    assert kwargs["expected_owner"]["assignment_id"] == "assign-camera_100"
+
+
 def test_auto_daemon_policy_evacuation_leader_and_systemd_template(modules):
     """상시 자동 오케스트레이션 데몬의 기본 정책·장애 피어 리더 선별·systemd 템플릿을 검증한다."""
     auto_pole = importlib.import_module("auto_pole")

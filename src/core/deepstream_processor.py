@@ -2433,6 +2433,27 @@ class DeepStreamProcessor(BaseProcessor):
             self._live_detections = {}
         return lock
 
+    @staticmethod
+    def _bbox_iou(
+        box_a: Union[Tuple[float, float, float, float], List[float]],
+        box_b: Union[Tuple[float, float, float, float], List[float]],
+    ) -> float:
+        """[x, y, w, h] 형식 두 박스의 IoU를 계산해 동일 위치 중복 박스를 판별한다."""
+        ax1, ay1, aw, ah = float(box_a[0]), float(box_a[1]), float(box_a[2]), float(box_a[3])
+        bx1, by1, bw, bh = float(box_b[0]), float(box_b[1]), float(box_b[2]), float(box_b[3])
+        if aw <= 0.0 or ah <= 0.0 or bw <= 0.0 or bh <= 0.0:
+            return 0.0
+        ax2, ay2 = ax1 + aw, ay1 + ah
+        bx2, by2 = bx1 + bw, by1 + bh
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+        inter = iw * ih
+        if inter <= 0.0:
+            return 0.0
+        union = aw * ah + bw * bh - inter
+        return inter / union if union > 0.0 else 0.0
+
     def _record_live_detections(
         self,
         camera_name: str,
@@ -2454,7 +2475,7 @@ class DeepStreamProcessor(BaseProcessor):
             for ev in events
             if ev.event_type == EventType.FALL_DETECTED and ev.object_id is not None
         }
-        items: List[Dict[str, Any]] = []
+        candidates: List[Dict[str, Any]] = []
         for ev in events:
             # 같은 추적 인물에 낙상과 일반 사람 박스가 동시에 생기면 낙상 표시만 남겨 중복을 줄인다.
             if ev.event_type == EventType.PERSON and ev.object_id is not None and ev.object_id in fall_ids:
@@ -2467,12 +2488,39 @@ class DeepStreamProcessor(BaseProcessor):
                 continue
             label = ev.event_type.value
             conf = max(0.0, min(1.0, float(ev.confidence)))
-            items.append({
+            candidates.append({
                 "label": label,
                 "confidence": round(conf, 3),
                 "box": [round(bx, 4), round(by, 4), round(bw, 4), round(bh, 4)],
                 "object_id": ev.object_id,
             })
+
+        # 방안 B: 비낙상 인물은 전신(person) 1개와 머리(head/helmet) 최대 1개를 분리 유지하되,
+        # 같은 object_id 또는 고중첩(IoU>=0.55) 내 동일 역할(body/head) 중복 박스는 최고 신뢰도 1개만 남긴다.
+        candidates.sort(
+            key=lambda item: (
+                0 if item["label"] == "fall_detected" else 1,
+                -item["confidence"],
+                priority.get(item["label"], 4),
+            )
+        )
+        items: List[Dict[str, Any]] = []
+        seen_role_by_id: set = set()
+        kept_by_role: Dict[str, List[List[float]]] = {"body": [], "head": []}
+        for item in candidates:
+            lbl = item["label"]
+            role = "body" if lbl in ("fall_detected", "person") else ("head" if lbl in ("head", "helmet") else None)
+            if role is not None:
+                oid = item["object_id"]
+                if oid is not None and (role, oid) in seen_role_by_id:
+                    continue
+                if any(self._bbox_iou(item["box"], prev_box) >= 0.55 for prev_box in kept_by_role[role]):
+                    continue
+                if oid is not None:
+                    seen_role_by_id.add((role, oid))
+                kept_by_role[role].append(item["box"])
+            items.append(item)
+
         items.sort(key=lambda item: (priority.get(item["label"], 4), -item["confidence"]))
         if len(items) > 32:
             items = items[:32]
@@ -2526,7 +2574,13 @@ class DeepStreamProcessor(BaseProcessor):
         """텐서 메타 기반 이벤트 생성/후처리를 수행하고 처리 건수를 반환한다."""
         # 배치 처리 시 기본·보조 모델 출력을 같은 프레임에서 먼저 대조한다.
         raw_emit = self._apply_existing_event_pipeline if emit is None else emit
-        use_unified_zones = emit is None
+        # 테스트 등에서 인스턴스의 _apply_existing_event_pipeline을 2인자 콜백으로 대체한 경우에는
+        # skip_zones 키워드 인자를 강제하지 않고 기존 콜백 계약을 그대로 존중한다.
+        use_unified_zones = (
+            emit is None
+            and getattr(self._apply_existing_event_pipeline, "__func__", None)
+            is DeepStreamProcessor._apply_existing_event_pipeline
+        )
         frame_events: List[DetectionEvent] = []
         zone_inputs: List[DetectionEvent] = []
 
@@ -2576,8 +2630,9 @@ class DeepStreamProcessor(BaseProcessor):
         """안전모 객체 SGIE 출력을 부모 ROI에서 mux 좌표로 복원해 전달한다."""
         if not self._feature_flags_for_camera(camera_name).get("use_helmet"):
             return 0
-        detections: List[Dict[str, Any]] = []
+        raw_candidates: List[Dict[str, Any]] = []
         frame_width, frame_height = ds_element_config.streammux_dimensions()
+        max_upright_cy = float(os.environ.get("DS_HELMET_MAX_UPRIGHT_CENTER_Y", "0.55"))
         l_obj = getattr(frame_meta, "obj_meta_list", None)
         while l_obj is not None:
             try:
@@ -2585,7 +2640,10 @@ class DeepStreamProcessor(BaseProcessor):
             except StopIteration:
                 break
             rect = obj_meta.rect_params
-            roi_size = (int(round(float(rect.width))), int(round(float(rect.height))))
+            roi_w, roi_h = int(round(float(rect.width))), int(round(float(rect.height)))
+            roi_size = (roi_w, roi_h)
+            is_upright_roi = roi_h >= roi_w * 1.2
+            best_for_roi: Optional[Dict[str, Any]] = None
             l_user = getattr(obj_meta, "obj_user_meta_list", None)
             while l_user is not None and min(roi_size) > 0:
                 try:
@@ -2599,30 +2657,53 @@ class DeepStreamProcessor(BaseProcessor):
                         for detection in self._detections_from_tensor(
                             tensor, frame_meta, roi_size=roi_size
                         ):
-                            x, y, width, height = detection["box"]
-                            x += int(round(float(rect.left)))
-                            y += int(round(float(rect.top)))
+                            rx, ry, width, height = detection["box"]
+                            # 직립 인물 ROI에서는 하단(허리·손·다리) 오탐을 제외하고, 가로형(숙임·낙상) ROI는 전체를 허용한다.
+                            if is_upright_roi and (float(ry) + float(height) * 0.5) > float(roi_h) * max_upright_cy:
+                                continue
+                            x = rx + int(round(float(rect.left)))
+                            y = ry + int(round(float(rect.top)))
                             right, bottom = min(frame_width, x + width), min(frame_height, y + height)
                             x, y = max(0, x), max(0, y)
                             if right <= x or bottom <= y:
                                 continue
                             object_id = int(getattr(obj_meta, "object_id", -1))
-                            detection = dict(detection)
-                            detection.update(
+                            candidate = dict(detection)
+                            candidate.update(
                                 box=(x, y, right - x, bottom - y),
                                 frame_width=frame_width, frame_height=frame_height,
                                 object_id=(None if object_id < 0 or object_id == 0xFFFFFFFFFFFFFFFF
                                            else object_id),
                             )
-                            detections.append(detection)
+                            # 사람 1명의 ROI에서는 최고 신뢰도 안전모/머리 검출 1개만 채택해 중복 박스를 막는다.
+                            if best_for_roi is None or float(candidate.get("confidence", 0.0)) > float(
+                                best_for_roi.get("confidence", 0.0)
+                            ):
+                                best_for_roi = candidate
                 try:
                     l_user = l_user.next
                 except StopIteration:
                     break
+            if best_for_roi is not None:
+                raw_candidates.append(best_for_roi)
             try:
                 l_obj = l_obj.next
             except StopIteration:
                 break
+
+        # 인접·중첩 인물 ROI에서 같은 물리적 머리가 중복 복원되지 않도록 object_id 및 IoU 기준으로 정리한다.
+        raw_candidates.sort(key=lambda d: -float(d.get("confidence", 0.0)))
+        detections: List[Dict[str, Any]] = []
+        seen_ids: set = set()
+        for cand in raw_candidates:
+            oid = cand.get("object_id")
+            if oid is not None and oid in seen_ids:
+                continue
+            if any(self._bbox_iou(cand["box"], prev["box"]) >= 0.55 for prev in detections):
+                continue
+            if oid is not None:
+                seen_ids.add(oid)
+            detections.append(cand)
         detections = self._filter_detections_for_camera(detections, camera_name)
         events = detections_to_events(
             detections, camera_name=camera_name,

@@ -84,6 +84,96 @@ class TestDeepStreamLiveDetections(unittest.TestCase):
         proc._record_live_detections("camera_100", [], infer_done=True)
         self.assertEqual(proc.get_live_detections("camera_100")["cameras"]["camera_100"]["detections"], [])
 
+    def test_helmet_sgie_selects_single_upper_roi_head_and_keeps_plan_b_boxes(self):
+        import src.core.deepstream_processor as ds_mod
+
+        proc = DeepStreamProcessor.__new__(DeepStreamProcessor)
+        proc._helmet_gie_id = 2
+        proc._feature_flags_for_camera = lambda _cam: {"use_helmet": True}
+        proc._filter_detections_for_camera = lambda dets, _cam: list(dets)
+        proc._event_type_for_label = lambda lbl: EventType.HEAD if lbl == "head" else EventType.HELMET
+        proc._add_osd_overlays = lambda *_a, **_kw: None
+
+        tensor_upright = SimpleNamespace(unique_id=2)
+        tensor_horizontal = SimpleNamespace(unique_id=2)
+
+        def _fake_from_tensor(tensor, _frame, roi_size=None):
+            if tensor is tensor_upright:
+                # 직립 인물 ROI(300x600): 하단 손/몸통 고신뢰 오탐(cy=0.775) + 상단 중복 오탐(0.66) + 실제 머리(0.82)
+                return [
+                    {"box": (40, 420, 80, 90), "label": "head", "class_id": 1, "confidence": 0.89},
+                    {"box": (70, 30, 110, 120), "label": "head", "class_id": 1, "confidence": 0.82},
+                    {"box": (180, 50, 50, 60), "label": "head", "class_id": 1, "confidence": 0.66},
+                ]
+            # 숙이거나 넘어진 가로형 ROI(480x280): 하단 y에 위치한 실제 머리(0.78)는 유지하고 보조 중복(0.71)만 제거
+            return [
+                {"box": (320, 160, 90, 90), "label": "helmet", "class_id": 0, "confidence": 0.78},
+                {"box": (10, 150, 70, 70), "label": "head", "class_id": 1, "confidence": 0.71},
+            ]
+
+        proc._detections_from_tensor = _fake_from_tensor
+        obj1 = SimpleNamespace(
+            object_id=101,
+            rect_params=SimpleNamespace(left=340.0, top=405.0, width=300.0, height=600.0),
+            obj_user_meta_list=SimpleNamespace(
+                data=SimpleNamespace(base_meta=SimpleNamespace(meta_type=100), user_meta_data=tensor_upright),
+                next=None,
+            ),
+        )
+        obj2 = SimpleNamespace(
+            object_id=102,
+            rect_params=SimpleNamespace(left=900.0, top=500.0, width=480.0, height=280.0),
+            obj_user_meta_list=SimpleNamespace(
+                data=SimpleNamespace(base_meta=SimpleNamespace(meta_type=100), user_meta_data=tensor_horizontal),
+                next=None,
+            ),
+        )
+        frame = SimpleNamespace(
+            source_id=0,
+            frame_num=12,
+            buf_pts=1_000_000,
+            obj_meta_list=SimpleNamespace(data=obj1, next=SimpleNamespace(data=obj2, next=None)),
+        )
+        fake_pyds = SimpleNamespace(
+            NVDSINFER_TENSOR_OUTPUT_META=100,
+            NvDsObjectMeta=SimpleNamespace(cast=lambda x: x),
+            NvDsUserMeta=SimpleNamespace(cast=lambda x: x),
+            NvDsInferTensorMeta=SimpleNamespace(cast=lambda x: x),
+        )
+        emitted = []
+        with patch.object(ds_mod, "pyds", fake_pyds):
+            count = proc._emit_helmet_object_events(
+                object(), frame, "camera_100", emit=lambda _cam, evs: emitted.extend(evs)
+            )
+        self.assertEqual(count, 2)
+        self.assertEqual(len(emitted), 2)
+        by_id = {ev.object_id: ev for ev in emitted}
+        self.assertEqual(by_id[101].event_type, EventType.HEAD)
+        self.assertEqual((by_id[101].x, by_id[101].y, by_id[101].width, by_id[101].height), (410, 435, 110, 120))
+        self.assertEqual(by_id[102].event_type, EventType.HELMET)
+        self.assertEqual((by_id[102].x, by_id[102].y, by_id[102].width, by_id[102].height), (1220, 660, 90, 90))
+
+        # 방안 B: 비낙상 인물은 전신(person) 1개 + 머리(head/helmet) 최대 1개를 분리 유지하되 동일 역할 중복은 제거한다.
+        live_inputs = [
+            DetectionEvent(EventType.PERSON, 340, 405, 300, 600, 0.92, 100.0, object_id=101),
+            DetectionEvent(EventType.PERSON, 342, 406, 298, 598, 0.61, 100.0, object_id=101),
+            by_id[101],
+            DetectionEvent(EventType.HEAD, 520, 455, 50, 60, 0.66, 100.0, object_id=101),
+            DetectionEvent(EventType.PERSON, 900, 500, 480, 280, 0.85, 100.0, object_id=102),
+            by_id[102],
+        ]
+        proc._record_live_detections("camera_100", live_inputs, infer_done=True)
+        dets = proc.get_live_detections("camera_100")["cameras"]["camera_100"]["detections"]
+        self.assertEqual(
+            [(d["label"], d["object_id"], d["confidence"]) for d in dets],
+            [
+                ("head", 101, 0.82),
+                ("helmet", 102, 0.78),
+                ("person", 101, 0.92),
+                ("person", 102, 0.85),
+            ],
+        )
+
     def test_metrics_server_serves_metrics_and_detections(self):
         proc = DeepStreamProcessor.__new__(DeepStreamProcessor)
         proc.get_stats = lambda: {"frames_processed": 12}
@@ -366,6 +456,136 @@ class TestArchiveScaleAndProxyDisconnect(unittest.TestCase):
                 stop.set()
                 if worker is not None:
                     worker.join(timeout=3)
+
+    def test_background_indexed_history_page_never_blocks_on_sync_lock_and_backfills_incidents(self):
+        import hashlib
+        import sqlite3
+
+        def _store_batch(
+            root: Path, batch_id: str, events: list[dict], *, origin: str = "site-a", camera_id: str = "camera_100"
+        ) -> None:
+            data = "".join(json.dumps(ev) + "\n" for ev in events).encode("utf-8")
+            manifest = {
+                "version": 1,
+                "batch_id": batch_id,
+                "image_references": {},
+                "camera_origin": {"origin_id": origin, "camera_id": camera_id},
+                "files": [{"path": "detections.jsonl", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}],
+            }
+            raw = json.dumps(manifest).encode("utf-8")
+            digest = hashlib.sha256(raw).hexdigest()
+            archive_api.receive.receive("Status", batch_id, digest, root)
+            inc = root / ".incoming" / batch_id
+            (inc / "manifest.json").write_bytes(raw)
+            (inc / "detections.jsonl").write_bytes(data)
+            archive_api.receive.receive("Commit", batch_id, digest, root)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            root = home / "CCTV-Data"
+            with patch.object(archive_api.receive.Path, "home", return_value=home):
+                _store_batch(
+                    root,
+                    f"{1:032x}",
+                    [
+                        {
+                            "payload": {
+                                "kind": "event",
+                                "edge": {"node_id": "jetson-a", "camera_id": "camera_100"},
+                                "event": {"camera_id": "camera_100", "event_id": "ev-1", "type": "head", "confidence": 0.81},
+                            }
+                        }
+                    ],
+                )
+                time.sleep(0.01)
+                _store_batch(
+                    root,
+                    f"{2:032x}",
+                    [
+                        {
+                            "payload": {
+                                "topic": "cctv/rules/intrusion/filtered",
+                                "event": {"camera_id": "camera_100", "event_id": "ev-1", "type": "head", "confidence": 0.81},
+                            }
+                        },
+                        {
+                            "payload": {
+                                "kind": "event",
+                                "edge": {"node_id": "jetson-a", "camera_id": "camera_100"},
+                                "event": {"camera_id": "camera_100", "event_id": "ev-2", "type": "fall_detected", "confidence": 0.93},
+                            }
+                        },
+                    ],
+                )
+
+                search_db = home / "CCTV-Data-Search" / "events-v2.sqlite3"
+                self.assertTrue(archive_api.warm_search_index(root))
+                self.assertTrue(search_db.is_file())
+
+                # 구형 DB(incidents 요약 테이블 없음)에서 업그레이드될 때 원본 재파싱 없이 자동 백필되어야 한다.
+                with sqlite3.connect(search_db) as conn:
+                    conn.execute("DROP TABLE IF EXISTS incidents")
+                self.assertTrue(archive_api.warm_search_index(root))
+                with sqlite3.connect(search_db) as conn:
+                    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    self.assertIn("incidents", tables)
+
+                stop, worker = archive_api.start_background_indexer(root, interval=15.0)
+                try:
+                    db_key = str(search_db.resolve())
+                    # warmed_at이 만료된 상태이고 백그라운드 색인기가 _index_sync_lock을 점유 중이어도
+                    # 조회 스레드는 락 대기 없이 WAL 읽기 스냅샷으로 즉시 응답해야 한다.
+                    archive_api._BACKGROUND_WARMED_AT[db_key] = 0.0
+                    sync_lock = archive_api._index_sync_lock(search_db)
+                    results = {}
+                    errors = []
+
+                    def _run_queries():
+                        try:
+                            results["inc"] = archive_api.history_page(
+                                archive_api.Reader(root),
+                                {"history": True, "incidents": True, "limit": 50, "offset": 0},
+                            )
+                            results["flt"] = archive_api.history_page(
+                                archive_api.Reader(root),
+                                {"history": True, "incidents": True, "event_type": "head", "limit": 50, "offset": 0},
+                            )
+                            results["hist"] = archive_api.history_page(
+                                archive_api.Reader(root),
+                                {"history": True, "limit": 25, "offset": 0},
+                            )
+                        except BaseException as exc:  # noqa: BLE001
+                            errors.append(exc)
+
+                    with sync_lock, patch.object(
+                        archive_api, "_sync_search_index", side_effect=AssertionError("HTTP query blocked on sync")
+                    ), patch.object(
+                        archive_api.os, "fsync", side_effect=AssertionError("read-only query called os.fsync")
+                    ):
+                        t0 = time.monotonic()
+                        q_thread = threading.Thread(target=_run_queries, daemon=True)
+                        q_thread.start()
+                        q_thread.join(timeout=1.5)
+                        elapsed = time.monotonic() - t0
+
+                    self.assertFalse(q_thread.is_alive(), "history_page가 _index_sync_lock에서 블로킹됨")
+                    if errors:
+                        raise errors[0]
+                    items_inc, total_inc = results["inc"]
+                    items_flt, total_flt = results["flt"]
+                    items_hist, total_hist = results["hist"]
+
+                    self.assertLess(elapsed, 0.5)
+                    self.assertEqual(total_inc, 2)
+                    self.assertEqual([it["event_id"] for it in items_inc], ["ev-2", "ev-1"])
+                    self.assertEqual(items_inc[1]["incident"]["record_count"], 2)
+                    self.assertEqual((total_flt, [it["event_id"] for it in items_flt]), (1, ["ev-1"]))
+                    self.assertEqual(total_hist, 3)
+                    self.assertEqual(len(items_hist), 3)
+                finally:
+                    stop.set()
+                    if worker is not None:
+                        worker.join(timeout=3)
 
     def test_tls_proxy_suppresses_client_eof_traceback(self):
         srv = tls_reverse_proxy.BoundedTLSHTTPServer.__new__(tls_reverse_proxy.BoundedTLSHTTPServer)

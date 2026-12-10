@@ -792,3 +792,56 @@ def test_pole_alternating_slow_channels_reset_window(pole_lab):
     env.refresh(3.0)
     assert task.step(Steps())["reason"] == "collecting_overload_samples"
     assert env.shared.camera("camera_101")["active"]["node_id"] == "jetson-a"
+
+
+def test_guest_pole_failback_continues_even_when_guest_gpu_exceeds_overload_at_healthy_fps(pole_lab):
+    """게스트 채널을 임시 보유한 피어는 GPU가 과부하 임계 이상이어도 FPS가 정상이면 복귀 창을 초기화하지 않고 원소속으로 되돌린다."""
+    env = pole_lab
+    env.policy["minimum_inference_fps"] = 6.0
+    env.policy["failback"] = {
+        "camera_origins": dict.fromkeys(POLE_CAMERAS, "jetson-a"),
+        "sustain_seconds": 6,
+    }
+    for peer in ("jetson-b", "jetson-c", "jetson-d"):
+        env.resources[peer] = {"cpu_percent": 15, "gpu_percent": 10, "memory_percent": 20}
+
+    # 1) 홈 노드(jetson-a)가 자기 채널만 가진 상태에서 GPU>=과부하이고 FPS>=6.0이면 기존처럼 source_quality_healthy를 유지한다.
+    env.resources["jetson-a"] = {"cpu_percent": 30, "gpu_percent": 95, "memory_percent": 40}
+    for cam in POLE_CAMERAS:
+        env.camera_load[cam] = {"frames": 16.0, "object_frames": 4.0, "elapsed": 2.0}
+    env.refresh(2.0)
+    task_a = env.make_auto("auto-home-healthy", local_node="jetson-a")
+    assert task_a.step(Steps())["reason"] == "ownership_cooldown"
+    env.refresh(31.0)
+    assert task_a.step(Steps())["reason"] == "source_quality_healthy"
+
+    # 2) camera_100 저속 과부하로 jetson-c로 오프로딩한다.
+    env.resources["jetson-c"] = {"cpu_percent": 10, "gpu_percent": 5, "memory_percent": 18}
+    env.camera_load["camera_100"] = {"frames": 9.0, "object_frames": 16.0, "elapsed": 2.0}
+    env.refresh(2.0)
+    assert task_a.step(Steps())["reason"] == "collecting_overload_samples"
+    env.refresh(3.0)
+    assert task_a.step(Steps())["reason"] == "collecting_overload_samples"
+    env.refresh(3.0)
+    assert task_a.step(Steps())["status"] == "complete"
+    assert env.shared.camera("camera_100")["active"]["node_id"] == "jetson-c"
+
+    # 3) 홈 노드(jetson-a)가 회복된 뒤 게스트 노드(jetson-c)의 GPU가 95~99%를 찍더라도 FPS>=6.0이면
+    #    source_quality_healthy로 복귀 창을 깨지 않고 jetson-a로 자동 복귀해야 한다.
+    env.resources["jetson-a"] = {"cpu_percent": 18, "gpu_percent": 12, "memory_percent": 25}
+    env.resources["jetson-c"] = {"cpu_percent": 32, "gpu_percent": 99, "memory_percent": 30}
+    env.camera_load["camera_100"] = {"frames": 17.0, "object_frames": 6.0, "elapsed": 2.0}
+    env.refresh(2.0)
+
+    task_c = env.make_auto("auto-guest-high-gpu-failback", local_node="jetson-c")
+    assert task_c.step(Steps())["reason"] == "ownership_cooldown"
+    env.refresh(31.0)
+    assert task_c.step(Steps())["reason"] == "collecting_recovery_samples"
+    env.resources["jetson-c"]["gpu_percent"] = 88
+    env.refresh(3.0)
+    assert task_c.step(Steps())["reason"] == "collecting_recovery_samples"
+    env.resources["jetson-c"]["gpu_percent"] = 98
+    env.refresh(3.0)
+    outcome = task_c.step(Steps())
+    assert outcome["status"] == "complete"
+    assert env.shared.camera("camera_100")["active"]["node_id"] == "jetson-a"

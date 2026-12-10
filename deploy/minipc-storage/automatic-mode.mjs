@@ -95,7 +95,7 @@ export function mountAutomaticMode(root, client, {confirmChange, canChange = () 
     const writable = canChange();
     // 조회자는 인증 경로를, 운영자는 현재 상태에서 가능한 전환만 본다.
     find('hint').textContent = !writable ? '조회 전용입니다. 변경하려면 운영자 인증이 필요합니다.'
-      : '자동 인계를 꺼도 현재 영상 처리와 이미 예약된 인계는 계속될 수 있습니다.';
+      : '자동 인계를 끄면 다른 노드에 임시 인계된 채널은 온라인 전담 노드로 자동 복귀한 뒤 고정됩니다.';
     find('on').hidden = !writable || !value || value.enabled || client.pending;
     find('off').hidden = !writable || !value || !value.enabled || client.pending;
     find('on').disabled = busy || find('on').hidden;

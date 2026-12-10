@@ -246,7 +246,14 @@ def test_completed_evacuation_proof_unblocks_failback_only_when_restarted_node_i
     env.lab.nodes["jetson-a"]["report"]["service"]["status"] = "running"
     assert task.step(Steps())["reason"] == "previous_execution_not_stopped"
 
-    env.lab.nodes["jetson-a"]["report"]["service"]["status"] = "stopped"
+    env.lab.nodes["jetson-a"]["report"]["service"].update(
+        status="stopped",
+        ready=False,
+        session_id=None,
+        # 복귀 첫 시도가 드레인 타임아웃 등으로 abort·정지되면 EdgeService에 후보 assignment_id가 남는다.
+        assignment_id="aborted-failback-candidate",
+        epoch=99,
+    )
     warmup(env, task)
     assert task.step(Steps())["status"] == "complete"
     assert env.lab.store.camera("camera_1")["active"]["node_id"] == "jetson-a"
