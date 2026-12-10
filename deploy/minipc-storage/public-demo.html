@@ -2669,6 +2669,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       state.events = [];
       state.demoEvents = [];
       state.sensorReadings = [];
+      state.sensorDeviceSnapshots = {};
       state.appearanceSearchRows = [];
       state.cameras = [];
       renderStandaloneCameraFlows();
@@ -2685,7 +2686,9 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       const authErrorRow = (cols) => `<tr><td colspan="${cols}">${emptyState("인증에 실패했습니다.", "API 키 또는 권한을 확인한 뒤 다시 조회하세요.", "bad")}</td></tr>`;
       $("event-rows").innerHTML = authErrorRow(11);
       $("overview-events").innerHTML = authErrorRow(4);
-      $("sensor-rows").innerHTML = authErrorRow(6);
+      $("sensor-device-cards").innerHTML = "";
+      $("sensor-kpi-strip").innerHTML = "";
+      $("sensor-rows").innerHTML = authErrorRow(5);
       $("search-rows").innerHTML = authErrorRow(7);
       $("face-rows").innerHTML = authErrorRow(5);
       $("pending-rows").innerHTML = authErrorRow(7);
@@ -4601,17 +4604,29 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
     }
     function renderSensorWorkspace(items, totalCount) {
       const rows = items || [];
-      const activeFilter = $("sensor-device").value.trim().toLowerCase();
-      const statusFilter = $("sensor-status-filter").value;
-      const latestByDevice = new Map();
+      const activeFilter = ($("sensor-device").value || "").trim().toLowerCase();
+      const activeTableFilter = ($("sensor-table").value || "").trim();
+      const statusFilter = $("sensor-status-filter").value || "";
+      // 장비 필터로 일부 장치만 조회해도 상단 전체 장비 요약 카드가 사라지지 않도록 최신 스냅샷을 유지한다.
+      if (!state.sensorDeviceSnapshots || typeof state.sensorDeviceSnapshots !== "object") {
+        state.sensorDeviceSnapshots = {};
+      }
+      const latestInBatch = new Map();
       let alertCount = 0;
       let unparsedCount = 0;
       rows.forEach((item) => {
         if (item?.status === "alert") alertCount += 1;
         else if (item?.status === "unparsed") unparsedCount += 1;
         const devKey = String(item.device_id || item.dev_eui || "unknown");
-        if (!latestByDevice.has(devKey)) latestByDevice.set(devKey, item);
+        if (!latestInBatch.has(devKey)) latestInBatch.set(devKey, item);
       });
+      if (!activeFilter && !activeTableFilter) {
+        state.sensorDeviceSnapshots = {};
+      }
+      latestInBatch.forEach((item, devKey) => {
+        state.sensorDeviceSnapshots[devKey] = item;
+      });
+      const latestByDevice = new Map(Object.entries(state.sensorDeviceSnapshots));
 
       const filtered = rows.filter((item) => {
         if (statusFilter === "alert") return item?.status === "alert";
@@ -4634,7 +4649,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         const tone = sensorRowTone(item);
         const clock = fmtSensorClock(item.received_at || item.timestamp);
         const metrics = sensorMetricEntries(item.data || {}).slice(0, 4);
-        const isSelected = activeFilter && activeFilter === devKey.toLowerCase();
+        const devNameLower = String(item.device_name || "").toLowerCase();
+        const isSelected = Boolean(activeFilter && (activeFilter === devKey.toLowerCase() || (devNameLower && activeFilter === devNameLower)));
         const title = item.device_name || devKey;
         return `
           <button type="button" class="sensor-device-card tone-${tone}${isSelected ? " is-selected" : ""}" data-sensor-pick="${escapeHtml(devKey)}" aria-pressed="${isSelected ? "true" : "false"}">
@@ -5564,8 +5580,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         const picked = card.dataset.sensorPick || "";
         const current = $("sensor-device").value.trim();
         $("sensor-device").value = current.toLowerCase() === picked.toLowerCase() ? "" : picked;
+        renderSensorWorkspace(state.sensorReadings, state.sensorTotal);
         if (apiKey()) loadSensorReadings();
-        else renderSensorWorkspace(state.sensorReadings, state.sensorTotal);
       });
     }
 

@@ -174,4 +174,15 @@ test('센서 수신 로그 가독성 UI는 장비 요약 카드·한글 측정�
   context.renderSensorWorkspace(items, 558);
   assert.match(elements.get('sensor-rows').innerHTML, /factory-09/);
   assert.doesNotMatch(elements.get('sensor-rows').innerHTML, /SNIOT-F-RVM-002/);
+
+  // 특정 장비 카드를 선택해 1대 결과만 내려와도 나머지 장비 요약 카드는 상단에 유지된다.
+  elements.get('sensor-status-filter').value = '';
+  elements.get('sensor-table').value = '';
+  elements.get('sensor-device').value = '0080e11505c9e579';
+  context.renderSensorWorkspace([items[0]], 476);
+  const filteredCardsHtml = elements.get('sensor-device-cards').innerHTML;
+  assert.match(filteredCardsHtml, /factory-09/);
+  assert.match(filteredCardsHtml, /SNIOT-F-RVM-002/);
+  assert.match(filteredCardsHtml, /is-selected/);
+  assert.match(elements.get('sensor-kpi-strip').innerHTML, /활성 장비.*<strong>2<\/strong>대/);
 });
