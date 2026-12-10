@@ -185,4 +185,16 @@ test('센서 수신 로그 가독성 UI는 장비 요약 카드·한글 측정�
   assert.match(filteredCardsHtml, /SNIOT-F-RVM-002/);
   assert.match(filteredCardsHtml, /is-selected/);
   assert.match(elements.get('sensor-kpi-strip').innerHTML, /활성 장비.*<strong>2<\/strong>대/);
+
+  // 선택 해제 시에도 기존 캐시된 장비 카드가 사라지지 않는다.
+  elements.get('sensor-device').value = '';
+  context.renderSensorWorkspace([items[0]], 476);
+  assert.match(elements.get('sensor-device-cards').innerHTML, /SNIOT-F-RVM-002/);
+
+  // 개요 탭 센서 환경 현황(장비별 상태 + SVG 추이 차트)도 정상 렌더링된다.
+  context.renderSensorOverview(items, 1002);
+  assert.match(elements.get('overview-sensor-devices').innerHTML, /factory-09/);
+  assert.match(elements.get('overview-sensor-devices').innerHTML, /SNIOT-F-RVM-002/);
+  assert.match(elements.get('overview-sensor-chart').innerHTML, /<svg viewBox=/);
+  assert.match(elements.get('overview-sensor-legend').innerHTML, /°C/);
 });

@@ -1762,6 +1762,35 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
     <article class="panel"><div class="chart-head"><h3>시간별 유입</h3><small>5분당 건수 · 한국 시각</small></div><div id="event-flow">사건 조회 대기</div></article>
   </div>
 </section>
+
+<section class="chart-section" id="overview-sensor-section" aria-labelledby="sensor-overview-heading">
+  <header class="chart-section-head">
+    <h2 id="sensor-overview-heading">센서 환경 현황</h2>
+    <div class="sensor-overview-actions">
+      <small id="overview-sensor-scope">센서 조회 대기</small>
+      <button type="button" class="sensor-overview-link" id="overview-sensor-jump" data-jump="sensors">센서 로그 보기</button>
+    </div>
+  </header>
+  <div class="event-charts sensor-overview-charts">
+    <article class="panel">
+      <div class="chart-head"><h3>장비별 실시간 상태</h3><small id="overview-sensor-summary">수신 대기</small></div>
+      <div id="overview-sensor-devices" class="overview-sensor-devices"><div class="sensor-chart-empty">연결 후 활성 센서 상태를 표시합니다.</div></div>
+    </article>
+    <article class="panel">
+      <div class="chart-head sensor-chart-head">
+        <div><h3>측정값 추이</h3><small id="overview-sensor-chart-sub">최근 수신 기준 · 한국 시각</small></div>
+        <div id="overview-sensor-metric-tabs" class="hourly-mode-group" role="group" aria-label="센서 추이 항목">
+          <button type="button" id="sensor-metric-temp" data-sensor-metric="temperature_c" aria-pressed="true">온도</button>
+          <button type="button" id="sensor-metric-tilt" data-sensor-metric="tilt_deg" aria-pressed="false">기울기</button>
+          <button type="button" id="sensor-metric-co" data-sensor-metric="co_ppm" aria-pressed="false">CO</button>
+          <button type="button" id="sensor-metric-o2" data-sensor-metric="o2_pct" aria-pressed="false">O₂</button>
+        </div>
+      </div>
+      <div id="overview-sensor-chart" class="overview-sensor-chart"><div class="sensor-chart-empty">센서 조회 대기</div></div>
+      <div id="overview-sensor-legend" class="sensor-chart-footer"></div>
+    </article>
+  </div>
+</section>
 <dialog id="camera-inflow-detail" aria-labelledby="inflow-heading">
   <header><div><h2 id="inflow-heading">카메라 사건</h2><p id="inflow-period"></p></div><button type="button" id="inflow-close" autofocus>닫기</button></header>
   <div class="inflow-list"><table><thead><tr><th id="inflow-time-label">기록 시각</th><th>사건 유형</th><th>신뢰도</th></tr></thead><tbody id="inflow-events"></tbody></table></div>
@@ -2669,6 +2698,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       state.events = [];
       state.demoEvents = [];
       state.sensorReadings = [];
+      state.sensorOverviewItems = [];
       state.sensorDeviceSnapshots = {};
       state.appearanceSearchRows = [];
       state.cameras = [];
@@ -2689,6 +2719,11 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       $("sensor-device-cards").innerHTML = "";
       $("sensor-kpi-strip").innerHTML = "";
       $("sensor-rows").innerHTML = authErrorRow(5);
+      $("overview-sensor-devices").innerHTML = '<div class="sensor-chart-empty">인증 후 센서 상태를 표시합니다.</div>';
+      $("overview-sensor-chart").innerHTML = '<div class="sensor-chart-empty">인증 후 측정값 추이를 표시합니다.</div>';
+      $("overview-sensor-legend").innerHTML = "";
+      $("overview-sensor-scope").textContent = "인증 필요";
+      $("overview-sensor-summary").textContent = "-";
       $("search-rows").innerHTML = authErrorRow(7);
       $("face-rows").innerHTML = authErrorRow(5);
       $("pending-rows").innerHTML = authErrorRow(7);
@@ -3397,7 +3432,8 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       $("page-desc").textContent = pageCopy[name][1];
       rememberNav();
       if (!ARCHIVE_ONLY && name === "live") renderCameraPreview();
-      // 현장 단독 모드에서도 센서·카메라 구역 탭 전환 시 미니PC 자체 API를 즉시 조회한다.
+      // 현장 단독 모드에서도 개요·센서·카메라 구역 탭 전환 시 미니PC 자체 API를 즉시 조회한다.
+      if (ARCHIVE_ONLY && standaloneEnabled && name === "overview" && apiKey()) loadOverviewSensors();
       if (ARCHIVE_ONLY && standaloneEnabled && name === "sensors" && apiKey()) loadSensorReadings();
       if (ARCHIVE_ONLY && standaloneEnabled && name === "cameras" && apiKey()) {
         loadCameras().then(() => loadZoneEditor()).catch(() => {});
@@ -4404,28 +4440,71 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       showToast("시연 이벤트 전송 완료");
       await Promise.allSettled([loadEvents(), loadActionEvents(), loadPending()]);
     }
+    let sensorRequestSeq = 0;
+    function mergeSensorDeviceSnapshots(items) {
+      // 필터 조회나 일시 오류 시에도 상단 장비 카드가 사라지지 않도록 장비별 최신 스냅샷을 누적 유지한다.
+      if (!state.sensorDeviceSnapshots || typeof state.sensorDeviceSnapshots !== "object") {
+        state.sensorDeviceSnapshots = {};
+      }
+      (items || []).forEach((item) => {
+        const devKey = String(item?.device_id || item?.dev_eui || "").trim();
+        if (!devKey) return;
+        const prev = state.sensorDeviceSnapshots[devKey];
+        const prevTs = Number(prev?.timestamp || 0);
+        const curTs = Number(item?.timestamp || 0);
+        if (!prev || curTs >= prevTs) {
+          state.sensorDeviceSnapshots[devKey] = item;
+        }
+      });
+    }
+    async function loadOverviewSensors() {
+      try {
+        const body = await request("/api/v1/sensor-readings?limit=60");
+        const items = body.items || [];
+        state.sensorOverviewItems = items;
+        state.sensorOverviewTotal = body.total ?? items.length;
+        mergeSensorDeviceSnapshots(items);
+        $("stat-sensors").textContent = String(state.sensorOverviewTotal);
+        renderSensorOverview(items, state.sensorOverviewTotal);
+      } catch (error) {
+        if (error?.status === 401 || error?.status === 403) return;
+        if (!state.sensorOverviewItems?.length) {
+          $("overview-sensor-scope").textContent = "센서 조회 실패";
+          $("overview-sensor-devices").innerHTML = '<div class="sensor-chart-empty">센서 데이터를 불러오지 못했습니다.</div>';
+          $("overview-sensor-chart").innerHTML = '<div class="sensor-chart-empty">센서 API 연결 상태를 확인하세요.</div>';
+        }
+      }
+    }
     async function loadSensorReadings() {
+      const seq = ++sensorRequestSeq;
       const params = {
         limit: $("sensor-limit").value,
-        device_id: $("sensor-device").value.trim(),
-        table: $("sensor-table").value.trim(),
+        device_id: ($("sensor-device").value || "").trim(),
+        table: ($("sensor-table").value || "").trim(),
       };
       try {
         const body = await request("/api/v1/sensor-readings" + query(params));
+        // 5초 주기 자동 갱신 응답이 방금 클릭한 필터 응답을 덮어쓰지 않도록 순번을 대조한다.
+        if (seq !== sensorRequestSeq) return;
         state.sensorReadings = body.items || [];
         state.sensorTotal = body.total ?? state.sensorReadings.length;
+        mergeSensorDeviceSnapshots(state.sensorReadings);
+        if (!params.device_id && !params.table) {
+          state.sensorOverviewItems = state.sensorReadings;
+          state.sensorOverviewTotal = state.sensorTotal;
+          renderSensorOverview(state.sensorOverviewItems, state.sensorOverviewTotal);
+        }
         $("stat-sensors").textContent = String(state.sensorTotal);
         renderSensorWorkspace(state.sensorReadings, state.sensorTotal);
         if (!ARCHIVE_ONLY || document.body.dataset.edgeGateway === "enabled") updateOpsSummary();
       } catch (error) {
+        if (seq !== sensorRequestSeq) return;
         if (error?.status === 401 || error?.status === 403) {
           showToast(error.message);
           return;
         }
         state.sensorReadings = [];
         state.sensorTotal = 0;
-        $("sensor-device-cards").innerHTML = "";
-        $("sensor-kpi-strip").innerHTML = "";
         $("sensor-rows").innerHTML = `<tr><td colspan="5">${emptyState("센서 로그 조회 실패", "미니PC 센서 API 연결 상태를 확인하세요.", "bad")}</td></tr>`;
         $("stat-sensors").textContent = "-";
         if (!ARCHIVE_ONLY || document.body.dataset.edgeGateway === "enabled") updateOpsSummary();
@@ -4602,33 +4681,167 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       if (tilt >= 30) return badge("경고 · 기울기", "warn");
       return badge("정상", "good");
     }
+    const SENSOR_SERIES_COLORS = ["#2759ac", "#0d9488", "#d97706", "#7c3aed", "#dc2626"];
+    const SENSOR_CHART_METRICS = {
+      temperature_c: { label: "온도", unit: "°C", keys: ["temperature_c", "temperature", "temp"], warn: 50, decimals: 1 },
+      tilt_deg: { label: "기울기", unit: "°", keys: ["tilt_deg"], warn: 30, decimals: 1 },
+      co_ppm: { label: "CO", unit: "ppm", keys: ["co_ppm", "co"], warn: 30, decimals: 1 },
+      o2_pct: { label: "O₂", unit: "%", keys: ["o2_pct", "o2"], warn: 19.5, decimals: 1 },
+    };
+    function sensorChartValue(item, metricKey) {
+      const data = item?.data && typeof item.data === "object" ? item.data : {};
+      if (metricKey === "tilt_deg") {
+        const direct = sensorNum(data, ["tilt_deg"]);
+        if (direct !== null) return direct;
+        const ax = sensorNum(data, ["angle_x_deg", "angle_x"]);
+        const ay = sensorNum(data, ["angle_y_deg", "angle_y"]);
+        return (ax !== null || ay !== null) ? Math.max(Math.abs(ax || 0), Math.abs(ay || 0)) : null;
+      }
+      const meta = SENSOR_CHART_METRICS[metricKey] || SENSOR_CHART_METRICS.temperature_c;
+      return sensorNum(data, meta.keys);
+    }
+    function renderSensorOverview(items, totalCount) {
+      const rows = items || [];
+      mergeSensorDeviceSnapshots(rows);
+      const snapshots = new Map(Object.entries(state.sensorDeviceSnapshots || {}));
+      const latestAt = rows[0] ? fmtSensorClock(rows[0].received_at || rows[0].timestamp) : null;
+      const alertCount = rows.filter((r) => r?.status === "alert").length;
+      const fmtInt = (n) => Number(n || 0).toLocaleString("ko-KR");
+      $("overview-sensor-scope").textContent = latestAt
+        ? `누적 ${fmtInt(totalCount ?? rows.length)}건 · 최근 수신 ${latestAt.time}`
+        : "수신 기록 없음";
+      $("overview-sensor-summary").textContent = snapshots.size
+        ? `활성 ${snapshots.size}대${alertCount > 0 ? ` · 주의·위험 ${alertCount}건` : " · 전체 정상"}`
+        : "활성 장비 없음";
+
+      $("overview-sensor-devices").innerHTML = snapshots.size ? Array.from(snapshots.entries()).map(([devKey, item]) => {
+        const tone = sensorRowTone(item);
+        const clock = fmtSensorClock(item.received_at || item.timestamp);
+        const metrics = sensorMetricEntries(item.data || {}).slice(0, 4);
+        const title = item.device_name || devKey;
+        return `
+          <button type="button" class="overview-sensor-item tone-${tone}" data-overview-sensor-pick="${escapeHtml(devKey)}">
+            <div class="overview-sensor-item-head">
+              <span class="overview-sensor-item-title"><strong>${escapeHtml(title)}</strong><small>${escapeHtml(clock.time)}</small></span>
+              ${sensorStatusBadge(item)}
+            </div>
+            <div class="overview-sensor-item-pills">
+              ${metrics.length ? metrics.map((m) => `
+                <span class="overview-sensor-pill ${m.tone}">${escapeHtml(m.label)} <strong>${escapeHtml(m.value)}${m.unit ? escapeHtml(m.unit) : ""}</strong></span>
+              `).join("") : '<span class="overview-sensor-pill muted">세부 확인</span>'}
+            </div>
+          </button>
+        `;
+      }).join("") : '<div class="sensor-chart-empty">수신된 센서 데이터가 없습니다.</div>';
+
+      const metricKey = state.sensorOverviewMetric || "temperature_c";
+      const meta = SENSOR_CHART_METRICS[metricKey] || SENSOR_CHART_METRICS.temperature_c;
+      ["sensor-metric-temp", "sensor-metric-tilt", "sensor-metric-co", "sensor-metric-o2"].forEach((id) => {
+        const btn = $(id);
+        if (btn) btn.setAttribute("aria-pressed", String(btn.dataset.sensorMetric === metricKey));
+      });
+      $("overview-sensor-chart-sub").textContent = `${meta.label}(${meta.unit}) 최근 수신 추이 · 한국 시각`;
+
+      const chrono = rows.slice(0, 40).sort((a, b) => Number(a?.timestamp || 0) - Number(b?.timestamp || 0));
+      const seriesMap = new Map();
+      const allVals = [];
+      const allTimes = [];
+      chrono.forEach((item, idx) => {
+        const val = sensorChartValue(item, metricKey);
+        if (val === null) return;
+        const devKey = String(item.device_id || item.dev_eui || "unknown");
+        const name = item.device_name || devKey;
+        const ts = Number(item.timestamp || idx);
+        if (!seriesMap.has(devKey)) seriesMap.set(devKey, { name, points: [] });
+        seriesMap.get(devKey).points.push({ ts, val, clock: fmtSensorClock(item.received_at || item.timestamp).time });
+        allVals.push(val);
+        allTimes.push(ts);
+      });
+
+      if (!allVals.length) {
+        $("overview-sensor-chart").innerHTML = `<div class="sensor-chart-empty">최근 수신 기록에 유효한 ${escapeHtml(meta.label)} 측정값이 없습니다. (센서 미연결 또는 대기 중)</div>`;
+        $("overview-sensor-legend").innerHTML = "";
+        return;
+      }
+
+      const rawMin = Math.min(...allVals);
+      const rawMax = Math.max(...allVals);
+      const pad = Math.max((rawMax - rawMin) * 0.25, meta.unit === "°C" ? 1.0 : meta.unit === "°" ? 1.0 : 1.0);
+      const yMin = Math.max(0, rawMin - pad);
+      const yMax = rawMax + pad;
+      const ySpan = Math.max(yMax - yMin, 0.1);
+      const tMin = Math.min(...allTimes);
+      const tMax = Math.max(...allTimes);
+      const tSpan = Math.max(tMax - tMin, 1);
+
+      const W = 560, H = 172, L = 46, R = 14, T = 14, B = 24;
+      const plotW = W - L - R;
+      const plotH = H - T - B;
+      const xOf = (ts, i, n) => tMax === tMin ? (L + (n <= 1 ? plotW / 2 : (plotW * i) / (n - 1))) : (L + ((ts - tMin) / tSpan) * plotW);
+      const yOf = (v) => T + plotH - ((v - yMin) / ySpan) * plotH;
+
+      const gridLines = [0, 0.5, 1].map((ratio) => {
+        const val = yMin + ySpan * (1 - ratio);
+        const y = T + plotH * ratio;
+        return `<line class="sensor-grid-line" x1="${L}" y1="${y.toFixed(1)}" x2="${W - R}" y2="${y.toFixed(1)}"/><text x="${L - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end">${escapeHtml(val.toFixed(meta.decimals))}</text>`;
+      }).join("");
+
+      let thresholdLine = "";
+      if (meta.warn >= yMin && meta.warn <= yMax) {
+        const ty = yOf(meta.warn);
+        thresholdLine = `<line class="sensor-threshold-line" x1="${L}" y1="${ty.toFixed(1)}" x2="${W - R}" y2="${ty.toFixed(1)}"/><text x="${W - R}" y="${(ty - 4).toFixed(1)}" text-anchor="end" style="fill:#b45309;font-weight:700">경고 ${escapeHtml(meta.warn)}${escapeHtml(meta.unit)}</text>`;
+      }
+
+      const entries = Array.from(seriesMap.entries());
+      const seriesSvg = entries.map(([, s], idx) => {
+        const color = SENSOR_SERIES_COLORS[idx % SENSOR_SERIES_COLORS.length];
+        const coords = s.points.map((p, i) => [xOf(p.ts, i, s.points.length), yOf(p.val), p]);
+        const poly = coords.length > 1
+          ? `<polyline class="sensor-series-line" stroke="${color}" points="${coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ")}"/>`
+          : "";
+        const dots = coords.map(([x, y, p]) => `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3" fill="#fff" stroke="${color}" stroke-width="2"><title>${escapeHtml(s.name)} ${escapeHtml(p.clock)}: ${escapeHtml(p.val.toFixed(meta.decimals))}${escapeHtml(meta.unit)}</title></circle>`).join("");
+        return poly + dots;
+      }).join("");
+
+      const firstClock = fmtSensorClock(chrono[0]?.received_at || chrono[0]?.timestamp).time.slice(0, 5);
+      const midItem = chrono[Math.floor(chrono.length / 2)];
+      const midClock = fmtSensorClock(midItem?.received_at || midItem?.timestamp).time.slice(0, 5);
+      const lastClock = fmtSensorClock(chrono[chrono.length - 1]?.received_at || chrono[chrono.length - 1]?.timestamp).time.slice(0, 5);
+      const xLabels = `
+        <text x="${L}" y="${H - 4}" text-anchor="start">${escapeHtml(firstClock)}</text>
+        <text x="${(L + plotW / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle">${escapeHtml(midClock)}</text>
+        <text x="${W - R}" y="${H - 4}" text-anchor="end">${escapeHtml(lastClock)}</text>
+      `;
+
+      $("overview-sensor-chart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${escapeHtml(meta.label)} 추이 차트">${gridLines}${thresholdLine}${seriesSvg}${xLabels}</svg>`;
+      const latestVal = allVals[allVals.length - 1];
+      $("overview-sensor-legend").innerHTML = `
+        <div class="sensor-chart-legend">${entries.map(([, s], idx) => `
+          <span class="sensor-chart-legend-item"><i class="sensor-chart-legend-dot" style="background:${SENSOR_SERIES_COLORS[idx % SENSOR_SERIES_COLORS.length]}"></i>${escapeHtml(s.name)}</span>
+        `).join("")}</div>
+        <span>최신 <strong>${escapeHtml(latestVal.toFixed(meta.decimals))}${escapeHtml(meta.unit)}</strong> · 범위 ${escapeHtml(rawMin.toFixed(meta.decimals))}~${escapeHtml(rawMax.toFixed(meta.decimals))}${escapeHtml(meta.unit)}</span>
+      `;
+    }
     function renderSensorWorkspace(items, totalCount) {
       const rows = items || [];
       const activeFilter = ($("sensor-device").value || "").trim().toLowerCase();
-      const activeTableFilter = ($("sensor-table").value || "").trim();
       const statusFilter = $("sensor-status-filter").value || "";
-      // 장비 필터로 일부 장치만 조회해도 상단 전체 장비 요약 카드가 사라지지 않도록 최신 스냅샷을 유지한다.
-      if (!state.sensorDeviceSnapshots || typeof state.sensorDeviceSnapshots !== "object") {
-        state.sensorDeviceSnapshots = {};
-      }
-      const latestInBatch = new Map();
+      mergeSensorDeviceSnapshots(rows);
       let alertCount = 0;
       let unparsedCount = 0;
       rows.forEach((item) => {
         if (item?.status === "alert") alertCount += 1;
         else if (item?.status === "unparsed") unparsedCount += 1;
-        const devKey = String(item.device_id || item.dev_eui || "unknown");
-        if (!latestInBatch.has(devKey)) latestInBatch.set(devKey, item);
       });
-      if (!activeFilter && !activeTableFilter) {
-        state.sensorDeviceSnapshots = {};
-      }
-      latestInBatch.forEach((item, devKey) => {
-        state.sensorDeviceSnapshots[devKey] = item;
-      });
-      const latestByDevice = new Map(Object.entries(state.sensorDeviceSnapshots));
+      const latestByDevice = new Map(Object.entries(state.sensorDeviceSnapshots || {}));
 
       const filtered = rows.filter((item) => {
+        if (activeFilter) {
+          const devId = String(item?.device_id || "").toLowerCase();
+          const devEui = String(item?.dev_eui || "").toLowerCase();
+          const devName = String(item?.device_name || "").toLowerCase();
+          if (devId !== activeFilter && devEui !== activeFilter && devName !== activeFilter) return false;
+        }
         if (statusFilter === "alert") return item?.status === "alert";
         if (statusFilter === "normal") return item?.status !== "alert" && item?.status !== "unparsed";
         if (statusFilter === "unparsed") return item?.status === "unparsed";
@@ -5577,11 +5790,31 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       $("sensor-device-cards").addEventListener("click", (event) => {
         const card = event.target?.closest ? event.target.closest("[data-sensor-pick]") : null;
         if (!card) return;
+        event.preventDefault();
+        event.stopPropagation();
         const picked = card.dataset.sensorPick || "";
-        const current = $("sensor-device").value.trim();
-        $("sensor-device").value = current.toLowerCase() === picked.toLowerCase() ? "" : picked;
-        renderSensorWorkspace(state.sensorReadings, state.sensorTotal);
+        const current = ($("sensor-device").value || "").trim();
+        const nextVal = current.toLowerCase() === picked.toLowerCase() ? "" : picked;
+        $("sensor-device").value = nextVal;
+        const immediateRows = nextVal
+          ? (state.sensorOverviewItems?.length ? state.sensorOverviewItems : state.sensorReadings)
+          : (state.sensorOverviewItems?.length ? state.sensorOverviewItems : state.sensorReadings);
+        renderSensorWorkspace(immediateRows, nextVal ? state.sensorTotal : (state.sensorOverviewTotal ?? state.sensorTotal));
         if (apiKey()) loadSensorReadings();
+      });
+      $("overview-sensor-metric-tabs").addEventListener("click", (event) => {
+        const btn = event.target?.closest ? event.target.closest("[data-sensor-metric]") : null;
+        if (!btn) return;
+        state.sensorOverviewMetric = btn.dataset.sensorMetric || "temperature_c";
+        renderSensorOverview(state.sensorOverviewItems || state.sensorReadings || [], state.sensorOverviewTotal ?? state.sensorTotal);
+      });
+      $("overview-sensor-devices").addEventListener("click", (event) => {
+        const item = event.target?.closest ? event.target.closest("[data-overview-sensor-pick]") : null;
+        if (!item) return;
+        const picked = item.dataset.overviewSensorPick || "";
+        $("sensor-device").value = picked;
+        switchTab("sensors");
+        renderSensorWorkspace(state.sensorOverviewItems || state.sensorReadings || [], state.sensorOverviewTotal ?? state.sensorTotal);
       });
     }
 
@@ -5663,6 +5896,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
       bindEvents: bindOperationalConsoleEvents,
       refreshOverview: refreshEdgeOverview,
       loadSensorReadings,
+      loadOverviewSensors,
       loadCameras,
       loadZoneEditor,
       renderCameraInflows,

@@ -562,3 +562,68 @@ button.sensor-device-card.tone-unparsed { border-left-color: #64748b; }
 @media(max-width: 1020px) {
   .sensor-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* 개요 탭 센서 환경 현황(장비별 요약 + 측정값 추이 SVG 차트) */
+.sensor-overview-actions { display: inline-flex; align-items: center; gap: 10px; }
+button.sensor-overview-link {
+  min-height: 28px; padding: 0 10px; font-size: 12px; font-weight: 650;
+  background: #fff; color: var(--accent); border: 1px solid var(--line); border-radius: 6px;
+}
+button.sensor-overview-link:hover { background: #eff5ff; border-color: var(--accent); color: var(--accent); }
+.sensor-overview-charts .panel { display: grid; gap: 12px; align-content: start; }
+.sensor-chart-head { flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.sensor-chart-head > div:first-child { display: grid; gap: 2px; }
+.overview-sensor-devices { display: grid; gap: 8px; }
+button.overview-sensor-item {
+  display: grid; gap: 7px; padding: 10px 12px; width: 100%; text-align: left; height: auto;
+  background: var(--surface-3); color: var(--text); border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--good); border-radius: 7px; font-weight: 400; cursor: pointer;
+  transition: border-color .14s ease, background .14s ease;
+}
+button.overview-sensor-item:hover { background: #f2f7ff; color: var(--text); border-color: var(--accent); }
+button.overview-sensor-item.tone-warn { border-left-color: var(--warn); }
+button.overview-sensor-item.tone-bad { border-left-color: var(--bad); }
+button.overview-sensor-item.tone-unparsed { border-left-color: #64748b; }
+.overview-sensor-item-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.overview-sensor-item-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.overview-sensor-item-title strong { font-size: 13px; font-weight: 750; color: var(--text); }
+.overview-sensor-item-title small { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.overview-sensor-item-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+.overview-sensor-pill {
+  display: inline-flex; align-items: baseline; gap: 4px; padding: 2px 7px;
+  border-radius: 5px; background: #fff; border: 1px solid var(--line-soft);
+  font-size: 11px; font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap;
+}
+.overview-sensor-pill strong { font-size: 12px; font-weight: 750; color: var(--text); }
+.overview-sensor-pill.muted { border-style: dashed; background: transparent; }
+.overview-sensor-pill.muted strong { font-weight: 600; color: var(--muted); font-size: 11px; }
+.overview-sensor-pill.warn { background: var(--warn-bg); border-color: #ebd2a0; }
+.overview-sensor-pill.warn strong { color: var(--warn); }
+.overview-sensor-pill.bad { background: var(--bad-bg); border-color: #ebb6be; }
+.overview-sensor-pill.bad strong { color: var(--bad); }
+
+.overview-sensor-chart {
+  min-height: 174px; display: grid; align-content: center; color: #56697e; font-size: 13px;
+}
+.overview-sensor-chart svg { display: block; width: 100%; height: auto; max-height: 184px; overflow: visible; }
+.overview-sensor-chart svg text { fill: #56697e; font-size: 11px; font-variant-numeric: tabular-nums; }
+.overview-sensor-chart .sensor-grid-line { stroke: #dce4ee; stroke-dasharray: 3 4; }
+.overview-sensor-chart .sensor-threshold-line { stroke: #d97706; stroke-dasharray: 5 4; stroke-width: 1.3; }
+.overview-sensor-chart .sensor-series-line { fill: none; stroke-width: 2.2; stroke-linejoin: round; stroke-linecap: round; }
+.sensor-chart-footer {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px;
+  padding-top: 4px; border-top: 1px solid var(--line-soft); font-size: 11px; color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.sensor-chart-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sensor-chart-legend-item { display: inline-flex; align-items: center; gap: 5px; font-weight: 650; color: var(--text); }
+.sensor-chart-legend-dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; flex: 0 0 auto; }
+.sensor-chart-empty {
+  padding: 28px 16px; text-align: center; border-radius: 7px;
+  background: var(--surface-3); border: 1px dashed var(--line); color: var(--muted); font-size: 12px;
+}
+@media(max-width: 960px) {
+  .sensor-overview-charts { grid-template-columns: minmax(0, 1fr); }
+}

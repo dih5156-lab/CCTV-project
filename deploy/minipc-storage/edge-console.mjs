@@ -1471,6 +1471,7 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       loadOverviewCameras(),
       loadArchiveSummary({ checkAlerts: true }),
       loadStorageHealth(),
+      hooks.loadOverviewSensors?.(),
       hooks.__refreshLog?.(),
     ]);
   }
@@ -1811,6 +1812,9 @@ export function mountEdgeConsole(doc = document, win = globalThis) {
       alertPollTimer = setInterval(() => {
         if (!activeToken) return;
         loadArchiveSummary({ checkAlerts: true });
+        if (!edgeEnabled && doc.getElementById("tab-overview")?.classList?.contains("active")) {
+          hooks.loadOverviewSensors?.();
+        }
         if (!edgeEnabled && doc.getElementById("tab-sensors")?.classList?.contains("active")) {
           hooks.loadSensorReadings?.();
         }
