@@ -138,7 +138,7 @@ class OwnershipProxyTests(unittest.TestCase):
         before = datetime.now(timezone.utc)
         payload, progress = evidence(before)
         # 전송 응답만 대체해 제어기 선택과 시간 만료 판정은 실제 경로로 검증한다.
-        def read_path_on(backend, path):
+        def read_path_on(backend, path, timeout=5):
             if path == "/v1/nodes":
                 return payload
             if path.endswith("camera_1/progress"):

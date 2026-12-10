@@ -155,15 +155,25 @@ def test_board_swap_and_spare_board_overrides_propagate_through_install_and_topo
     monkeypatch.setattr(install_mod, "OVERLAYS", (judge_rel,))
 
     dest = tmp_path / "installed-pole-a"
-    result = install_mod.install(
-        "jetson-a",
-        source,
-        dest,
-        node_ips=install_mod.parse_node_ips(field_mod.build_node_ips_arg(cfg)),
-        node_machine_ids=install_mod.parse_node_map(field_mod.build_node_machine_ids_arg(cfg)),
-        node_venvs=install_mod.parse_node_map(field_mod.build_node_venvs_arg(cfg)),
-        node_template_dirs=install_mod.parse_node_map(field_mod.build_node_template_dirs_arg(cfg)),
-    )
+    # 선행 테스트(test_acd_handoff_configuration.py 등)가 test-4 기준 auto_pole/topology를 sys.modules에
+    # 캐시해 둔 경우에도 install.py가 설치된 dest/kit 모듈을 새로 적재하도록 격리한다.
+    cached_kit_modules = {k: sys.modules.pop(k, None) for k in ("auto_pole", "topology", "serve", "prepare_runtime", "prepare_auth")}
+    try:
+        result = install_mod.install(
+            "jetson-a",
+            source,
+            dest,
+            node_ips=install_mod.parse_node_ips(field_mod.build_node_ips_arg(cfg)),
+            node_machine_ids=install_mod.parse_node_map(field_mod.build_node_machine_ids_arg(cfg)),
+            node_venvs=install_mod.parse_node_map(field_mod.build_node_venvs_arg(cfg)),
+            node_template_dirs=install_mod.parse_node_map(field_mod.build_node_template_dirs_arg(cfg)),
+        )
+    finally:
+        for mod_name, prev in cached_kit_modules.items():
+            if prev is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev
     assert result["check_returncode"] == 0, result["check_stderr_tail"]
     assert result["check"]["status"] == "POLICY_OK"
 
