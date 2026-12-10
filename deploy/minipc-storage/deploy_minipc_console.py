@@ -59,6 +59,7 @@ SENSOR_FILES = (
     "tlv/parser.py",
     "tlv/transformer_v0.py",
     "tlv/transformer_v1.py",
+    "vendor/paho_mqtt-2.1.0-py3-none-any.whl",
 )
 RELEASE_FILES += DESIGN_FILES + SENSOR_FILES
 

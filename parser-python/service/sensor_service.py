@@ -358,6 +358,9 @@ class SensorService(SensorDataProcessor):
                 angle_y=_get_float(d, "angle_y_deg"),
                 event_code=_get_bool(d, "event_code"),
             ))
+        elif table == "t34959":
+            # 임시 Object ID 34959(가스+6축 MEMS 고정 40바이트)는 통합 sensor_data JSONB와 EdgeX로 전달한다.
+            pass
         else:
             logger.warning(f"Unknown table name: {table}")
             if ingest_id is not None:

@@ -386,3 +386,35 @@ def test_register_detector_adds_custom_sensor_rule():
     assert len(events) == 1
     assert events[0].event_type == "vibration_alert"
     assert events[0].severity == "warning"
+
+
+def test_detector_supports_t34959_unit_keys_and_gas_thresholds():
+    detector = SensorEventDetector()
+
+    # 대각선 합성 기울기(tilt_deg) + 고온(temperature_c) + CO(co_ppm) + 산소결핍(o2_pct) 동시 감지
+    events = detector.detect_events(
+        _reading(
+            temperature_c=72.0,
+            angle_x_deg=35.3,
+            angle_y_deg=35.3,
+            tilt_deg=45.5,
+            co_ppm=35.0,
+            o2_pct=17.8,
+        )
+    )
+    by_type = {ev.event_type: ev.severity for ev in events}
+    assert by_type["tilt_alert"] == "critical"
+    assert by_type["temperature_alert"] == "critical"
+    assert by_type["co_alert"] == "warning"
+    assert by_type["o2_alert"] == "critical"
+
+    # 산소 저하 주의(19.2%) 및 산소 과잉(23.6%), CO STEL(205ppm) 검증
+    warn_o2 = detector.detect_events(_reading(o2_pct=19.2))
+    assert len(warn_o2) == 1 and warn_o2[0].event_type == "o2_alert" and warn_o2[0].severity == "warning"
+
+    high_o2 = detector.detect_events(_reading(o2_pct=23.6))
+    assert len(high_o2) == 1 and high_o2[0].event_type == "o2_alert" and high_o2[0].severity == "critical"
+
+    crit_co = detector.detect_events(_reading(co_ppm=205.0))
+    assert len(crit_co) == 1 and crit_co[0].event_type == "co_alert" and crit_co[0].severity == "critical"
+

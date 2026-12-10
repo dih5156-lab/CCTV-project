@@ -112,6 +112,8 @@ test('현장 단독 모드는 핵심 7개 탭(센서·카메라 구역 포함)�
   }
   context.switchTab('cameras');
   assert.equal(elements.get('tab-cameras').classList.contains('active'), true);
+  context.switchTab('sensors');
+  assert.equal(elements.get('tab-sensors').classList.contains('active'), true);
   context.switchTab('settings');
   assert.equal(elements.get('tab-settings').classList.contains('active'), true);
 });

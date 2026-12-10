@@ -22,6 +22,7 @@ WEB_FPS5 = "four-pole-web-20261209-fps5"
 WEB_FPS6 = "four-pole-web-20261209-fps6"
 WEB_FPS7 = "four-pole-web-20261209-fps7"
 WEB_FPS8 = "four-pole-web-20261209-fps8"
+WEB_FPS9 = "four-pole-web-20261210-fps9"
 DEPLOY = Path(__file__).resolve().parents[1]
 BOOTFIX_SHA = "353343efa813347b2c4545f91d121f42058748e7a0d1abc208d60faf060941c2"
 FPS_PACKAGE = NEW + "-fps1"
@@ -32,6 +33,7 @@ FPS4_SHA = "661602f9467d4951e9ea7552c3456db059f7f7fc4ffc8e83087ea7faba501de2"
 FPS5_SHA = "4b4326e54623e0b6da14dd57905e6e25582d43be0a0930169d5ee40b478e1889"
 FPS6_SHA = "7b4ba06becb8d89648303ea1e51eae1d59c27fff96f1119ae066119e37b3306b"
 FPS7_SHA = "6ab1af8840e23a6958e961f8d81f1e73d1c592bcd2a74a78b7b4fa8325cbd54f"
+FPS8_SHA = "57aed1189f5810c6139bc2f618334344f9e7287a5a8daa8befd0369d33c4a4ba"
 
 
 def sha(path):
@@ -791,6 +793,7 @@ def build_minipc_sensor_bundle(base, output):
                 "tlv/parser.py",
                 "tlv/transformer_v0.py",
                 "tlv/transformer_v1.py",
+                "vendor/paho_mqtt-2.1.0-py3-none-any.whl",
             ),
             release=WEB_FPS7,
         )
@@ -799,7 +802,7 @@ def build_minipc_sensor_bundle(base, output):
         text = _replace_once(text, WEB_FPS6, WEB_FPS7, "README.md:web_release_fps7")
         note = (
             "미니PC 현장 단독 관제에 `센서 수신 로그` 탭과 자체 `/api/v1/sensor-readings`(GET/POST)를 내장하고, "
-            "기존 `parser-python/tlv` 디코더 재활용(JSON·Raw Base64 TLV 모두 수용)과 무의존 MQTT v3.1.1 브리지(`sensor_mqtt_bridge.py`)를 포함했다."
+            "기존 `parser-python/tlv` 디코더 재활용(JSON·Raw Base64 TLV 모두 수용, 미해석 프레임 원문 보존)과 오프라인 `paho-mqtt` wheel 동봉 MQTT 브리지(`sensor_mqtt_bridge.py`)를 포함했다."
         )
         text = _replace_once(
             text,
@@ -1317,6 +1320,147 @@ def build_four_pole_zones_candidate(base, output):
     return sha(output / manifest)
 
 
+def _patch_fps9_overlays(package, hashes):
+    """fps8 검증본 위에 2026-12-10 통합 패치(유동 보드 식별값·헬멧 중복 제거·자동/OFF 복귀·OSD 캐시)를 반영한다."""
+    # 1) kit (유동 machine_id/venv/template_dir + OFF 전환 복귀) 갱신 후 kit/SHA256SUMS 재봉인
+    for kit_file in ("auto_pole.py", "prepare_runtime.py", "serve.py", "topology.py"):
+        shutil.copy2(DEPLOY / "jetson-acd" / kit_file, package / "kit" / kit_file)
+    seal(package / "kit", "SHA256SUMS")
+    # install.py는 worktree 최신본(유동 machine_id/venv/template_dir 지원)을 가져오되 fps8의 zone_detection 오버레이 항목을 유지한다.
+    inst_text = (DEPLOY / "jetson-four-pole-package/install.py").read_text(encoding="utf-8")
+    ds_anchor = '    "application/src/core/deepstream_processor.py",\n'
+    zone_entry = '    "application/src/utils/zone_detection.py",\n'
+    if zone_entry not in inst_text:
+        inst_text = _replace_once(inst_text, ds_anchor, ds_anchor + zone_entry, "install.py:zone_detection_fps9")
+    (package / "install.py").write_text(inst_text, encoding="utf-8")
+
+    # 2) fps8과 바이트 기준이 일치하는 서비스 2종 직접 복사
+    for name in ("src/services/edge_auto_handoff.py", "src/services/edge_node_agent.py"):
+        if name not in hashes:
+            raise ValueError(f"기준 실행 목록 누락: {name}")
+        target = package / "overlay/application" / name
+        shutil.copy2(DEPLOY.parent / name, target)
+        _check_py38_syntax(target.read_text(encoding="utf-8"), name)
+        hashes[name] = sha(target)
+
+    # 3) edge_controller_api.py: 라이브 캐시 TTL 0.5s -> 1.5s
+    ctrl_path = package / "overlay/application/src/services/edge_controller_api.py"
+    ctrl_text = ctrl_path.read_text(encoding="utf-8")
+    ctrl_text = _replace_once(
+        ctrl_text,
+        "    server.live_detections = LiveDetectionCache(owner_ttl_seconds=0.5)\n",
+        "    server.live_detections = LiveDetectionCache(owner_ttl_seconds=1.5)\n",
+        "edge_controller_api.py:owner_ttl_fps9",
+    )
+    _check_py38_syntax(ctrl_text, "src/services/edge_controller_api.py")
+    ctrl_path.write_text(ctrl_text, encoding="utf-8")
+    hashes["src/services/edge_controller_api.py"] = sha(ctrl_path)
+
+    # 4) deepstream_processor.py: _bbox_iou + _record_live_detections + _emit_tensor_events + _emit_helmet_object_events 반영
+    wt_ds = (DEPLOY.parent / "src/core/deepstream_processor.py").read_text(encoding="utf-8")
+    ds_path = package / "overlay/application/src/core/deepstream_processor.py"
+    ds_text = ds_path.read_text(encoding="utf-8")
+
+    wt_rec_start = wt_ds.index("    @staticmethod\n    def _bbox_iou(")
+    wt_rec_end = wt_ds.index("\n    def _update_live_zone_counts(", wt_rec_start)
+    old_rec_start = ds_text.index("    def _record_live_detections(")
+    old_rec_end = ds_text.index("\n    def _update_live_zone_counts(", old_rec_start)
+    ds_text = ds_text[:old_rec_start] + wt_ds[wt_rec_start:wt_rec_end] + ds_text[old_rec_end:]
+
+    wt_emit_start = wt_ds.index("    def _emit_tensor_events(")
+    wt_emit_end = wt_ds.index("\n    def _emit_crop_pose_events(", wt_emit_start)
+    old_emit_start = ds_text.index("    def _emit_tensor_events(")
+    old_emit_end = ds_text.index("\n    def _emit_crop_pose_events(", old_emit_start)
+    ds_text = ds_text[:old_emit_start] + wt_ds[wt_emit_start:wt_emit_end] + ds_text[old_emit_end:]
+
+    _check_py38_syntax(ds_text, "src/core/deepstream_processor.py")
+    ds_path.write_text(ds_text, encoding="utf-8")
+    hashes["src/core/deepstream_processor.py"] = sha(ds_path)
+
+
+def build_fps9_candidate(base, output):
+    """검증된 fps8 기준 위에 2026-12-10 통합본(유동 보드·헬멧 중복 제거·보관함 최적화·자동/OFF 복귀·센서 강화)을 조립한다."""
+    manifest = "SHA256SUMS.txt"
+    parent_name = NEW + "-fps8"
+    package_name = "field-authority-drain-20261210-fps9"
+    old_dest = "four-pole-20261209-fps8"
+    new_dest = "four-pole-20261210-fps9"
+    check_input(base, output, FPS8_SHA)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        scratch = Path(tmp)
+        stage = scratch / "usb"
+        shutil.copytree(base, stage)
+        archive = stage / (parent_name + ".tar.gz")
+        with tarfile.open(archive) as tar:
+            tar.extractall(scratch, filter="data")
+        archive.unlink()
+        package = (scratch / parent_name).rename(scratch / package_name)
+        runtime = package / "RUNTIME_PY_SHA256SUMS"
+        old_hash = sha(runtime)
+        hashes = {
+            name: digest
+            for digest, name in (line.split("  ", 1) for line in runtime.read_text().splitlines())
+        }
+        _patch_fps9_overlays(package, hashes)
+        runtime.write_text("".join(f"{digest}  {name}\n" for name, digest in sorted(hashes.items())))
+        version_file = package / "VERSION.json"
+        version = json.loads(version_file.read_text())
+        version.update(version=package_name, package_name=package_name, base_usb_manifest_sha256=FPS8_SHA)
+        version_file.write_text(json.dumps(version, indent=2) + "\n")
+        seal(package, "PACKAGE_SHA256SUMS")
+        pack(package, stage / (package_name + ".tar.gz"))
+
+        # USB 내 field-setup 도구 최신본 반영 (유동 machine_id/venv/template_dir 지원)
+        for fs_file in ("field_cluster.py", "field_setup.py", "site.env.example"):
+            shutil.copy2(DEPLOY / "field-setup" / fs_file, stage / "field-setup" / fs_file)
+        shutil.copy2(stage / "field-setup/site.env.example", stage / "field-setup/site.env")
+
+        refresh_minipc(
+            stage,
+            scratch,
+            files=(
+                "archive_api.py",
+                "automatic-mode.mjs",
+                "deploy_minipc_console.py",
+                "live-console.mjs",
+                "public-demo.html",
+                "sensor-mqtt.env.example",
+                "sensor_mqtt_bridge.py",
+                "sensor_readings.py",
+                "tlv/parser.py",
+                "vendor/paho_mqtt-2.1.0-py3-none-any.whl",
+            ),
+            release=WEB_FPS9,
+        )
+        for file in ("README.md", "field-setup/site.env", "field-setup/site.env.example", "field-setup/field_setup.py"):
+            path = stage / file
+            text = (
+                path.read_text(encoding="utf-8")
+                .replace(parent_name, package_name)
+                .replace("field-authority-drain-20261209", package_name)
+                .replace(old_dest, new_dest)
+                .replace("four-pole-20261209", new_dest)
+            )
+            if file == "README.md":
+                text = _replace_once(text, WEB_FPS8, WEB_FPS9, "README.md:web_release_fps9")
+                text = text.replace(old_hash, sha(runtime))
+                note = (
+                    "2026-12-10 통합 출고본(`fps9`): 예비 보드 교체·스왑용 유동 식별값(`machine_id`·`venv`·`template_dir`), "
+                    "실시간 헬멧/헤드 중복 탐지 제거, 미니PC 보관함 고속 조회·SQLite 인덱스 고정, 자동 ON/OFF 복귀 보강, "
+                    "라이브 OSD 1.5s 캐시 및 t34959 40B 가스/MEMS 디코더·KOSHA 판정·오프라인 `paho-mqtt` wheel 동봉 다중 계정 브리지를 통합했다."
+                )
+                text = _replace_once(
+                    text,
+                    "## 설치 전 현장점검",
+                    note + "\n\n## 설치 전 현장점검",
+                    "README.md:fps9_note",
+                )
+            path.write_text(text, encoding="utf-8")
+        seal(stage, manifest)
+        stage.rename(output)
+    return sha(output / manifest)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
@@ -1330,9 +1474,12 @@ if __name__ == "__main__":
     variants.add_argument("--fps6-candidate", action="store_true", help="fps5 Jetson 바이트를 유지한 채 미니PC 단독 관제 UI 보정판을 만든다")
     variants.add_argument("--fps7-candidate", action="store_true", help="fps6에서 미니PC 단독 센서 수신·TLV 재활용·MQTT 브리지판을 만든다")
     variants.add_argument("--fps8-candidate", action="store_true", help="fps7에서 4폴 위험구역·인파분석(MiniPC↔etcd↔DeepStream) 종단간 연동판을 만든다")
+    variants.add_argument("--fps9-candidate", action="store_true", help="fps8에서 2026-12-10 통합 출고본(유동 보드·헬멧 중복 제거·보관함 최적화·센서 강화)을 만든다")
     args = parser.parse_args()
     base = args.base.resolve(strict=True)
-    if args.fps8_candidate:
+    if args.fps9_candidate:
+        print(build_fps9_candidate(base, args.output))
+    elif args.fps8_candidate:
         print(build_four_pole_zones_candidate(base, args.output))
     elif args.fps7_candidate:
         print(build_minipc_sensor_bundle(base, args.output))
