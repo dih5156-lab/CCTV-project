@@ -435,6 +435,9 @@ class MiniPCSensorReadingsTest(unittest.TestCase):
                     max_messages=3,
                 )
                 self.assertEqual(delivered, 3)
+                # 클라이언트가 종료돼도 모의 브로커의 마지막 PUBACK 기록은 늦을 수 있다.
+                broker_thread.join(timeout=5)
+                self.assertFalse(broker_thread.is_alive(), "모의 MQTT 브로커가 종료되지 않았습니다")
                 self.assertEqual(received_puback, [7, 8])
 
                 req = urllib.request.Request(api_url, headers={"Authorization": f"Bearer {TEST_TOKEN}"})
