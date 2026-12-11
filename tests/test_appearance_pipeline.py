@@ -263,6 +263,51 @@ def test_log_person_appearance_saves_scaled_deepstream_crop(tmp_path):
     assert saved[6:16, 10:30].mean() > 200
 
 
+def test_log_person_appearance_reuses_one_crop_per_track(tmp_path):
+    crop_dir = tmp_path / "crops"
+    pipeline = AppearancePipeline(AppearanceAnalyzer(), crop_dir, save_crops=True)
+    frame = np.zeros((50, 50, 3), dtype=np.uint8)
+    person = DetectionEvent(
+        event_type=EventType.PERSON,
+        x=5,
+        y=5,
+        width=20,
+        height=30,
+        confidence=0.95,
+        timestamp=1000.0,
+        object_id=9,
+        class_name="person",
+    )
+    inserted_payloads = []
+    pipeline._appearance_log = SimpleNamespace(
+        insert=lambda **payload: inserted_payloads.append(payload)
+    )
+    attrs = {"upper_color": "black", "lower_color": "blue"}
+
+    pipeline.log_person_appearance(
+        frame,
+        person,
+        1111.0,
+        "cam01",
+        [],
+        {},
+        precomputed_attrs=attrs,
+    )
+    pipeline.log_person_appearance(
+        frame,
+        person,
+        1115.0,
+        "cam01",
+        [],
+        {},
+        precomputed_attrs=attrs,
+    )
+
+    assert len(inserted_payloads) == 2
+    assert inserted_payloads[0]["crop_path"] == inserted_payloads[1]["crop_path"]
+    assert len(list(crop_dir.glob("*.jpg"))) == 1
+
+
 def test_extract_person_attributes_scales_deepstream_bbox_to_preview_frame(tmp_path):
     pipeline = AppearancePipeline(AppearanceAnalyzer(), tmp_path / "crops")
     frame = np.zeros((50, 50, 3), dtype=np.uint8)
@@ -383,6 +428,42 @@ def test_smooth_track_attributes_does_not_restore_not_visible_color(tmp_path):
     assert hidden["attribute_metadata"]["color_observations"]["lower_color"] == 0
 
 
+def test_smooth_track_attributes_accepts_high_confidence_chromatic_lower_model(tmp_path):
+    pipeline = AppearancePipeline(
+        AppearanceAnalyzer(),
+        tmp_path / "crops",
+        color_smoothing_window=5,
+        color_min_samples=2,
+    )
+    person = DetectionEvent(
+        event_type=EventType.PERSON,
+        x=0,
+        y=0,
+        width=40,
+        height=80,
+        confidence=0.9,
+        timestamp=1000.0,
+        object_id=8,
+        class_name="person",
+    )
+    black = {"lower_color": "black", "attribute_metadata": {"color_sources": {"lower_color": "lab"}}}
+    pipeline._smooth_track_attributes("cam01", person, black)
+    pipeline._smooth_track_attributes("cam01", person, black)
+
+    blue = {
+        "lower_color": "blue",
+        "attribute_metadata": {
+            "color_sources": {"lower_color": "color_yolov8n"},
+            "color_candidates": {
+                "lower_color": {"model_color": "blue", "model_confidence": 0.999}
+            },
+        },
+    }
+    result = pipeline._smooth_track_attributes("cam01", person, blue)
+
+    assert result["lower_color"] == "blue"
+
+
 def test_smooth_track_attributes_requires_stable_gender_samples(tmp_path):
     pipeline = AppearancePipeline(
         AppearanceAnalyzer(),
@@ -499,3 +580,43 @@ def test_build_log_parts_uses_attribute_gender_when_face_meta_missing():
 
     assert "성별=male" in parts
     assert "나이=adult" in parts
+
+
+def test_camera_reset_clears_only_its_smoothing_crops_and_cooldowns(tmp_path):
+    pipeline = AppearancePipeline(AppearanceAnalyzer(), tmp_path)
+    for camera in ("cam", "cam:other"):
+        pipeline._attribute_history[f"{camera}:7"] = {"color": "old"}
+        pipeline._representative_crop_paths[f"{camera}:7"] = "historical.jpg"
+        pipeline._appearance_cooldown[(camera, 7, "log")] = 1.
+        pipeline._appearance_cooldown[(camera, 7, "condition")] = 1.
+    pipeline.clear_camera("cam")
+    assert pipeline._attribute_history == {"cam:other:7": {"color": "old"}}
+    assert pipeline._representative_crop_paths == {"cam:other:7": "historical.jpg"}
+    assert set(pipeline._appearance_cooldown) == {
+        ("cam:other", 7, "log"), ("cam:other", 7, "condition")}
+
+
+def test_same_track_id_in_two_cameras_does_not_share_appearance_cooldown(tmp_path):
+    from unittest.mock import Mock
+    pipeline = AppearancePipeline(AppearanceAnalyzer(), tmp_path)
+    pipeline._appearance_log = SimpleNamespace(insert=Mock())
+    person = DetectionEvent(EventType.PERSON, 1, 2, 10, 20, .9, 1000., object_id=7)
+    frame = np.zeros((80, 80, 3), dtype=np.uint8)
+    attrs = {"upper_color": "black", "lower_color": "blue"}
+    for camera in ("cam1", "cam2", "cam1"):
+        pipeline.log_person_appearance(frame, person, 1000., camera, [], {}, precomputed_attrs=attrs)
+    assert pipeline._appearance_log.insert.call_count == 2
+
+
+def test_matching_cooldown_is_separate_for_camera_and_log_record(tmp_path):
+    from unittest.mock import Mock
+    pipeline = AppearancePipeline(AppearanceAnalyzer(), tmp_path)
+    attrs = {"upper_color": "black", "lower_color": "blue"}
+    pipeline._find_matches_from_attributes = Mock(return_value=[{
+        "condition_id": "log", "condition_name": "black", "score": .9, "attributes": attrs}])
+    frame = np.zeros((80, 80, 3), dtype=np.uint8)
+    person = DetectionEvent(EventType.PERSON, 1, 2, 10, 20, .9, 1000., object_id=7)
+    pipeline._appearance_cooldown[("cam1", 7, "log")] = 10**12
+    results = [pipeline.run_matching(frame, [person], camera_id=camera,
+        precomputed_attributes={7: attrs}) for camera in ["cam1", "cam2", "cam1"]]
+    assert [len(events) for events in results] == [1, 1, 0]

@@ -1,6 +1,7 @@
 """
 test_action_bridge.py — _SiteRegistry / _AlarmCoordinator / SiteConfig / ActionBridge 단위 테스트
 """
+import json
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -14,6 +15,10 @@ from src.services.action_bridge import (
     SiteConfig,
     _AlarmCoordinator,
     _SiteRegistry,
+)
+from src.services.device_command_transport import (
+    DeviceCommandMode,
+    DirectDeviceCommandTransport,
 )
 
 # ---------------------------------------------------------------------------
@@ -221,7 +226,7 @@ class TestSiteRegistry:
         by_id = {p["event_id"]: p for p in pending}
         assert by_id["e1"]["priority"] == 30
         assert by_id["e1"]["risk_level"] == "low"
-        assert by_id["e2"]["priority"] == 2
+        assert by_id["e2"]["priority"] == 10
         assert by_id["e2"]["risk_level"] == "warning"
 
     def test_pending_thread_safe(self):
@@ -317,6 +322,26 @@ class TestAlarmCoordinator:
         coord.try_acquire_slot("cam1", "helmet")
         assert coord.try_acquire_slot("cam1", "helmet", force=True) is True
 
+    def test_higher_priority_event_preempts_existing_output(self):
+        coord = self._coord(cooldown=60)
+        assert coord.try_acquire_slot("cam1", "head", priority=2) is True
+        assert coord.try_acquire_slot("cam1", "fall_detected", priority=0) is True
+
+    def test_lower_priority_event_is_suppressed_after_fall(self):
+        coord = self._coord(cooldown=60)
+        assert coord.try_acquire_slot("cam1", "fall_detected", priority=0) is True
+        assert coord.try_acquire_slot("cam1", "head", priority=2) is False
+
+    def test_same_priority_different_objects_are_not_dropped(self):
+        coord = self._coord(cooldown=60)
+        assert coord.try_acquire_slot("cam1", "head", priority=2, object_id=101) is True
+        assert coord.try_acquire_slot("cam1", "head", priority=2, object_id=202) is True
+
+    def test_same_object_duplicate_remains_suppressed(self):
+        coord = self._coord(cooldown=60)
+        assert coord.try_acquire_slot("cam1", "head", priority=2, object_id=101) is True
+        assert coord.try_acquire_slot("cam1", "head", priority=2, object_id=101) is False
+
     def test_public_demo_metadata_marks_demo_event(self):
         coord = self._coord()
         assert coord.is_demo_event({"metadata": {"source": "public-demo-ui", "demo": True}}) is True
@@ -395,9 +420,15 @@ class TestActionBridgeStatusPublishing:
         # ActionBridge 초기화 시 생성된 executor가 실제 의존성을 잡고 있으므로
         # 테스트 목 객체로 재바인딩해 장치/DB 실경로를 타지 않게 한다.
         bridge._executor._repo = bridge._repo
+        bridge._executor._command_result_collector._repository = bridge._repo
         bridge._executor._forwarder = bridge._forwarder
         bridge._executor._speaker = bridge._speaker
         bridge._executor._signboard = bridge._signboard
+        bridge._executor._device_transport = DirectDeviceCommandTransport(
+            speaker=bridge._speaker,
+            signboard=bridge._signboard,
+            siren=bridge._siren,
+        )
         bridge._executor._siren = bridge._siren
         bridge._executor._resolve_devices = bridge._resolve_devices
         bridge._executor._alarm = bridge._alarm
@@ -407,10 +438,57 @@ class TestActionBridgeStatusPublishing:
         bridge = self._make_bridge()
         bridge.set_mode(ControlMode.MANUAL)
 
-        bridge._handle_event({"camera_id": "cam1", "type": "fall_detected"}, topic="t")
+        bridge._handle_event(
+            {
+                "camera_id": "cam1",
+                "type": "fall_detected",
+                "event_id": "fall-status-1",
+                "request_id": "fall-request-1",
+            },
+            topic="t",
+        )
 
         published = bridge._mqtt_client.publish.call_args_list
-        assert any("cctv/status/action/events/pending" in call.args[0] for call in published)
+        status_call = next(
+            call
+            for call in published
+            if "cctv/status/action/events/pending" in call.args[0]
+        )
+        status_payload = json.loads(status_call.args[1])
+        assert status_payload["event_id"]
+        assert status_payload["request_id"] == "fall-request-1"
+
+    def test_filtered_event_publishes_trace_ids(self):
+        bridge = self._make_bridge()
+        bridge.add_site(
+            SiteConfig(
+                site_id="site1",
+                site_name="현장1",
+                camera_ids=["cam1"],
+                confidence_threshold=0.9,
+            )
+        )
+
+        bridge._handle_event(
+            {
+                "camera_id": "cam1",
+                "type": "fall_detected",
+                "confidence": 0.5,
+                "event_id": "fall-filtered-1",
+                "request_id": "fall-request-2",
+            },
+            topic="t",
+        )
+
+        published = bridge._mqtt_client.publish.call_args_list
+        status_call = next(
+            call
+            for call in published
+            if "cctv/status/action/events/filtered" in call.args[0]
+        )
+        status_payload = json.loads(status_call.args[1])
+        assert status_payload["event_id"] == "fall-filtered-1"
+        assert status_payload["request_id"] == "fall-request-2"
 
     def test_site_confidence_threshold_filters_low_confidence_event(self):
         bridge = self._make_bridge()
@@ -578,6 +656,98 @@ class TestActionBridgeStatusPublishing:
         )
         assert bridge._signboard.display.call_count == 1
         assert bridge._signboard.display.call_args.kwargs["text"] == "기울기 이상 감지"
+
+    def test_one_device_failure_does_not_stop_other_device(self):
+        """한 장치가 실패해도 같은 이벤트의 다른 장치 명령은 계속 실행한다."""
+        bridge = self._make_bridge()
+        bridge._resolve_devices.return_value = [
+            AlarmDevice.SPEAKER,
+            AlarmDevice.SIGNBOARD,
+        ]
+        bridge._executor._speaker = bridge._speaker
+        bridge._executor._signboard = bridge._signboard
+        bridge._speaker.play.side_effect = RuntimeError("speaker unavailable")
+        bridge._signboard.display.return_value = True
+
+        bridge._execute_action(
+            "cctv/ai/events/camera_1/fall_detected",
+            {
+                "camera_id": "camera_1",
+                "event_id": "fall-isolation-1",
+                "type": "fall_detected",
+                "severity": "critical",
+            },
+        )
+
+        bridge._speaker.play.assert_called_once()
+        bridge._signboard.display.assert_called_once()
+        records = bridge._repo.record_command.call_args_list
+        statuses = {call.args[0]: call.args[2] for call in records}
+        assert statuses["fall-isolation-1:speaker"] == "failed"
+        assert statuses["fall-isolation-1:signboard"] == "acknowledged"
+
+    def test_edgex_mode_does_not_call_direct_device(self):
+        bridge = self._make_bridge()
+        bridge._executor._device_command_mode = DeviceCommandMode.EDGEX
+        bridge._executor._publish_edgex_command = MagicMock(return_value=True)
+        bridge._executor._resolve_edgex_device_ids = lambda device, camera_id: [
+            "speaker-1"
+        ]
+
+        bridge._execute_action(
+            "cctv/ai/events/camera_1/fall_detected",
+            {
+                "camera_id": "camera_1",
+                "type": "fall_detected",
+                "severity": "critical",
+            },
+        )
+
+        bridge._speaker.play.assert_not_called()
+        bridge._executor._publish_edgex_command.assert_called_once()
+
+    def test_edgex_allowed_devices_can_limit_runtime_to_signboard(self):
+        bridge = self._make_bridge()
+        bridge._edgex_command_mode = DeviceCommandMode.EDGEX
+        bridge._executor._device_command_mode = DeviceCommandMode.EDGEX
+        bridge._edgex_allowed_devices = {AlarmDevice.SIGNBOARD}
+        bridge._resolve_devices = ActionBridge._resolve_devices.__get__(bridge)
+        bridge._sites.resolve_alarm_devices = MagicMock(
+            return_value=[AlarmDevice.SPEAKER, AlarmDevice.SIGNBOARD]
+        )
+        bridge._device_is_available = MagicMock(return_value=True)
+
+        assert bridge._resolve_devices("camera_1") == [AlarmDevice.SIGNBOARD]
+
+    def test_shadow_mode_records_direct_and_edgex_publish_comparison(self):
+        bridge = self._make_bridge()
+        bridge._executor._device_command_mode = DeviceCommandMode.SHADOW
+        bridge._executor._publish_edgex_command = MagicMock(return_value=True)
+        bridge._executor._resolve_edgex_device_ids = lambda device, camera_id: [
+            "speaker-1"
+        ]
+
+        bridge._execute_action(
+            "cctv/ai/events/camera_1/fall_detected",
+            {
+                "camera_id": "camera_1",
+                "event_id": "event-1",
+                "type": "fall_detected",
+                "severity": "critical",
+            },
+        )
+
+        command_records = [
+            call.args for call in bridge._repo.record_command.call_args_list
+            if call.args[0] == "event-1:speaker"
+        ]
+        comparison_payload = command_records[-1][3]["shadow_comparison"]
+        assert comparison_payload == {
+            "mode": "shadow",
+            "direct_status": "acknowledged",
+            "edgex_publish_status": "accepted",
+            "comparison": "awaiting_device_result",
+        }
 
     def test_fall_detail_metadata_does_not_change_output_message(self):
         bridge = self._make_bridge()

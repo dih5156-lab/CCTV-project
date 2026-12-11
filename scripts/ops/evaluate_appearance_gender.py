@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate PP-Human gender threshold behavior on saved appearance crops."""
+"""저장된 외관 crop에서 PP-Human 성별 임계값 동작을 평가한다."""
 
 from __future__ import annotations
 
@@ -83,7 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--model-path",
         default=os.environ.get(
             "APPEARANCE_MODEL_PATH",
-            "models/pphuman_attribute_src/PP-LCNet_x1_0_pedestrian_attribute_infer",
+            "models/appearance/pphuman_attribute_src/PP-LCNet_x1_0_pedestrian_attribute_infer",
         ),
         help="PP-Human attribute model path.",
     )

@@ -1,31 +1,12 @@
-"""deepstream_processor.py — NVIDIA DeepStream 기반 프로세서 (Jetson 전용).
+"""Jetson의 DeepStream 입력·추론·이벤트 전달을 조정한다.
 
-[실행 환경 요구사항]
-  - NVIDIA Jetson (또는 Linux + dGPU) 에서만 동작
-  - DeepStream SDK 6.x / 7.x + Python bindings (pyds)
-  - GStreamer 1.0 + gst-python (gi.repository.Gst)
+실행에는 DeepStream SDK, pyds, GStreamer의 파이썬 바인딩이 필요하다.
+SDK가 없는 환경에서도 모듈은 가져올 수 있지만 프로세서 생성은 제한한다.
 
-[Windows / CPU 전용 환경]
-  import 는 성공하지만 인스턴스 생성 시 RuntimeError 를 발생시킵니다.
-  테스트는 @pytest.mark.skipif(not DEEPSTREAM_AVAILABLE, ...) 로 건너뜁니다.
-
-[파이프라인 구조]
-  nvurisrcbin  →  nvstreammux  →  nvinfer (TensorRT)
-               →  nvtracker   →  nvdsosd  →  fakesink
-               probe 콜백에서 bbox 메타데이터 추출 → DetectionEvent 생성
-
-[설정 파일 경로]
-  config/deepstream/config_infer_primary.txt  — nvinfer TensorRT 설정
-  config/deepstream/config_tracker.txt        — nvtracker 설정
-  config/deepstream/config_streammux.txt      — nvstreammux 설정
-  config/deepstream/labels.txt                — 클래스 레이블
-
-[구현 순서]
-  1. _build_pipeline()          : GStreamer 파이프라인 엘리먼트 생성·연결
-  2. _on_bus_message()          : EOS / Error 이벤트 처리
-  3. _on_pad_probe()            : nvinfer 출력 패드 → DetectionEvent 변환
-  4. _publish_loop()            : event_queue → MQTT 발행 스레드
-  5. enqueue_camera_retry()     : GStreamer 버스 에러 핸들러 기반 자동 재연결
+추론·추적·미리보기 구성은 설정에 따라 달라지므로 실제 연결은
+`_build_pipeline()`과 `_deepstream_pipeline_builder`에서 확인한다.
+배치 메타데이터는 공통 이벤트 후처리를 거치며, 발행 스레드는 선택된
+영속 접수 경로 또는 기존 MQTT 경로로 전달한다.
 """
 
 from __future__ import annotations
@@ -37,6 +18,8 @@ import logging
 import os
 import threading
 import time
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event
@@ -51,6 +34,7 @@ from . import _deepstream_env as ds_env
 from ._context_event_store import ContextEventStore
 from ._deepstream_context_worker import DeepStreamContextWorker
 from ._deepstream_event_factory import (
+    detections_to_events,
     emit_tensor_events,
     filter_detections_for_camera,
     filter_events_for_camera,
@@ -73,6 +57,7 @@ from ._deepstream_labels import (
     resolve_pphuman_sgie_backend_name,
 )
 from ._deepstream_model_flags import flags_to_detection_modes, normalize_model_flags
+from ._deepstream_model_metrics import ModelInferenceMetrics
 from ._deepstream_osd import add_osd_overlays as ds_add_osd_overlays
 from ._deepstream_pipeline_builder import (
     add_pipeline_elements,
@@ -87,6 +72,7 @@ from ._deepstream_pipeline_builder import (
     stop_pipeline_runtime,
     validate_pipeline_prerequisites,
 )
+from ._deepstream_primary_metrics import PrimaryFrameMetrics
 from ._deepstream_source_health import (
     build_camera_status_map,
     build_deepstream_stats_fields,
@@ -131,22 +117,27 @@ from ._fall_aux_policy import aux_result_confirms_fall, should_confirm_fall_with
 from ._fall_shadow_review import (
     FallShadowReviewConfig,
     FallShadowReviewRecorder,
-    fall_shadow_event_id,
 )
 from ._h264_poc_fixer import H264PocFixer
-from ._preview_frame_store import PreviewFrameStore, process_preview_sample
+from ._preview_frame_store import (
+    PreviewFrameStore,
+    process_preview_sample,
+    read_frame_identity,
+    read_single_preview_identity,
+)
 from ._synthetic_object_ids import SyntheticObjectIdAssigner, event_iou
 from ._yolo_postprocess import (
     detections_from_yolo_output,
     map_yolo_box_to_frame,
     nms_detections,
+    restore_crop_keypoints,
 )
 from .ai._appearance_analyzer import BAG_CLASSES, AppearanceAnalyzer
 from .ai._appearance_pipeline import AppearancePipeline
 from .ai._attribute_backends import decode_pphuman_scores
 from .ai._fall_detector import FallDetector
 from .ai._falldata_aux import FallDataAuxVerifier
-from .base_processor import BaseProcessor
+from .base_processor import BaseProcessor, validate_managed_camera
 from .event_debouncer import EventDebouncer
 from .event_filters import CumulativeViolationFilter, TrackManager
 from .events import DetectionEvent, EventType
@@ -155,9 +146,13 @@ logger = logging.getLogger(__name__)
 
 _DS_CONFIG_DIR = Path(__file__).parent.parent.parent / "config" / "deepstream"
 _INFER_CONFIG   = _DS_CONFIG_DIR / "config_infer_primary.txt"
+_PERSON_INFER_CONFIG = _DS_CONFIG_DIR / "config_infer_person_primary.txt"
+_POSE_SGIE_INFER_CONFIG = _DS_CONFIG_DIR / "config_infer_pose_sgie.txt"
 _HELMET_INFER_CONFIG = _DS_CONFIG_DIR / "config_infer_helmet.txt"
+_HELMET_SGIE_INFER_CONFIG = _DS_CONFIG_DIR / "config_infer_helmet_sgie.txt"
+_PPHUMAN_SGIE_INFER_CONFIG = _DS_CONFIG_DIR / "config_infer_pa100k_sgie.txt"
 _PPHUMAN_INFER_CONFIG = _DS_CONFIG_DIR / "config_infer_pphuman.txt"
-_TRACKER_CONFIG = _DS_CONFIG_DIR / "config_tracker.txt"
+_TRACKER_CONFIG = _DS_CONFIG_DIR / "config_tracker_iou.yml"
 _STREAMMUX_CONFIG = _DS_CONFIG_DIR / "config_streammux.txt"
 _LABELS_FILE    = _DS_CONFIG_DIR / "labels.txt"
 _HELMET_LABELS_FILE = _DS_CONFIG_DIR / "labels_helmet.txt"
@@ -222,6 +217,8 @@ class DeepStreamProcessor(BaseProcessor):
         VideoProcessor 대신 이 클래스를 자동으로 선택합니다.
     """
 
+    edge_runtime_backend = "deepstream"
+
     def __init__(self, config: AppConfig) -> None:
         if not DEEPSTREAM_AVAILABLE:
             raise RuntimeError(
@@ -248,21 +245,33 @@ class DeepStreamProcessor(BaseProcessor):
             config.events.debounce_seconds,
         )
         logger.info("설정 디렉터리: %s", _DS_CONFIG_DIR)
-        if not _INFER_CONFIG.exists():
+        primary_config = _PERSON_INFER_CONFIG if self._crop_pose_enabled else _INFER_CONFIG
+        if not primary_config.exists():
             logger.warning(
                 "nvinfer 설정 파일이 없습니다: %s\n"
                 "config/deepstream/ 디렉터리의 템플릿을 참고하세요.",
-                _INFER_CONFIG,
+                primary_config,
             )
-        if self._helmet_enabled and not _HELMET_INFER_CONFIG.exists():
-            logger.warning("helmet/head nvinfer 설정 파일이 없습니다: %s", _HELMET_INFER_CONFIG)
+        if self._crop_pose_enabled and not _POSE_SGIE_INFER_CONFIG.exists():
+            logger.warning("Pose SGIE 설정 파일이 없습니다: %s", _POSE_SGIE_INFER_CONFIG)
+        helmet_config = _HELMET_SGIE_INFER_CONFIG if self._crop_pose_enabled else _HELMET_INFER_CONFIG
+        if self._helmet_enabled and not helmet_config.exists():
+            logger.warning("helmet/head nvinfer 설정 파일이 없습니다: %s", helmet_config)
 
     def _init_runtime_state(self, config: AppConfig) -> None:
         """런타임 상태, preview, 통계 카운터를 초기화한다."""
         self.running: bool = False
         self.stop_event = Event()
+        # 치명적 CUDA/추론 오류는 stop/start로 지우지 않고 새 프로세스에서만 해제한다.
+        self.process_restart_reason = ""
         self._output_mode = os.environ.get("DS_OUTPUT_MODE", "fakesink").strip().lower()
+        self._crop_pose_enabled = self._env_bool("DS_CROP_POSE_ENABLED", False)
         self._tensor_probe_warned = False
+        self._primary_detection_cache = {}
+        self._primary_detection_lock = threading.Lock()
+        # 라이브 관제 1080p WebRTC 위 실시간 박스 오버레이용 최신 프레임 탐지(메모리 전용, GPU/디스크 비용 없음).
+        self._live_detections: Dict[str, Dict[str, Any]] = {}
+        self._live_detections_lock = threading.Lock()
         self._preview_enabled = self._env_bool("DS_PREVIEW_ENABLED", True)
         self._preview_camera_id: Optional[str] = None
         self._preview_max_fps = self._read_preview_max_fps()
@@ -290,6 +299,17 @@ class DeepStreamProcessor(BaseProcessor):
         self._source_failure_backoff_sec = float(os.environ.get("DS_SOURCE_FAILURE_BACKOFF_SEC", "60"))
         self._source_backoff_until: Dict[str, float] = {}
         self._source_last_error: Dict[str, str] = {}
+        # I20: 카메라 단절/오류가 전체 파이프라인 재시작으로 이어지는 빈도·소요시간 계측.
+        self._source_error_identified = 0
+        self._source_error_unidentified = 0
+        self._source_eos_identified = 0
+        self._source_eos_unidentified = 0
+        self._source_unidentified_stop = 0
+        self._pipeline_restart_requested = 0
+        self._pipeline_restart_rejected = 0
+        self._pipeline_restart_executed = 0
+        self._pipeline_restart_failed = 0
+        self._pipeline_restart_seconds = 0.0
         self._helmet_enabled = self._env_bool("DS_HELMET_ENABLED", True)
         self._pphuman_sgie_enabled = self._env_bool("DS_PPHUMAN_SGIE_ENABLED", True)
         self._face_enabled_default = self._env_bool("DS_FACE_ENABLED", False)
@@ -308,11 +328,21 @@ class DeepStreamProcessor(BaseProcessor):
         self._debouncer = EventDebouncer(config, self._increment_stat)
         self._frames_processed = 0
         self._frames_dropped = 0
+        self._primary_frame_metrics = PrimaryFrameMetrics()
+        self._primary_metrics_errors = 0
+        self._model_inference_metrics = ModelInferenceMetrics()
+        self._model_metrics_errors = 0
         self._events_detected = 0
         self._events_sent = 0
         self._events_dropped = 0
         self._events_filtered = 0
         self._events_failed = 0
+        self._crop_pose_results = 0
+        self._primary_probe_frames = 0
+        self._primary_tensor_meta_count = 0
+        self._primary_person_rois = 0
+        self._crop_pose_person_objects = 0
+        self._crop_pose_tensor_meta_count = 0
         self._yolo_postprocess_calls = 0
         self._yolo_postprocess_total_seconds = 0.0
         self._yolo_postprocess_max_seconds = 0.0
@@ -348,9 +378,17 @@ class DeepStreamProcessor(BaseProcessor):
 
     def _init_yolo_settings(self) -> None:
         """DeepStream nvinfer tensor 후처리 설정을 초기화한다."""
-        self._pose_gie_id = int(os.environ.get("DS_POSE_GIE_ID", "1"))
-        self._helmet_gie_id = int(os.environ.get("DS_HELMET_GIE_ID", "2"))
-        self._pphuman_gie_id = int(os.environ.get("DS_PPHUMAN_GIE_ID", "3"))
+        crop_pose_enabled = bool(getattr(self, "_crop_pose_enabled", False))
+        self._pose_gie_id = int(
+            os.environ.get("DS_POSE_GIE_ID", "2" if crop_pose_enabled else "1")
+        )
+        self._person_gie_id = int(os.environ.get("DS_PERSON_GIE_ID", "1"))
+        self._helmet_gie_id = int(
+            os.environ.get("DS_HELMET_GIE_ID", "3" if crop_pose_enabled else "2")
+        )
+        self._pphuman_gie_id = int(
+            os.environ.get("DS_PPHUMAN_GIE_ID", "4" if crop_pose_enabled else "3")
+        )
         self._yolo_task = os.environ.get("DS_YOLO_TASK", "detect").strip().lower()
         self._yolo_conf_threshold = float(os.environ.get("DS_YOLO_CONFIDENCE", "0.35"))
         self._yolo_iou_threshold = float(os.environ.get("DS_YOLO_IOU_THRESHOLD", "0.45"))
@@ -366,9 +404,11 @@ class DeepStreamProcessor(BaseProcessor):
         self._yolo_class_ids = self._parse_class_ids("DS_YOLO_CLASS_IDS", {0})
         self._yolo_labels = self._load_yolo_labels(_LABELS_FILE, "DS_YOLO_LABELS")
         self._task_by_gie = {
-            self._pose_gie_id: self._yolo_task,
+            self._pose_gie_id: "pose" if crop_pose_enabled else self._yolo_task,
             self._helmet_gie_id: "detect",
         }
+        if crop_pose_enabled:
+            self._task_by_gie[self._person_gie_id] = "detect"
         self._labels_by_gie = {
             self._pose_gie_id: self._yolo_labels,
             self._helmet_gie_id: self._load_yolo_labels(
@@ -377,14 +417,22 @@ class DeepStreamProcessor(BaseProcessor):
                 fallback=["helmet", "head"],
             ),
         }
+        if crop_pose_enabled:
+            self._labels_by_gie[self._person_gie_id] = self._yolo_labels
         self._class_ids_by_gie = {
             self._pose_gie_id: self._yolo_class_ids,
             self._helmet_gie_id: self._parse_class_ids("DS_HELMET_CLASS_IDS", {0, 1}),
         }
+        if crop_pose_enabled:
+            self._class_ids_by_gie[self._person_gie_id] = {0}
         self._confidence_by_gie = {
             self._pose_gie_id: float(os.environ.get("DS_POSE_CONFIDENCE", str(self._yolo_conf_threshold))),
             self._helmet_gie_id: float(os.environ.get("DS_HELMET_CONFIDENCE", "0.65")),
         }
+        if crop_pose_enabled:
+            self._confidence_by_gie[self._person_gie_id] = float(
+                os.environ.get("DS_PERSON_CONFIDENCE", str(self._yolo_conf_threshold))
+            )
 
     def _init_event_filters(self, config: AppConfig) -> None:
         """기존 VideoProcessor 후처리 필터를 재사용하도록 초기화한다."""
@@ -407,6 +455,9 @@ class DeepStreamProcessor(BaseProcessor):
             span_ratio=float(os.environ.get("DS_FALL_KEYPOINT_SPAN_RATIO", "0.55")),
             score_threshold=float(os.environ.get("DS_FALL_SCORE_THRESHOLD", "3.0")),
             enable_folded_pose=self._env_bool("DS_FALL_ENABLE_FOLDED_POSE", False),
+            folded_pose_max_span_ratio=float(
+                os.environ.get("DS_FALL_FOLDED_POSE_MAX_SPAN_RATIO", "0.30")
+            ),
             suppress_sitting_like_pose=self._env_bool(
                 "DS_FALL_SUPPRESS_SITTING_LIKE_POSE",
                 False,
@@ -442,6 +493,8 @@ class DeepStreamProcessor(BaseProcessor):
             violation_types={"head"},
             enabled=config.processing.cumulative_detection_enabled,
         )
+        # 첫 주기 정리 전에도 기존 이력 만료 시간을 적용한다.
+        self.violation_filter.cleanup(self._synthetic_track_timeout * 10)
 
     @staticmethod
     def _read_float_setting(env_name: str, config_value: Any, default: float) -> float:
@@ -529,6 +582,10 @@ class DeepStreamProcessor(BaseProcessor):
             "FALLDATA_AUX_TEMPORAL_NEAR_MISS_SHADOW_ENABLED",
             False,
         )
+        self._fall_aux_near_miss_promote_enabled = self._env_bool(
+            "FALLDATA_AUX_NEAR_MISS_PROMOTE_ENABLED",
+            False,
+        )
         self._fall_shadow_near_miss_cooldown_sec = float(
             os.environ.get("FALL_SHADOW_NEAR_MISS_COOLDOWN_SECONDS", "10.0")
         )
@@ -555,12 +612,14 @@ class DeepStreamProcessor(BaseProcessor):
             feature_flags_for_camera=self._feature_flags_for_camera,
             remember_context_events=self._remember_context_events,
             collect_context_events=self._collect_context_events,
-            get_camera_frame=self.get_camera_frame,
             run_face_recognition=self._run_face_recognition,
             log_appearance_capability_hints=self._log_appearance_capability_hints,
             refresh_appearance_conditions=self._refresh_appearance_conditions,
             appearance_pipeline=self._appearance_pipeline,
             enqueue_event=self._enqueue_event,
+            record_stat=self._increment_stat,
+            # 사용자 합의: 같은 인물의 얼굴·외형은 초당 2회, 신규 인물은 즉시 분석한다.
+            min_interval_sec=float(os.environ.get("DS_CONTEXT_MIN_INTERVAL_SEC", "0.5")),
         )
         self.zone_manager: Optional[ZoneManager] = None
         if config.zone_detection:
@@ -579,6 +638,8 @@ class DeepStreamProcessor(BaseProcessor):
 
     def _init_event_publisher(self, config: AppConfig) -> None:
         """DeepStream 이벤트 전송용 MQTT 퍼블리셔를 초기화한다."""
+        from .video_event_ingest import VideoEventIngest
+        self._video_ingest = VideoEventIngest.from_env(backend="deepstream", topic_prefix=config.mqtt.topic_prefix)
         self.event_publisher = MqttEventPublisher(
             broker=config.mqtt.broker,
             port=config.mqtt.port,
@@ -601,6 +662,8 @@ class DeepStreamProcessor(BaseProcessor):
             callback: fn(topic: str, payload: dict) 형태의 함수.
                       ActionBridge 또는 MqttPublisher 에서 wrap 하여 주입.
         """
+        if os.environ.get("EDGE_RESULT_CONTEXT_DB"):
+            raise ValueError("edge results cannot bypass the central ownership gate")
         self._mqtt_publish = callback
         logger.info("MQTT 발행 콜백 등록됨")
 
@@ -743,6 +806,40 @@ class DeepStreamProcessor(BaseProcessor):
                 except FileNotFoundError:
                     pass
 
+    def _get_zones_lock(self) -> Any:
+        """__new__ 기반 경량 테스트에서도 구역 갱신·검사 락을 지연 초기화한다."""
+        lock = getattr(self, "_zones_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._zones_lock = lock
+        return lock
+
+    def apply_live_zones(
+        self,
+        camera_id: str,
+        zones_data: Optional[List[Dict]],
+    ) -> bool:
+        """etcd/감독자에서 전달된 구역·인파 설정을 무중단으로 메모리 ZoneManager에 반영한다."""
+        if camera_id not in getattr(self, "_cameras", {}):
+            logger.warning("[%s] 미등록 카메라의 실시간 구역 반영 요청 무시", camera_id)
+            return False
+        from ..services.edge_ownership import scale_zones_for_frame
+
+        frame_w, frame_h = ds_element_config.streammux_dimensions()
+        scaled = scale_zones_for_frame(zones_data or [], frame_w, frame_h)
+        with self._get_zones_lock():
+            if self.zone_manager is None:
+                try:
+                    zones_cfg = getattr(getattr(self, "config", None), "zones_config", None)
+                    self.zone_manager = ZoneManager(zones_cfg or "")
+                    logger.info("[%s] DeepStream zone_manager 실시간 동기화 초기화", camera_id)
+                except Exception as exc:
+                    logger.warning("[%s] DeepStream zone_manager 초기화 실패: %s", camera_id, exc)
+                    return False
+            self.zone_manager.load_zones(camera_id, scaled)
+            self._cameras[camera_id]["zones_data"] = scaled
+        return True
+
     def update_zones(
         self,
         camera_id: str,
@@ -810,6 +907,7 @@ class DeepStreamProcessor(BaseProcessor):
           - start() 전에 호출하면 nvstreammux 소스 패드에 정적으로 추가
           - start() 후에 호출하면 nvurisrcbin 을 동적으로 추가(STEP 1)
         """
+        validate_managed_camera(camera_id)
         if camera_id in self._cameras:
             logger.warning("[%s] 이미 등록된 카메라입니다.", camera_id)
             return False
@@ -853,12 +951,34 @@ class DeepStreamProcessor(BaseProcessor):
         """
         self._cameras.pop(camera_id, None)
         self._camera_ai_flags.pop(camera_id, None)
-        self.track_manager.remove_camera(camera_id)
-        self.violation_filter.purge(camera_id)
-        self._synthetic_id_assigner.remove_camera(camera_id)
-        remove_camera_face_cache(self._face_identity_cache, camera_id)
-        self._context_event_store.clear_camera(camera_id)
+        self._reset_camera_tracking_state(camera_id)
         logger.info("[%s] 카메라 제거됨 (DeepStream)", camera_id)
+
+    def _reset_camera_tracking_state(self, camera_id: str) -> None:
+        """입력 경계에서 해당 카메라의 인물·판정 상태만 비운다."""
+        worker = getattr(self, "_context_worker", None)
+        reset_context = worker.reset_camera(camera_id) if worker is not None else nullcontext()
+        with reset_context:
+            # 재연결 전의 계산을 새 프레임에 재사용하지 않는다. 다른 채널은 필요하면 다시 계산한다.
+            with self._get_primary_detection_lock():
+                self._primary_detection_cache.clear()
+            with self._get_live_detections_lock():
+                self._live_detections.pop(camera_id, None)
+            self.track_manager.remove_camera(camera_id)
+            self.violation_filter.purge(camera_id)
+            self._debouncer.clear_camera(camera_id)
+            self._synthetic_id_assigner.remove_camera(camera_id)
+            fall_detector = getattr(self, "_fall_detector", None)
+            if isinstance(fall_detector, FallDetector):
+                fall_detector.clear_camera_history(camera_id)
+            remove_camera_face_cache(self._face_identity_cache, camera_id)
+            self._context_event_store.clear_camera(camera_id)
+            preview_store = getattr(self, "_preview_store", None)
+            if preview_store is not None:
+                preview_store.clear_camera(camera_id)
+            falldata_aux = getattr(self, "_falldata_aux", None)
+            if falldata_aux is not None:
+                falldata_aux.reset_pose_records(camera_id)
 
     def enqueue_camera_retry(
         self,
@@ -895,20 +1015,26 @@ class DeepStreamProcessor(BaseProcessor):
             self._restart_pipeline_async(f"camera_retry:{camera_id}:fallback_restart")
 
     def start(self) -> None:
-        """DeepStream 파이프라인을 시작한다.
+        """파이프라인을 구성하고 공통 런타임과 낙상 보조 작업 스레드를 시작한다.
 
-        구현 순서:
-          1. Gst.init(None)
-          2. self._build_pipeline()
-          3. self._pipeline.set_state(Gst.State.PLAYING)
-          4. self._publish_thread 시작
-          5. GLib 메인 루프를 백그라운드 스레드에서 실행
+        시작 중 예외가 발생하면 stop()으로 정리한 뒤 예외를 다시 전달한다.
         """
+        if getattr(self, "process_restart_reason", ""):
+            raise RuntimeError("DeepStream process restart required after fatal inference error")
+        # 비동기 소스 복구도 프로세스 종료 요청 이후에는 새 파이프라인을 열지 않는다.
+        if getattr(self, "_shutdown_requested", False):
+            return
         if self.running:
             return
 
+        with self._get_primary_detection_lock():
+            self._primary_detection_cache.clear()
+        with self._get_live_detections_lock():
+            self._live_detections.clear()
         self.running = True
         self.stop_event.clear()
+        # 재시작 전 프레임을 새 파이프라인의 정상 처리 근거로 사용하지 않는다.
+        self._last_frame_processed_at = None
         logger.info("DeepStreamProcessor.start() 호출됨")
 
         try:
@@ -930,7 +1056,9 @@ class DeepStreamProcessor(BaseProcessor):
             self._falldata_aux_thread = threading.Thread(
                 target=self._falldata_aux_worker_loop,
                 name="DeepStreamFallDataAuxWorker",
-                daemon=True,
+                # OpenCV 영상 쓰기 도중 인터프리터가 종료되면 native SIGABRT가 발생한다.
+                # stop_event로 새 작업을 막고 진행 중인 작업의 정리를 기다린다.
+                daemon=False,
             )
             self._falldata_aux_thread.start()
             logger.info("DeepStream 파이프라인 시작됨")
@@ -958,9 +1086,18 @@ class DeepStreamProcessor(BaseProcessor):
             join_timeout_sec=2.0,
         )
         if self._falldata_aux_thread and self._falldata_aux_thread.is_alive():
-            self._falldata_aux_thread.join(timeout=2.0)
+            # 2초 경과만으로 영상 쓰기/추론 스레드를 버리지 않는다.
+            # 보조 추론의 기존 timeout은 유지하고 현재 작업이 끝난 뒤 자원을 회수한다.
+            self._falldata_aux_thread.join()
         self._falldata_aux_thread = None
+        falldata_aux = getattr(self, "_falldata_aux", None)
+        if falldata_aux is not None:
+            falldata_aux.close()
         self._pipeline = None
+        with self._get_primary_detection_lock():
+            self._primary_detection_cache.clear()
+        with self._get_live_detections_lock():
+            self._live_detections.clear()
         self.event_publisher.disconnect()
         logger.info("DeepStreamProcessor 중지됨")
 
@@ -982,6 +1119,83 @@ class DeepStreamProcessor(BaseProcessor):
             and self._preview_store.last_frame_at is not None,
         )
         stats_fields.update(self._yolo_postprocess_stats())
+        # 벽시계 보정과 관계없이 마지막 후처리 프레임의 나이로 정지 상태를 판별한다.
+        last_frame_at = getattr(self, "_last_frame_processed_at", None)
+        stop_event = getattr(self, "stop_event", None)
+        stats_fields["pipeline_running"] = bool(
+            getattr(self, "running", False)
+            and (stop_event is None or not stop_event.is_set())
+        )
+        stats_fields["last_frame_age_seconds"] = (
+            max(0.0, time.monotonic() - last_frame_at) if last_frame_at is not None else None
+        )
+        primary_metrics = getattr(self, "_primary_frame_metrics", None)
+        stats_fields["primary_camera_stats"] = (
+            primary_metrics.snapshot() if primary_metrics is not None else {}
+        )
+        stats_fields["primary_metrics_errors"] = getattr(self, "_primary_metrics_errors", 0)
+        model_metrics = getattr(self, "_model_inference_metrics", None)
+        stats_fields["model_inference_stats"] = (
+            model_metrics.snapshot() if model_metrics is not None else {}
+        )
+        stats_fields["model_metrics_errors"] = getattr(self, "_model_metrics_errors", 0)
+        # I20: 카메라 단절/오류 → 전체 파이프라인 재시작 빈도·소요시간. per-camera 격리 여부와 무관하게
+        # "전체가 몇 번, 얼마나 걸려 재시작됐는지"만 보여준다.
+        for field_name in (
+            "source_error_identified",
+            "source_error_unidentified",
+            "source_eos_identified",
+            "source_eos_unidentified",
+            "source_unidentified_stop",
+            "source_stream_reset_events",
+            "source_stream_reset_unidentified",
+            "preview_identity_rejected",
+            "preview_frames_stored",
+            "context_identity_rejected",
+            "context_match_expired",
+            "context_match_evicted",
+            "context_match_missed",
+            # 기존 누락 총계를 유지하면서 CPU 도착 시점에 확인된 사유를 함께 노출한다.
+            "context_match_missed_no_target",
+            "context_match_missed_expired",
+            "context_match_missed_evicted",
+            "context_match_missed_unknown",
+            "context_frames_matched",
+            "context_queue_dropped",
+            "context_frames_sampled",
+            "context_people_sampled",
+            "context_people_busy",
+            "context_tasks_completed",
+            "context_tasks_failed",
+            "pipeline_restart_requested",
+            "pipeline_restart_rejected",
+            "pipeline_restart_executed",
+            "pipeline_restart_failed",
+            "pipeline_restart_seconds",
+        ):
+            stats_fields[field_name] = getattr(self, f"_{field_name}", 0)
+        falldata_aux = getattr(self, "_falldata_aux", None)
+        stats_fields["falldata_inline_stats"] = (
+            falldata_aux.inline_metrics_snapshot() if falldata_aux is not None else {}
+        )
+        stats_fields["falldata_temporal_stats"] = (
+            falldata_aux.temporal_metrics_snapshot() if falldata_aux is not None else {}
+        )
+        appearance = getattr(self, "_appearance", None)
+        stats_fields["appearance_backend_stats"] = (
+            appearance.backend_metrics_snapshot() if appearance is not None else {}
+        )
+        stats_fields["crop_pose_results"] = int(
+            getattr(self, "_crop_pose_results", 0)
+        )
+        for field_name in (
+            "primary_probe_frames",
+            "primary_tensor_meta_count",
+            "primary_person_rois",
+            "crop_pose_person_objects",
+            "crop_pose_tensor_meta_count",
+        ):
+            stats_fields[field_name] = int(getattr(self, f"_{field_name}", 0))
         return self._build_stats_payload(
             backend="deepstream",
             **stats_fields,
@@ -1014,9 +1228,15 @@ class DeepStreamProcessor(BaseProcessor):
         """
         return self._preview_store.get_frame(
             camera_id,
-            fallback_camera_id=getattr(self, "_preview_camera_id", None),
             copy_frame=copy_frame,
         )
+
+    def get_camera_preview(self, camera_id: str):
+        """현재 파이프라인 세대의 영상/식별 정보 쌍만 제공한다."""
+        packet = self._preview_store.get_frame_with_info(camera_id)
+        if packet is None or not self._context_worker.is_current_frame(camera_id, packet[1]):
+            return None
+        return packet
 
     def _frame_capture_enabled(self) -> bool:
         """공개 preview 또는 CPU 후처리가 프레임을 요구하면 appsink를 유지한다."""
@@ -1037,9 +1257,21 @@ class DeepStreamProcessor(BaseProcessor):
 
     def _make_element(self, factory: str, name: str) -> Any:
         """GStreamer 엘리먼트를 생성하고 실패 시 예외를 발생시킨다."""
+        copy_hw = ""
+        if factory == "nvvideoconvert":
+            # Jetson surface-array의 CUDA 복사 오류 우회: 2=VIC. 빈 값은 SDK 기본값을 유지한다.
+            copy_hw = os.environ.get("DS_NVVIDEOCONVERT_COPY_HW", "").strip()
+            if copy_hw not in ("", "1", "2"):
+                raise ValueError(
+                    "DS_NVVIDEOCONVERT_COPY_HW must be empty, 1 (GPU), or 2 (VIC)"
+                )
         element = Gst.ElementFactory.make(factory, name)
         if element is None:
             raise RuntimeError(f"GStreamer element 생성 실패: {factory} ({name})")
+        if copy_hw:
+            # 명시한 우회 설정을 지원하지 않으면 조용히 기본 복사 경로로 되돌리지 않는다.
+            element.set_property("copy-hw", int(copy_hw))
+            logger.info("%s surface copy-hw=%s", name, copy_hw)
         return element
 
     def _normalize_uri(self, source: Union[str, int]) -> str:
@@ -1147,6 +1379,7 @@ class DeepStreamProcessor(BaseProcessor):
             queue_item=event_data,
             camera_name=camera_name,
             increment_stat=self._increment_stat,
+            video_ingest=getattr(self, "_video_ingest", None),
         )
 
     def _resolve_pphuman_sgie_backend_name(self) -> str:
@@ -1247,10 +1480,6 @@ class DeepStreamProcessor(BaseProcessor):
         except Exception as exc:
             logger.warning("[%s] fall event review 기록 실패: %s", camera_name, exc)
 
-    @staticmethod
-    def _fall_shadow_event_id(camera_name: str, event_payload: Dict[str, Any], created_at: Any) -> str:
-        return fall_shadow_event_id(camera_name, event_payload, created_at)
-
     def _should_confirm_fall_with_aux_before_publish(self, event: DetectionEvent) -> bool:
         falldata_aux = getattr(self, "_falldata_aux", None)
         aux_mode = getattr(getattr(falldata_aux, "config", None), "mode", "confirm")
@@ -1271,6 +1500,19 @@ class DeepStreamProcessor(BaseProcessor):
     def _enqueue_aux_confirmed_fall_event(
         self, camera_name: str, event_payload: Dict[str, Any], result: Dict[str, Any]
     ) -> bool:
+        metadata = dict(event_payload.get("metadata") or {})
+        if metadata.get("falldata_aux_shadow_window"):
+            return False
+        if result.get("runtime") == "deepstream_pose_inline":
+            scope = result.get("pose_scope")
+            falldata_aux = getattr(self, "_falldata_aux", None)
+            if (
+                not isinstance(scope, dict)
+                or scope.get("camera_id") != camera_name
+                or falldata_aux is None
+                or not falldata_aux.is_pose_scope_current(scope)
+            ):
+                return False
         if not aux_result_confirms_fall(
             event_payload,
             result,
@@ -1280,7 +1522,6 @@ class DeepStreamProcessor(BaseProcessor):
             ),
         ):
             return False
-        metadata = dict(event_payload.get("metadata") or {})
         metadata.pop("falldata_aux_publish_pending", None)
         metadata["falldata_aux"] = result
         metadata["falldata_aux_confirmed"] = True
@@ -1298,6 +1539,7 @@ class DeepStreamProcessor(BaseProcessor):
         helmet_infer: Optional[Any],
         pphuman_infer: Optional[Any],
         n_cams: int,
+        pose_infer: Optional[Any] = None,
     ) -> None:
         """Primary/Helmet/PP-Human 추론 엘리먼트 속성을 일괄 설정한다."""
         ds_element_config.configure_infer_elements(
@@ -1305,12 +1547,35 @@ class DeepStreamProcessor(BaseProcessor):
             helmet_infer=helmet_infer,
             pphuman_infer=pphuman_infer,
             n_cams=n_cams,
-            infer_config=_INFER_CONFIG,
-            helmet_infer_config=_HELMET_INFER_CONFIG,
-            pphuman_infer_config=self._resolve_pphuman_infer_config(),
+            infer_config=_PERSON_INFER_CONFIG if self._crop_pose_enabled else _INFER_CONFIG,
+            helmet_infer_config=(
+                _HELMET_SGIE_INFER_CONFIG if self._crop_pose_enabled else _HELMET_INFER_CONFIG
+            ),
+            pphuman_infer_config=(
+                _PPHUMAN_SGIE_INFER_CONFIG
+                if self._crop_pose_enabled
+                else self._resolve_pphuman_infer_config()
+            ),
             env_int=self._env_int,
             set_property_optional=self._set_optional_property,
+            pose_infer=pose_infer,
+            pose_infer_config=_POSE_SGIE_INFER_CONFIG if self._crop_pose_enabled else None,
+            primary_interval_env_name=(
+                "DS_CROP_PERSON_INTERVAL"
+                if self._crop_pose_enabled
+                else "DS_PRIMARY_INTERVAL"
+            ),
         )
+        # 공통 설정의 상대 경로 대신 이 인스턴스의 명시 엔진을 로드한다. 다른 채널의 파일은 쓰지 않는다.
+        for element, role in (
+            (nvinfer, "person_model" if self._crop_pose_enabled else "pose_model"),
+            (pose_infer, "pose_model"),
+            (helmet_infer, "helmet_model"),
+        ):
+            if element is not None:
+                model_path = self.config.models.explicit_engine_path(role)
+                if model_path is not None:
+                    element.set_property("model-engine-file", str(model_path))
 
     def _configure_tracker(self, tracker: Any) -> None:
         """nvtracker 라이브러리/설정 경로 및 공통 옵션을 적용한다."""
@@ -1417,7 +1682,11 @@ class DeepStreamProcessor(BaseProcessor):
         )
 
     def _is_fall_pose(
-        self, keypoints: List[List[float]], width: int, height: int
+        self,
+        keypoints: List[List[float]],
+        width: int,
+        height: int,
+        bbox_y: int = 0,
     ) -> Dict[str, Any]:
         """키포인트와 bbox 크기를 이용해 낙상 자세 여부를 판정한다."""
         import numpy as np
@@ -1426,7 +1695,9 @@ class DeepStreamProcessor(BaseProcessor):
             return {"is_fall": False, "score": 0.0, "reasons": ["missing_keypoints"]}
         try:
             kpts = np.asarray(keypoints, dtype=np.float32)
-            score = self._fall_detector._score_fall(kpts, width, height)
+            score = self._fall_detector._score_fall(
+                kpts, width, height, bbox_y=bbox_y
+            )
             is_fall = score.score >= self._fall_detector.score_threshold
             near_miss = None
             folded_score = self._fall_detector.folded_floor_pose_score(kpts, height)
@@ -1495,6 +1766,7 @@ class DeepStreamProcessor(BaseProcessor):
             queue_item=queue_item,
             camera_name=camera_name,
             increment_stat=self._increment_stat,
+            video_ingest=getattr(self, "_video_ingest", None),
         )
 
     def _enqueue_zone_events(
@@ -1550,6 +1822,7 @@ class DeepStreamProcessor(BaseProcessor):
 
     def _request_pipeline_restart(self, reason: str) -> bool:
         """중복/폭주를 막으면서 DeepStream 파이프라인 재시작을 예약한다."""
+        self._increment_stat("pipeline_restart_requested")
         now = time.monotonic()
         with self._restart_request_lock:
             if not mark_restart_pending_if_allowed(
@@ -1561,6 +1834,7 @@ class DeepStreamProcessor(BaseProcessor):
                 reason=reason,
                 set_pending_cb=self._set_pipeline_restart_pending,
             ):
+                self._increment_stat("pipeline_restart_rejected")
                 return False
 
         self._restart_pipeline_async(reason)
@@ -1584,8 +1858,10 @@ class DeepStreamProcessor(BaseProcessor):
 
     def _restart_pipeline(self, reason: str) -> None:
         with self._pipeline_restart_lock:
+            started = time.monotonic()
+            succeeded = False
             try:
-                execute_pipeline_restart(
+                succeeded = execute_pipeline_restart(
                     reason=reason,
                     stop_cb=self.stop,
                     start_cb=self.start,
@@ -1593,6 +1869,16 @@ class DeepStreamProcessor(BaseProcessor):
                     set_last_restart_at_cb=self._set_last_pipeline_restart_at,
                 )
             finally:
+                elapsed = max(0.0, time.monotonic() - started)
+                self._pipeline_restart_seconds = (
+                    float(getattr(self, "_pipeline_restart_seconds", 0.0)) + elapsed
+                )
+                # stop/start 성공만 집계한다. 실제 영상 수신 재개는 별도 검증한다.
+                self._increment_stat(
+                    "pipeline_restart_executed"
+                    if succeeded and self.running
+                    else "pipeline_restart_failed"
+                )
                 with self._restart_request_lock:
                     self._set_pipeline_restart_pending(False)
 
@@ -1632,6 +1918,8 @@ class DeepStreamProcessor(BaseProcessor):
         frame: Any,
         person_events: List[DetectionEvent],
         camera_name: str,
+        *,
+        commit_guard=None,
     ) -> List[DetectionEvent]:
         """프레임 내 사람 이벤트에 얼굴 인식 결과를 결합한다."""
         return run_deepstream_face_recognition(
@@ -1642,6 +1930,7 @@ class DeepStreamProcessor(BaseProcessor):
             cache=self._face_identity_cache,
             timestamp_factory=time.time,
             snapshot_saver=self._save_recognized_face_snapshot,
+            commit_guard=commit_guard,
         )
 
     def _save_recognized_face_snapshot(
@@ -1675,14 +1964,10 @@ class DeepStreamProcessor(BaseProcessor):
             return None
 
     def _apply_existing_event_pipeline(
-        self, camera_name: str, events: List[DetectionEvent]
-    ) -> None:
+        self, camera_name: str, events: List[DetectionEvent], *, skip_zones: bool = False
+    ) -> List[DetectionEvent]:
         """기존 트래킹/필터/구역/얼굴 후처리 파이프라인을 적용한다."""
-        falldata_aux = getattr(self, "_falldata_aux", None)
-        if falldata_aux is not None:
-            falldata_aux.add_pose_events(camera_name, events)
-        self._write_fall_near_miss_review_records(camera_name, events)
-        ds_apply_existing_event_pipeline(
+        return ds_apply_existing_event_pipeline(
             camera_name=camera_name,
             events=events,
             assign_synthetic_object_ids=self._assign_synthetic_object_ids,
@@ -1692,8 +1977,68 @@ class DeepStreamProcessor(BaseProcessor):
             zone_manager=self.zone_manager,
             enqueue_zone_events_cb=self._enqueue_zone_events,
             enqueue_event=self._enqueue_event_or_defer_fall_aux,
-            add_filtered_event_count=lambda delta: self._increment_stat("events_filtered", delta),
+            add_filtered_event_count=lambda delta: self._increment_stat(
+                "events_filtered", delta
+            ),
+            observe_prepared_events=self._observe_prepared_pose_events,
+            skip_zones=skip_zones,
         )
+
+    def _evaluate_frame_zones(
+        self,
+        camera_name: str,
+        events: List[DetectionEvent],
+        *,
+        infer_done: bool = True,
+    ) -> Dict[str, int]:
+        """프레임당 정확히 1회만 ZoneManager를 호출해 pose+helmet 이중 호출로 인한 상태 리셋을 막는다."""
+        if not infer_done and not events:
+            with self._get_zones_lock():
+                zm = getattr(self, "zone_manager", None)
+                return dict(zm.get_crowd_counts(camera_name)) if zm is not None else {}
+        zone_events: List[ZoneEvent] = []
+        counts: Dict[str, int] = {}
+        with self._get_zones_lock():
+            zm = getattr(self, "zone_manager", None)
+            if zm is not None:
+                try:
+                    zone_events = zm.check_zones(camera_name, events)
+                    counts = dict(zm.get_crowd_counts(camera_name))
+                except Exception as exc:
+                    logger.warning("[%s] DeepStream 프레임 구역 감지 오류: %s", camera_name, exc)
+        if zone_events:
+            self._enqueue_zone_events(camera_name, zone_events)
+        return counts
+
+    def _observe_prepared_pose_events(
+        self, camera_name: str, events: List[DetectionEvent]
+    ) -> None:
+        # 실제 관측의 시간·ID가 확정된 뒤 자세 변화를 보완하고 기존 지속2초 경로를 탄다.
+        fall_detector = getattr(self, "_fall_detector", None)
+        if isinstance(fall_detector, FallDetector):
+            existing_falls = {
+                (event.x, event.y, event.width, event.height)
+                for event in events if event.event_type == EventType.FALL_DETECTED
+            }
+            for event in tuple(events):
+                if event.event_type != EventType.PERSON or event.keypoints is None:
+                    continue
+                transition = fall_detector.observe_floor_transition(camera_name, event)
+                box = (event.x, event.y, event.width, event.height)
+                if not transition or box in existing_falls or fall_detector.score_threshold > 3.0:
+                    continue
+                metadata = dict(event.metadata or {})
+                metadata.pop("fall_near_miss", None)
+                metadata.update(
+                    derived_from="pose_transition", fall_score=3.0,
+                    fall_reasons=["standing_to_floor"], fall_detail_status="unclassified",
+                )
+                events.append(replace(event, event_type=EventType.FALL_DETECTED, metadata=metadata))
+                existing_falls.add(box)
+        falldata_aux = getattr(self, "_falldata_aux", None)
+        if falldata_aux is not None:
+            falldata_aux.add_pose_events(camera_name, events)
+        self._write_fall_near_miss_review_records(camera_name, events)
 
     def _cleanup_event_filters(self) -> None:
         """디바운서와 위반 누적 필터의 오래된 상태를 정리한다."""
@@ -1716,7 +2061,7 @@ class DeepStreamProcessor(BaseProcessor):
         self._context_worker.run_loop(self.stop_event)
 
     def _falldata_aux_worker_loop(self) -> None:
-        """borderline 낙상 후보를 보조 모델로 검증하고 confirmed일 때만 발행한다."""
+        """보조 결과를 기록하고 발행 대기 후보에만 확인/실패 정책을 적용한다."""
         logger.info("falldata aux 비동기 워커 시작")
         while not self.stop_event.is_set():
             try:
@@ -1728,6 +2073,10 @@ class DeepStreamProcessor(BaseProcessor):
                     camera_name,
                     event_payload,
                 )
+                # 이미 발행한 shadow 경보는 모델 확정·오류 결과로 다시 발행하지 않는다.
+                # 작업 제출 시 표식을 사용해 대기 중 모드가 바뀌어도 기록 전용을 유지한다.
+                if (event_payload.get("metadata") or {}).get("falldata_aux_shadow_only"):
+                    continue
                 if (event_payload.get("metadata") or {}).get(
                     "falldata_aux_near_miss_shadow"
                 ):
@@ -1737,6 +2086,22 @@ class DeepStreamProcessor(BaseProcessor):
                         result.get("confirmed"),
                         result.get("temporal_compare_model", {}).get("fall_probability"),
                     )
+                    if self._fall_aux_near_miss_promote_enabled:
+                        promoted = dict(event_payload)
+                        promoted["event_type"] = "fall_detected"
+                        promoted["severity"] = "critical"
+                        promoted_metadata = dict(promoted.get("metadata") or {})
+                        promoted_metadata.pop("falldata_aux_near_miss_shadow", None)
+                        promoted_metadata["falldata_aux_near_miss_promoted"] = True
+                        promoted_metadata["falldata_aux"] = result
+                        promoted["metadata"] = promoted_metadata
+                        if self._enqueue_aux_confirmed_fall_event(
+                            camera_name, promoted, result
+                        ):
+                            logger.info(
+                                "[%s] near-miss temporal 결과를 낙상 이벤트로 승격",
+                                camera_name,
+                            )
                     continue
                 if self._enqueue_aux_confirmed_fall_event(camera_name, event_payload, result):
                     continue
@@ -1758,6 +2123,8 @@ class DeepStreamProcessor(BaseProcessor):
         result: Dict[str, Any],
     ) -> bool:
         metadata = dict(event_payload.get("metadata") or {})
+        if metadata.get("falldata_aux_shadow_window"):
+            return False
         metadata.pop("falldata_aux_publish_pending", None)
         metadata["falldata_aux"] = result
         metadata["falldata_aux_confirm_fallback"] = result.get("status")
@@ -1776,10 +2143,30 @@ class DeepStreamProcessor(BaseProcessor):
         camera_name: str,
     ) -> bool:
         if not self._should_confirm_fall_with_aux_before_publish(event):
-            return self._enqueue_event(event, camera_name)
+            enqueued = self._enqueue_event(event, camera_name)
+            falldata_aux = getattr(self, "_falldata_aux", None)
+            aux_mode = getattr(getattr(falldata_aux, "config", None), "mode", "")
+            if (
+                enqueued
+                and event.event_type == EventType.FALL_DETECTED
+                and falldata_aux is not None
+                and falldata_aux.enabled
+                and str(aux_mode).strip().lower() == "shadow"
+            ):
+                # 원 경보의 중복 억제·큐 적재가 성공한 뒤 비교만 비동기로 요청한다.
+                # 이미 발행 큐에 전달한 원본 메타데이터는 변경하지 않는다.
+                shadow_event = replace(event, metadata={
+                    **(event.metadata or {}), "falldata_aux_shadow_only": True,
+                })
+                self._submit_falldata_aux_work(camera_name, [shadow_event])
+            return enqueued
         if not self._should_enqueue_event(event, camera_name):
             return False
 
+        # 비동기 aux 대기 중 담당자가 바뀌어도 최초 접수의 실행·sequence를 보존한다.
+        video_ingest = getattr(self, "_video_ingest", None)
+        if video_ingest is not None and video_ingest.stamp(event, camera_name) is False:
+            return False
         metadata = dict(event.metadata or {})
         metadata["falldata_aux_publish_pending"] = True
         event.metadata = metadata
@@ -1793,22 +2180,32 @@ class DeepStreamProcessor(BaseProcessor):
             )
             return False
 
+        # 제출 실패 후보는 앞에서 이미 허용됐으므로 중복 억제를 다시 검사하지 않는다.
+        metadata.pop("falldata_aux_publish_pending", None)
         metadata["falldata_aux_confirm_fallback"] = "submit_failed"
         event.metadata = metadata
         logger.warning("[%s] falldata aux 제출 실패 - borderline 후보 fail-open 발행", camera_name)
-        return self._enqueue_event(event, camera_name)
+        return self._enqueue_accepted_event(event, camera_name)
 
     def _should_enqueue_event(self, event: DetectionEvent, camera_name: str) -> bool:
         """동일 이벤트가 프레임마다 MQTT로 발행되지 않도록 제한한다."""
         metadata = event.metadata or {}
         camera_id = str(metadata.get("camera_id") or camera_name)
         object_id = int(event.object_id) if event.object_id is not None else 0
-        return self._debouncer.should_send(camera_id, event.event_type.value, object_id)
+        # ID 변경 시 bbox로 낙상 누적 시간·재알림 억제를 이어가도록 원본 이벤트도 전달한다.
+        return self._debouncer.should_send(
+            camera_id, event.event_type.value, object_id, event=event
+        )
 
     def _enqueue_event(self, event: DetectionEvent, camera_name: str) -> bool:
         """디바운싱 검증 후 이벤트를 내부 큐에 적재한다."""
         if not self._should_enqueue_event(event, camera_name):
             return False
+        return self._enqueue_accepted_event(event, camera_name)
+
+    def _enqueue_accepted_event(self, event: DetectionEvent, camera_name: str) -> bool:
+        """중복 억제를 통과한 이벤트의 큐 적재와 리뷰 기록을 처리한다."""
+        # 일반 발행과 aux 제출 실패가 같은 적재·기록 절차를 사용하도록 분리한다.
         enqueued = self._enqueue_queue_item(event, camera_name)
         if enqueued:
             self._write_fall_event_review_record(camera_name, event)
@@ -1831,7 +2228,10 @@ class DeepStreamProcessor(BaseProcessor):
             ),
         )
 
-    def _detections_from_tensor(self, tensor_meta: Any, frame_meta: Any) -> List[Dict[str, Any]]:
+    def _detections_from_tensor(
+        self, tensor_meta: Any, frame_meta: Any,
+        *, roi_size: Optional[Tuple[int, int]] = None,
+    ) -> List[Dict[str, Any]]:
         """nvinfer 텐서 메타를 후처리해 공통 탐지 dict 목록으로 변환한다."""
 
         gie_id = tensor_gie_id(tensor_meta, self._pose_gie_id)
@@ -1847,11 +2247,8 @@ class DeepStreamProcessor(BaseProcessor):
         if output is None:
             return []
 
-        frame_width = int(getattr(frame_meta, "source_frame_width", 0) or 0)
-        frame_height = int(getattr(frame_meta, "source_frame_height", 0) or 0)
-        if frame_width <= 0 or frame_height <= 0:
-            frame_width = int(os.environ.get("DS_STREAM_WIDTH", "1920"))
-            frame_height = int(os.environ.get("DS_STREAM_HEIGHT", "1080"))
+        # 객체 SGIE는 부모 ROI, 프레임 PGIE는 padding을 포함한 mux surface로 복원한다.
+        frame_width, frame_height = roi_size or ds_element_config.streammux_dimensions()
 
         postprocess_started_at = time.perf_counter()
         input_size_env = (
@@ -1889,11 +2286,14 @@ class DeepStreamProcessor(BaseProcessor):
         detection: Mapping[str, Any], frame_meta: Any
     ) -> Tuple[int, int, int, int]:
         x, y, width, height = [int(value) for value in detection.get("box", (0, 0, 0, 0))]
-        frame_width = int(getattr(frame_meta, "source_frame_width", 0) or 0)
-        frame_height = int(getattr(frame_meta, "source_frame_height", 0) or 0)
+        frame_width, frame_height = ds_element_config.streammux_dimensions()
         max_width = int(frame_width * float(os.environ.get("DS_PPHUMAN_MAX_ROI_WIDTH_RATIO", "0.65")))
         max_height = int(frame_height * float(os.environ.get("DS_PPHUMAN_MAX_ROI_HEIGHT_RATIO", "1.0")))
-        keypoints = [point for point in detection.get("keypoints", []) if len(point) >= 3 and point[2] > 0]
+        # 사람 전용 검출의 관절 None은 정상 입력이므로 원 bbox를 SGIE에 전달한다.
+        points = detection.get("keypoints")
+        keypoints = [] if points is None else [
+            point for point in points if len(point) >= 3 and point[2] > 0
+        ]
         if frame_width and width > max_width and keypoints:
             xs = [int(point[0]) for point in keypoints]
             margin = max(10, int((max(xs) - min(xs)) * 0.35))
@@ -1903,25 +2303,76 @@ class DeepStreamProcessor(BaseProcessor):
             height = max_height
         return x, y, width, height
 
+    def _primary_detection_key(self, tensor_meta: Any, frame_meta: Any) -> Optional[tuple]:
+        # pyds 래퍼는 단계마다 새로 생기므로 실제 텐서 버퍼와 프레임 식별값을 함께 대조한다.
+        layer = select_yolo_output(tensor_meta, pyds)
+        if layer is None:
+            return None
+        return (int(pyds.get_ptr(layer.buffer)), int(frame_meta.source_id), int(frame_meta.frame_num),
+                int(frame_meta.buf_pts), tensor_gie_id(tensor_meta, self._pose_gie_id))
+
+
+    def _get_primary_detection_lock(self) -> Any:
+        """__new__ 기반 경량 테스트에서도 캐시 락과 딕셔너리를 지연 초기화해 안전하게 반환한다."""
+        lock = getattr(self, "_primary_detection_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._primary_detection_lock = lock
+        if not hasattr(self, "_primary_detection_cache"):
+            self._primary_detection_cache = {}
+        return lock
+
+    def _consume_primary_detections(self, tensor_meta: Any, frame_meta: Any) -> List[Dict[str, Any]]:
+        key = self._primary_detection_key(tensor_meta, frame_meta)
+        with self._get_primary_detection_lock():
+            cached = self._primary_detection_cache.pop(key, None)
+        if cached is not None:
+            self._increment_stat("primary_postprocess_reused")
+            return cached
+        return self._detections_from_tensor(tensor_meta, frame_meta)
+
+
     def _inject_primary_person_object_meta(
         self, batch_meta: Any, frame_meta: Any, camera_name: str
     ) -> int:
         injected = 0
+        crop_enabled = bool(getattr(self, "_crop_pose_enabled", False))
+        primary_gie_id = self._person_gie_id if crop_enabled else self._pose_gie_id
         user_meta_list = frame_meta.frame_user_meta_list
         while user_meta_list is not None:
             user_meta = pyds.NvDsUserMeta.cast(user_meta_list.data)
             if user_meta.base_meta.meta_type == pyds.NVDSINFER_TENSOR_OUTPUT_META:
                 tensor_meta = pyds.NvDsInferTensorMeta.cast(user_meta.user_meta_data)
-                if tensor_gie_id(tensor_meta, self._pose_gie_id) == self._pose_gie_id:
-                    detections = self._filter_detections_for_camera(
-                        self._detections_from_tensor(tensor_meta, frame_meta), camera_name
-                    )
+                if tensor_gie_id(tensor_meta, primary_gie_id) == primary_gie_id:
+                    # Raw tensor(network-type=100)는 tracker의 탐지 완료 표시를 직접 연결한다.
+                    frame_meta.bInferDone = True
+                    self._increment_stat("primary_tensor_meta_count")
+                    detections = self._detections_from_tensor(tensor_meta, frame_meta)
+                    # tracker/SGIE 뒤에서도 같은 텐서를 다시 해석하므로 계산한 Python 결과만 잠시 보관한다.
+                    key = self._primary_detection_key(tensor_meta, frame_meta)
+                    if key is not None:
+                        with self._get_primary_detection_lock():
+                            self._primary_detection_cache[key] = detections
+                            while len(self._primary_detection_cache) > 64:
+                                self._primary_detection_cache.pop(next(iter(self._primary_detection_cache)))
+                    detections = self._filter_detections_for_camera(detections, camera_name)
                     for detection in detections:
                         if self._event_type_for_label(str(detection.get("label", ""))) != EventType.PERSON:
                             continue
+                        x, y, width, height = (
+                            detection["box"] if crop_enabled
+                            else self._pphuman_roi_for_detection(detection, frame_meta)
+                        )
+                        frame_width, frame_height = ds_element_config.streammux_dimensions()
+                        right = min(frame_width, x + width)
+                        bottom = min(frame_height, y + height)
+                        x, y = max(0, x), max(0, y)
+                        width, height = right - x, bottom - y
+                        if width <= 0 or height <= 0:
+                            continue
                         obj_meta = pyds.nvds_acquire_obj_meta_from_pool(batch_meta)
-                        x, y, width, height = self._pphuman_roi_for_detection(detection, frame_meta)
-                        obj_meta.unique_component_id = self._pose_gie_id
+                        obj_meta.unique_component_id = primary_gie_id
+                        obj_meta.object_id = 0xFFFFFFFFFFFFFFFF
                         obj_meta.class_id = int(detection.get("class_id", 0))
                         obj_meta.obj_label = str(detection.get("label") or "person")
                         obj_meta.confidence = float(detection.get("confidence", 0.0))
@@ -1930,6 +2381,19 @@ class DeepStreamProcessor(BaseProcessor):
                         obj_meta.rect_params.width = float(width)
                         obj_meta.rect_params.height = float(height)
                         pyds.nvds_add_obj_meta_to_frame(frame_meta, obj_meta, None)
+                        if (
+                            os.environ.get("DS_CROP_POSE_DIAGNOSTICS", "0") == "1"
+                            and int(getattr(self, "_primary_roi_diagnostic_count", 0)) < 3
+                        ):
+                            self._primary_roi_diagnostic_count = int(
+                                getattr(self, "_primary_roi_diagnostic_count", 0)
+                            ) + 1
+                            logger.info(
+                                "crop-pose ROI diagnostic: frame=%s box=%.1f,%.1f,%.1f,%.1f confidence=%.3f",
+                                getattr(frame_meta, "frame_num", None),
+                                float(x), float(y), float(width), float(height),
+                                float(obj_meta.confidence),
+                            )
                         injected += 1
             user_meta_list = getattr(user_meta_list, "next", None)
         return injected
@@ -1959,22 +2423,466 @@ class DeepStreamProcessor(BaseProcessor):
             feature_flags_for_camera=self._feature_flags_for_camera,
         )
 
+    def _get_live_detections_lock(self) -> Any:
+        """__new__ 기반 경량 테스트에서도 라이브 탐지 캐시 락을 지연 초기화해 안전하게 반환한다."""
+        lock = getattr(self, "_live_detections_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._live_detections_lock = lock
+        if not hasattr(self, "_live_detections"):
+            self._live_detections = {}
+        return lock
+
+    @staticmethod
+    def _bbox_iou(
+        box_a: Union[Tuple[float, float, float, float], List[float]],
+        box_b: Union[Tuple[float, float, float, float], List[float]],
+    ) -> float:
+        """[x, y, w, h] 형식 두 박스의 IoU를 계산해 동일 위치 중복 박스를 판별한다."""
+        ax1, ay1, aw, ah = float(box_a[0]), float(box_a[1]), float(box_a[2]), float(box_a[3])
+        bx1, by1, bw, bh = float(box_b[0]), float(box_b[1]), float(box_b[2]), float(box_b[3])
+        if aw <= 0.0 or ah <= 0.0 or bw <= 0.0 or bh <= 0.0:
+            return 0.0
+        ax2, ay2 = ax1 + aw, ay1 + ah
+        bx2, by2 = bx1 + bw, by1 + bh
+        ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+        ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+        iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+        inter = iw * ih
+        if inter <= 0.0:
+            return 0.0
+        union = aw * ah + bw * bh - inter
+        return inter / union if union > 0.0 else 0.0
+
+    def _record_live_detections(
+        self,
+        camera_name: str,
+        events: List[DetectionEvent],
+        *,
+        infer_done: bool = True,
+        zone_counts: Optional[Dict[str, int]] = None,
+    ) -> None:
+        """현재 추론 프레임의 정규화 bbox·라벨을 메모리 캐시에 갱신한다."""
+        # interval>0 건너뛰기 프레임에서 빈 목록으로 덮어쓰면 라이브 박스가 깜빡이므로 추론 완료 프레임만 비운다.
+        if not infer_done and not events:
+            return
+        frame_width, frame_height = ds_element_config.streammux_dimensions()
+        fw = float(max(1, frame_width))
+        fh = float(max(1, frame_height))
+        priority = {"fall_detected": 0, "head": 1, "helmet": 2, "person": 3}
+        fall_ids = {
+            ev.object_id
+            for ev in events
+            if ev.event_type == EventType.FALL_DETECTED and ev.object_id is not None
+        }
+        candidates: List[Dict[str, Any]] = []
+        for ev in events:
+            # 같은 추적 인물에 낙상과 일반 사람 박스가 동시에 생기면 낙상 표시만 남겨 중복을 줄인다.
+            if ev.event_type == EventType.PERSON and ev.object_id is not None and ev.object_id in fall_ids:
+                continue
+            bx = max(0.0, min(1.0, float(ev.x) / fw))
+            by = max(0.0, min(1.0, float(ev.y) / fh))
+            bw = max(0.0, min(1.0 - bx, float(ev.width) / fw))
+            bh = max(0.0, min(1.0 - by, float(ev.height) / fh))
+            if bw <= 0.0 or bh <= 0.0:
+                continue
+            label = ev.event_type.value
+            conf = max(0.0, min(1.0, float(ev.confidence)))
+            candidates.append({
+                "label": label,
+                "confidence": round(conf, 3),
+                "box": [round(bx, 4), round(by, 4), round(bw, 4), round(bh, 4)],
+                "object_id": ev.object_id,
+            })
+
+        # 방안 B: 비낙상 인물은 전신(person) 1개와 머리(head/helmet) 최대 1개를 분리 유지하되,
+        # 같은 object_id 또는 고중첩(IoU>=0.55) 내 동일 역할(body/head) 중복 박스는 최고 신뢰도 1개만 남긴다.
+        candidates.sort(
+            key=lambda item: (
+                0 if item["label"] == "fall_detected" else 1,
+                -item["confidence"],
+                priority.get(item["label"], 4),
+            )
+        )
+        items: List[Dict[str, Any]] = []
+        seen_role_by_id: set = set()
+        kept_by_role: Dict[str, List[List[float]]] = {"body": [], "head": []}
+        for item in candidates:
+            lbl = item["label"]
+            role = "body" if lbl in ("fall_detected", "person") else ("head" if lbl in ("head", "helmet") else None)
+            if role is not None:
+                oid = item["object_id"]
+                if oid is not None and (role, oid) in seen_role_by_id:
+                    continue
+                if any(self._bbox_iou(item["box"], prev_box) >= 0.55 for prev_box in kept_by_role[role]):
+                    continue
+                if oid is not None:
+                    seen_role_by_id.add((role, oid))
+                kept_by_role[role].append(item["box"])
+            items.append(item)
+
+        items.sort(key=lambda item: (priority.get(item["label"], 4), -item["confidence"]))
+        if len(items) > 32:
+            items = items[:32]
+        snapshot = {
+            "camera_id": camera_name,
+            "observed_at": time.time(),
+            "frame_width": int(frame_width),
+            "frame_height": int(frame_height),
+            "detections": items,
+            "zone_counts": dict(zone_counts or {}),
+        }
+        with self._get_live_detections_lock():
+            self._live_detections[camera_name] = snapshot
+
+    def _update_live_zone_counts(
+        self,
+        camera_name: str,
+        zone_counts: Dict[str, int],
+    ) -> None:
+        """프레임 최종 구역 평가에서 계산된 인파 카운트를 라이브 탐지 스냅샷에 원자 반영한다."""
+        counts = dict(zone_counts or {})
+        with self._get_live_detections_lock():
+            entry = self._live_detections.get(camera_name)
+            if entry is not None:
+                entry["zone_counts"] = counts
+            elif counts:
+                frame_width, frame_height = ds_element_config.streammux_dimensions()
+                self._live_detections[camera_name] = {
+                    "camera_id": camera_name,
+                    "observed_at": time.time(),
+                    "frame_width": int(frame_width),
+                    "frame_height": int(frame_height),
+                    "detections": [],
+                    "zone_counts": counts,
+                }
+
+    def get_live_detections(self, camera_id: Optional[str] = None) -> Dict[str, Any]:
+        """루프백 /detections 조회용 최신 프레임 탐지 스냅샷을 반환한다."""
+        with self._get_live_detections_lock():
+            if camera_id is not None:
+                entry = self._live_detections.get(camera_id)
+                cameras = {camera_id: dict(entry)} if entry is not None else {}
+            else:
+                cameras = {cam: dict(entry) for cam, entry in self._live_detections.items()}
+        return {"cameras": cameras, "server_time": time.time()}
+
     def _emit_tensor_events(
-        self, batch_meta: Any, frame_meta: Any, camera_name: str
+        self, batch_meta: Any, frame_meta: Any, camera_name: str,
+        emit: Optional[Callable[[str, List[DetectionEvent]], None]] = None,
     ) -> int:
         """텐서 메타 기반 이벤트 생성/후처리를 수행하고 처리 건수를 반환한다."""
-        return emit_tensor_events(
+        # 배치 처리 시 기본·보조 모델 출력을 같은 프레임에서 먼저 대조한다.
+        raw_emit = self._apply_existing_event_pipeline if emit is None else emit
+        # 테스트 등에서 인스턴스의 _apply_existing_event_pipeline을 2인자 콜백으로 대체한 경우에는
+        # skip_zones 키워드 인자를 강제하지 않고 기존 콜백 계약을 그대로 존중한다.
+        use_unified_zones = (
+            emit is None
+            and getattr(self._apply_existing_event_pipeline, "__func__", None)
+            is DeepStreamProcessor._apply_existing_event_pipeline
+        )
+        frame_events: List[DetectionEvent] = []
+        zone_inputs: List[DetectionEvent] = []
+
+        def _collect_emit(cam: str, evs: List[DetectionEvent]) -> None:
+            if evs:
+                frame_events.extend(evs)
+            if use_unified_zones:
+                filtered = self._apply_existing_event_pipeline(cam, evs, skip_zones=True)
+                if filtered:
+                    zone_inputs.extend(filtered)
+            else:
+                raw_emit(cam, evs)
+
+        detected = emit_tensor_events(
             batch_meta=batch_meta,
             frame_meta=frame_meta,
             camera_name=camera_name,
             pyds_module=pyds,
-            detections_from_tensor=self._detections_from_tensor,
+            detections_from_tensor=self._consume_primary_detections,
             add_osd_overlays=self._add_osd_overlays,
-            apply_existing_event_pipeline=self._apply_existing_event_pipeline,
+            apply_existing_event_pipeline=_collect_emit,
             feature_flags_for_camera=self._feature_flags_for_camera,
             event_type_for_label=self._event_type_for_label,
             object_meta_events_for_frame=self._object_meta_events_from_frame,
         )
+        if self._crop_pose_enabled:
+            detected += self._emit_crop_pose_events(batch_meta, frame_meta, camera_name, _collect_emit)
+        detected += self._emit_helmet_object_events(batch_meta, frame_meta, camera_name, _collect_emit)
+        infer_done = bool(getattr(frame_meta, "bInferDone", True))
+        zone_counts = (
+            self._evaluate_frame_zones(camera_name, zone_inputs, infer_done=infer_done)
+            if use_unified_zones
+            else {}
+        )
+        self._record_live_detections(
+            camera_name,
+            frame_events,
+            infer_done=infer_done,
+            zone_counts=zone_counts,
+        )
+        return detected
+
+    def _emit_helmet_object_events(
+        self, batch_meta: Any, frame_meta: Any, camera_name: str,
+        emit: Optional[Callable[[str, List[DetectionEvent]], None]] = None,
+    ) -> int:
+        """안전모 객체 SGIE 출력을 부모 ROI에서 mux 좌표로 복원해 전달한다."""
+        if not self._feature_flags_for_camera(camera_name).get("use_helmet"):
+            return 0
+        raw_candidates: List[Dict[str, Any]] = []
+        frame_width, frame_height = ds_element_config.streammux_dimensions()
+        max_upright_cy = float(os.environ.get("DS_HELMET_MAX_UPRIGHT_CENTER_Y", "0.55"))
+        l_obj = getattr(frame_meta, "obj_meta_list", None)
+        while l_obj is not None:
+            try:
+                obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
+            except StopIteration:
+                break
+            rect = obj_meta.rect_params
+            roi_w, roi_h = int(round(float(rect.width))), int(round(float(rect.height)))
+            roi_size = (roi_w, roi_h)
+            is_upright_roi = roi_h >= roi_w * 1.2
+            best_for_roi: Optional[Dict[str, Any]] = None
+            l_user = getattr(obj_meta, "obj_user_meta_list", None)
+            while l_user is not None and min(roi_size) > 0:
+                try:
+                    user_meta = pyds.NvDsUserMeta.cast(l_user.data)
+                except StopIteration:
+                    break
+                if user_meta.base_meta.meta_type == pyds.NVDSINFER_TENSOR_OUTPUT_META:
+                    tensor = pyds.NvDsInferTensorMeta.cast(user_meta.user_meta_data)
+                    # 명시적인 helmet GIE만 처리해 pose·속성 텐서를 중복 해석하지 않는다.
+                    if tensor_gie_id(tensor, -1) == self._helmet_gie_id:
+                        for detection in self._detections_from_tensor(
+                            tensor, frame_meta, roi_size=roi_size
+                        ):
+                            rx, ry, width, height = detection["box"]
+                            # 직립 인물 ROI에서는 하단(허리·손·다리) 오탐을 제외하고, 가로형(숙임·낙상) ROI는 전체를 허용한다.
+                            if is_upright_roi and (float(ry) + float(height) * 0.5) > float(roi_h) * max_upright_cy:
+                                continue
+                            x = rx + int(round(float(rect.left)))
+                            y = ry + int(round(float(rect.top)))
+                            right, bottom = min(frame_width, x + width), min(frame_height, y + height)
+                            x, y = max(0, x), max(0, y)
+                            if right <= x or bottom <= y:
+                                continue
+                            object_id = int(getattr(obj_meta, "object_id", -1))
+                            candidate = dict(detection)
+                            candidate.update(
+                                box=(x, y, right - x, bottom - y),
+                                frame_width=frame_width, frame_height=frame_height,
+                                object_id=(None if object_id < 0 or object_id == 0xFFFFFFFFFFFFFFFF
+                                           else object_id),
+                            )
+                            # 사람 1명의 ROI에서는 최고 신뢰도 안전모/머리 검출 1개만 채택해 중복 박스를 막는다.
+                            if best_for_roi is None or float(candidate.get("confidence", 0.0)) > float(
+                                best_for_roi.get("confidence", 0.0)
+                            ):
+                                best_for_roi = candidate
+                try:
+                    l_user = l_user.next
+                except StopIteration:
+                    break
+            if best_for_roi is not None:
+                raw_candidates.append(best_for_roi)
+            try:
+                l_obj = l_obj.next
+            except StopIteration:
+                break
+
+        # 인접·중첩 인물 ROI에서 같은 물리적 머리가 중복 복원되지 않도록 object_id 및 IoU 기준으로 정리한다.
+        raw_candidates.sort(key=lambda d: -float(d.get("confidence", 0.0)))
+        detections: List[Dict[str, Any]] = []
+        seen_ids: set = set()
+        for cand in raw_candidates:
+            oid = cand.get("object_id")
+            if oid is not None and oid in seen_ids:
+                continue
+            if any(self._bbox_iou(cand["box"], prev["box"]) >= 0.55 for prev in detections):
+                continue
+            if oid is not None:
+                seen_ids.add(oid)
+            detections.append(cand)
+        detections = self._filter_detections_for_camera(detections, camera_name)
+        events = detections_to_events(
+            detections, camera_name=camera_name,
+            source_id=int(frame_meta.source_id), frame_num=int(frame_meta.frame_num),
+            timestamp_factory=time.time, frame_width=frame_width, frame_height=frame_height,
+            event_type_for_label=self._event_type_for_label,
+        )
+        if events:
+            for event in events:
+                event.metadata["frame_identity"] = read_frame_identity(frame_meta, camera_name)
+            self._add_osd_overlays(batch_meta, frame_meta, detections)
+            if emit is None:
+                emit = self._apply_existing_event_pipeline
+            emit(camera_name, events)
+        return len(events)
+
+    def _emit_crop_pose_events(
+        self, batch_meta: Any, frame_meta: Any, camera_name: str,
+        emit: Optional[Callable[[str, List[DetectionEvent]], None]] = None,
+    ) -> int:
+        """사람 객체의 SGIE tensor에서 pose를 복원해 낙상 이벤트를 만든다.
+
+        Secondary GIE tensor는 일반적으로 frame_user_meta_list가 아니라
+        부모 사람 객체의 obj_user_meta_list에 저장된다. ROI 크기로 YOLO
+        letterbox 좌표를 먼저 복원한 뒤 부모 ROI 원점을 더해 mux 좌표로
+        변환한다.
+        """
+        events: List[DetectionEvent] = []
+        frame_width, frame_height = ds_element_config.streammux_dimensions()
+        l_obj = getattr(frame_meta, "obj_meta_list", None)
+        diagnostic = (
+            os.environ.get("DS_CROP_POSE_DIAGNOSTICS", "0") == "1"
+            and int(getattr(self, "_crop_pose_diagnostic_frames", 0)) < 3
+            and l_obj is not None
+        )
+        if diagnostic:
+            self._crop_pose_diagnostic_frames = getattr(self, "_crop_pose_diagnostic_frames", 0) + 1
+        while l_obj is not None:
+            try:
+                obj_meta = pyds.NvDsObjectMeta.cast(l_obj.data)
+            except StopIteration:
+                break
+            if int(getattr(obj_meta, "class_id", -1)) == 0:
+                self._increment_stat("crop_pose_person_objects")
+                rect = obj_meta.rect_params
+                roi_width = max(1, int(round(float(rect.width))))
+                roi_height = max(1, int(round(float(rect.height))))
+                l_user = getattr(obj_meta, "obj_user_meta_list", None)
+                if diagnostic:
+                    logger.info("crop-pose diagnostic: frame=%s component=%s class=%s roi=%sx%s user_meta=%s",
+                                frame_meta.frame_num, getattr(obj_meta, "unique_component_id", None),
+                                obj_meta.class_id, roi_width, roi_height, l_user is not None)
+                while l_user is not None:
+                    try:
+                        user_meta = pyds.NvDsUserMeta.cast(l_user.data)
+                    except StopIteration:
+                        break
+                    if user_meta.base_meta.meta_type == pyds.NVDSINFER_TENSOR_OUTPUT_META:
+                        tensor_meta = pyds.NvDsInferTensorMeta.cast(user_meta.user_meta_data)
+                        gie_id = tensor_gie_id(tensor_meta, self._pose_gie_id)
+                        if diagnostic:
+                            logger.info("crop-pose diagnostic: tensor_gie=%s layers=%s", gie_id,
+                                        getattr(tensor_meta, "num_output_layers", None))
+                        has_explicit_gie_id = any(
+                            getattr(tensor_meta, attr_name, None) is not None
+                            for attr_name in ("unique_id", "gie_unique_id")
+                        )
+                        if gie_id == self._pose_gie_id:
+                            self._increment_stat("crop_pose_tensor_meta_count")
+                            detections: List[Dict[str, Any]] = []
+                            layer = select_yolo_output(tensor_meta, pyds)
+                            output = layer_to_numpy(layer, pyds) if layer is not None else None
+                            if diagnostic:
+                                max_confidence = None
+                                if output is not None and getattr(output, "ndim", 0) == 2:
+                                    confidence_values = (
+                                        output[4]
+                                        if output.shape[0] < output.shape[1]
+                                        else output[:, 4]
+                                    )
+                                    if getattr(confidence_values, "size", 0):
+                                        max_confidence = float(confidence_values.max())
+                                logger.info(
+                                    "crop-pose diagnostic: output_shape=%s max_confidence=%s threshold=%.3f",
+                                    getattr(output, "shape", None),
+                                    max_confidence,
+                                    self._confidence_by_gie.get(
+                                        self._pose_gie_id, self._yolo_conf_threshold
+                                    ),
+                                )
+                            if output is not None:
+                                detections = detections_from_yolo_output(
+                                    output,
+                                    task="pose",
+                                    gie_id=self._pose_gie_id,
+                                    labels=self._yolo_labels,
+                                    frame_width=roi_width,
+                                    frame_height=roi_height,
+                                    confidence_threshold=self._confidence_by_gie.get(
+                                        self._pose_gie_id, self._yolo_conf_threshold
+                                    ),
+                                    class_ids_filter={0},
+                                    input_size=float(os.environ.get("DS_POSE_INPUT_SIZE", "640")),
+                                    iou_threshold=self._yolo_iou_threshold,
+                                    max_detections=1,
+                                    fall_checker=self._is_fall_pose,
+                                    person_pose_validator=self._is_valid_person_pose,
+                                    postprocess_mode=self._yolo_postprocess_mode,
+                                )
+                                if detections:
+                                    self._crop_pose_results += 1
+                                    detection = detections[0]
+                                    keypoints = restore_crop_keypoints(
+                                        detection.get("keypoints"),
+                                        (
+                                            int(round(float(rect.left))),
+                                            int(round(float(rect.top))),
+                                            int(round(float(rect.left + rect.width))),
+                                            int(round(float(rect.top + rect.height))),
+                                        ),
+                                        frame_width=frame_width,
+                                        frame_height=frame_height,
+                                    )
+                                    detection = dict(detection)
+                                    detection["box"] = (
+                                        int(round(float(rect.left))),
+                                        int(round(float(rect.top))),
+                                        roi_width,
+                                        roi_height,
+                                    )
+                                    detection["keypoints"] = keypoints
+                                    detection["object_id"] = int(getattr(obj_meta, "object_id", -1))
+                                    if detection["object_id"] < 0 or detection["object_id"] == 0xFFFFFFFFFFFFFFFF:
+                                        detection["object_id"] = None
+                                    events.extend(
+                                        detections_to_events(
+                                            [detection],
+                                            camera_name=camera_name,
+                                            source_id=int(frame_meta.source_id),
+                                            frame_num=int(frame_meta.frame_num),
+                                            timestamp_factory=time.time,
+                                            frame_width=frame_width,
+                                            frame_height=frame_height,
+                                            event_type_for_label=self._event_type_for_label,
+                                        )
+                                    )
+                            if has_explicit_gie_id or detections:
+                                break
+                    try:
+                        l_user = l_user.next
+                    except StopIteration:
+                        break
+            try:
+                l_obj = l_obj.next
+            except StopIteration:
+                break
+        events = self._filter_events_for_camera(events, camera_name)
+        if events:
+            for event in events:
+                event.metadata["frame_identity"] = read_frame_identity(frame_meta, camera_name)
+            self._add_osd_overlays(
+                batch_meta,
+                frame_meta,
+                [
+                    {
+                        "box": (event.x, event.y, event.width, event.height),
+                        "label": event.class_name,
+                        "confidence": event.confidence,
+                        "keypoints": event.keypoints,
+                        "is_fall": event.event_type == EventType.FALL_DETECTED,
+                        "fall_score": (event.metadata or {}).get("fall_score"),
+                    }
+                    for event in events
+                ],
+            )
+            if emit is None:
+                emit = self._apply_existing_event_pipeline
+            emit(camera_name, events)
+        return sum(1 for event in events if event.event_type != EventType.FALL_DETECTED)
 
     def _object_meta_events_from_frame(
         self,
@@ -2023,35 +2931,38 @@ class DeepStreamProcessor(BaseProcessor):
         )
 
     def _on_preview_sample(self, sink: Any) -> Any:
-        """appsink 샘플을 읽어 카메라별 최신 프레임 캐시에 저장한다."""
-        result = process_preview_sample(
+        """native 카메라/프레임 식별자가 확인된 샘플만 저장한다."""
+        return process_preview_sample(
             sink=sink,
             preview_store=self._preview_store,
             preview_camera_id=getattr(self, "_preview_camera_id", None),
             cameras=getattr(self, "_cameras", {}),
             gst_module=Gst,
+            read_frame_identity=lambda buffer: read_single_preview_identity(
+                buffer, pyds_module=pyds, pad_to_camera=self._pad_to_camera
+            ),
+            on_frame_stored=self._on_preview_frame_stored,
+            record_stat=self._increment_stat,
         )
+
+    def _on_preview_frame_stored(self, camera_id: str, frame: Any, identity: Optional[dict] = None) -> None:
+        if identity is not None:
+            self._context_worker.accept_frame(camera_id, frame, identity)
+        # 영상 clip 버퍼는 아직 camera별 저장소가 아니므로 단일 입력만 허용한다.
+        if len(self._cameras) != 1:
+            return
         try:
-            camera_id = getattr(self, "_preview_camera_id", None) or next(
-                iter(getattr(self, "_cameras", {}).keys()),
-                None,
-            )
-            if camera_id:
-                frame = self.get_camera_frame(camera_id, copy_frame=False)
-                if frame is not None:
-                    self._falldata_aux.add_frame(frame)
-                    if self._env_bool("FALLDATA_AUX_SHADOW_ALL_WINDOWS", False):
-                        now = time.monotonic()
-                        last_at = self._falldata_shadow_last_at.get(camera_id, 0.0)
-                        if now - last_at >= self._falldata_shadow_interval_sec:
-                            if self._fall_shadow_recorder().submit_shadow_window(
-                                self._falldata_aux_queue,
-                                camera_id,
-                            ):
-                                self._falldata_shadow_last_at[camera_id] = now
+            self._falldata_aux.add_frame(frame)
+            if self._env_bool("FALLDATA_AUX_SHADOW_ALL_WINDOWS", False):
+                now = time.monotonic()
+                last_at = self._falldata_shadow_last_at.get(camera_id, 0.0)
+                if now - last_at >= self._falldata_shadow_interval_sec:
+                    if self._fall_shadow_recorder().submit_shadow_window(
+                        self._falldata_aux_queue, camera_id
+                    ):
+                        self._falldata_shadow_last_at[camera_id] = now
         except Exception as exc:
             logger.debug("falldata aux preview frame 추가 실패: %s", exc)
-        return result
 
     def _build_pipeline(self) -> None:
         """GStreamer 파이프라인을 조립한다.
@@ -2110,8 +3021,14 @@ class DeepStreamProcessor(BaseProcessor):
         validate_pipeline_prerequisites(
             deepstream_loaded=_ensure_deepstream_loaded(),
             has_cameras=bool(self._cameras),
-            infer_config_exists=_INFER_CONFIG.exists(),
-            infer_config_path=_INFER_CONFIG,
+            infer_config_exists=(
+                _PERSON_INFER_CONFIG.exists()
+                if self._crop_pose_enabled
+                else _INFER_CONFIG.exists()
+            ),
+            infer_config_path=(
+                _PERSON_INFER_CONFIG if self._crop_pose_enabled else _INFER_CONFIG
+            ),
         )
         primary_enabled, helmet_enabled, pphuman_enabled = self._inference_topology_signature()
 
@@ -2130,6 +3047,9 @@ class DeepStreamProcessor(BaseProcessor):
         if not source_entries:
             raise RuntimeError("DeepStream 파이프라인을 만들 지원 소스가 없습니다.")
         self._preview_camera_id = source_entries[0][1]
+        for camera_id in self._cameras:
+            self._reset_camera_tracking_state(camera_id)
+        self._primary_frame_metrics.reset(self._cameras)
 
         n_cams = len(source_entries)
         output_elements = self._create_output_elements()
@@ -2142,6 +3062,10 @@ class DeepStreamProcessor(BaseProcessor):
             primary_enabled=primary_enabled,
             helmet_enabled=helmet_enabled,
             pphuman_enabled=pphuman_enabled,
+            pose_enabled=self._crop_pose_enabled,
+            # Primary tensor probe가 추가한 Person ROI는 nvtracker에서 제거될 수
+            # 있으므로 crop-Pose 경로는 기존 synthetic IoU ID를 사용한다.
+            tracker_enabled=not self._crop_pose_enabled,
             output_elements=output_elements,
             preview_elements=preview_elements,
         )
@@ -2156,14 +3080,27 @@ class DeepStreamProcessor(BaseProcessor):
         )
         add_pipeline_elements(pipeline, elements)
 
+        self._model_inference_metrics.reset(
+            self._cameras,
+            {
+                "primary": elements.nvinfer,
+                "pose": elements.pose_infer,
+                "attributes": elements.pphuman_infer,
+                "helmet": elements.helmet_infer,
+            },
+        )
+
         probe_element = link_deepstream_pipeline_path(
             elements,
             link_or_raise=self._link_or_raise,
             gst_module=Gst,
             primary_probe_callback=self._on_primary_tensor_probe,
+            primary_metrics_callback=self._on_primary_metrics_probe,
             link_preview_branch=self._link_preview_branch,
             pphuman_gie_id=self._pphuman_gie_id,
             pphuman_infer_config=self._resolve_pphuman_infer_config(),
+            pose_gie_id=int(os.environ.get("DS_POSE_GIE_ID", "2")),
+            pose_infer_config=_POSE_SGIE_INFER_CONFIG if self._crop_pose_enabled else None,
         )
 
         attach_camera_sources_batch(
@@ -2183,6 +3120,7 @@ class DeepStreamProcessor(BaseProcessor):
             gst_module=Gst,
             on_pad_probe=self._on_pad_probe,
             on_bus_message=self._on_bus_message,
+            on_stream_event=self._on_stream_event,
         )
 
         self._pipeline = pipeline
@@ -2197,26 +3135,19 @@ class DeepStreamProcessor(BaseProcessor):
         )
 
     def _stop_runtime_loop(self) -> None:
-        """버스 오류/EOS 수신 시 메인 루프와 런타임 종료 플래그를 정리한다."""
+        """버스 오류/EOS 수신 시 메인 루프와 런타임 종료 플래그를 정리한다.
+
+        카메라를 식별하지 못해 재시도 없이 전체가 멈추는 경우만 호출된다(I20).
+        """
+        self._increment_stat("source_unidentified_stop")
         self.stop_event.set()
         if self._main_loop is not None:
             self._main_loop.quit()
 
     def _on_bus_message(self, bus: Any, message: Any) -> bool:
-        """GLib 메인 루프 버스 메시지 핸들러.
+        """버스 메시지의 로그·소스 복구·종료 처리를 공통 핸들러에 위임한다.
 
-        Args:
-            bus: Gst.Bus 인스턴스
-            message: Gst.Message 인스턴스
-
-        Returns:
-            True 를 반환해야 GLib 이 핸들러를 계속 호출함
-
-        구현 체크리스트:
-          [ ] Gst.MessageType.EOS → self._main_loop.quit()
-          [ ] Gst.MessageType.ERROR → err, debug 파싱 후 로그 → quit()
-          [ ] Gst.MessageType.WARNING → 경고 로그만
-          [ ] 카메라별 EOS(소스 종료) → enqueue_camera_retry() 호출
+        재시작·종료·통계 콜백을 전달하고 공통 핸들러의 반환값을 유지한다.
         """
         return handle_bus_message(
             cameras=self._cameras,
@@ -2228,52 +3159,98 @@ class DeepStreamProcessor(BaseProcessor):
             monotonic_now=time.monotonic,
             request_pipeline_restart_cb=self._request_pipeline_restart,
             stop_runtime_cb=self._stop_runtime_loop,
+            record_stat_cb=self._increment_stat,
+            require_process_restart_cb=self._require_process_restart,
         )
+
+    def _require_process_restart(self, reason: str) -> None:
+        # 최초 치명적 사유를 유지해 뒤따르는 소스 오류가 원인을 덮지 않게 한다.
+        if not getattr(self, "process_restart_reason", ""):
+            self.process_restart_reason = reason
+            logger.critical("DeepStream 프로세스 재실행 필요: %s", reason)
+
+    def _on_stream_event(self, pad: Any, info: Any, user_data: Any) -> Any:
+        """직렬화된 native reset을 다음 출력 프레임보다 먼저 처리한다."""
+        event = info.get_event()
+        # DeepStream gst-nvevent.h: GST_EVENT_MAKE_TYPE(404, downstream |
+        # serialized | sticky | sticky_multi). GObject enum에는 등록되지 않는다.
+        if event is None or int(event.type) != ((404 << 8) | 30):
+            return Gst.PadProbeReturn.OK
+        self._increment_stat("source_stream_reset_events")
+        structure = event.get_structure()
+        valid, source_id = structure.get_uint("source-id") if structure else (False, 0)
+        camera_id = self._pad_to_camera.get(source_id) if valid else None
+        if camera_id is None:
+            self._increment_stat("source_stream_reset_unidentified")
+            logger.warning("DeepStream stream reset 카메라 식별 실패: source_id=%s", source_id)
+            return Gst.PadProbeReturn.OK
+        self._reset_camera_tracking_state(camera_id)
+        logger.info("[%s] native stream reset: 추적·Pose 상태 초기화", camera_id)
+        return Gst.PadProbeReturn.OK
+
+    def _on_primary_metrics_probe(self, pad: Any, info: Any, user_data: Any) -> Any:
+        """후속 SGIE가 메타를 변경하기 전에 주 추론 여부를 관측한다."""
+        try:
+            buffer = info.get_buffer()
+            if buffer is not None:
+                batch_meta = pyds.gst_buffer_get_nvds_batch_meta(hash(buffer))
+                if batch_meta is not None:
+                    self._primary_frame_metrics.record_batch(
+                        batch_meta,
+                        pyds_module=pyds,
+                        pad_to_camera=self._pad_to_camera,
+                        primary_element=pad.get_parent_element(),
+                    )
+        except Exception as exc:
+            self._increment_stat("primary_metrics_errors")
+            logger.debug("Primary FPS 계측 실패: %s", exc)
+        return Gst.PadProbeReturn.OK
 
     def _on_primary_tensor_probe(
         self, pad: Any, info: Any, user_data: Any
     ) -> Any:  # Gst.PadProbeReturn
-        """primary nvinfer src pad probe — pphuman SGIE 활성 시 passthrough 역할.
-
-        pphuman_infer가 활성화된 경우, 주 탐지(YOLO tensor)는 pphuman_infer
-        src pad의 _on_pad_probe에서 처리된다. 이 probe는 primary GIE 직후
-        버퍼가 올바르게 흐르는지 확인하는 passthrough 역할만 한다.
-        """
+        """Primary Person/Pose tensor를 tracker/SGIE용 객체 메타로 등록한다."""
+        buffer = info.get_buffer()
+        if buffer is None:
+            return Gst.PadProbeReturn.OK
+        batch_meta = pyds.gst_buffer_get_nvds_batch_meta(hash(buffer))
+        if batch_meta is None:
+            return Gst.PadProbeReturn.OK
+        node = batch_meta.frame_meta_list
+        while node is not None:
+            try:
+                frame_meta = pyds.NvDsFrameMeta.cast(node.data)
+                camera_name = self._pad_to_camera.get(frame_meta.source_id, "unknown")
+                self._increment_stat("primary_probe_frames")
+                injected = self._inject_primary_person_object_meta(
+                    batch_meta, frame_meta, camera_name
+                )
+                self._increment_stat("primary_person_rois", injected)
+                if (
+                    os.environ.get("DS_CROP_POSE_DIAGNOSTICS", "0") == "1"
+                    and int(getattr(self, "_primary_probe_diagnostic_frames", 0)) < 3
+                ):
+                    self._primary_probe_diagnostic_frames = int(
+                        getattr(self, "_primary_probe_diagnostic_frames", 0)
+                    ) + 1
+                    logger.info(
+                        "crop-pose primary diagnostic: frame=%s tensor_meta=%s injected_rois=%s",
+                        getattr(frame_meta, "frame_num", None),
+                        getattr(frame_meta, "frame_user_meta_list", None) is not None,
+                        injected,
+                    )
+                node = node.next
+            except StopIteration:
+                break
         return Gst.PadProbeReturn.OK
 
     def _on_pad_probe(
         self, pad: Any, info: Any, camera_id: str
     ) -> Any:  # Gst.PadProbeReturn
-        """nvinfer 출력 패드 프로브 콜백 — bbox 메타데이터 → DetectionEvent 변환.
+        """배치 메타데이터를 계측하고 카메라별 이벤트 후처리로 전달한다.
 
-        Args:
-            pad:       Gst.Pad (nvinfer src pad)
-            info:      Gst.PadProbeInfo
-            camera_id: 사용하지 않음 — frame_meta.source_id 로 카메라 구분
-
-        Returns:
-            Gst.PadProbeReturn.OK
-
-        [다중 카메라 핵심]
-          배치 내 각 프레임은 frame_meta.source_id 로 어느 카메라에서 왔는지 구분:
-            frame_meta.source_id  →  nvstreammux 의 pad_id (sink_0, sink_1, ...)
-            pad_id → camera_id 역매핑:
-              _pad_to_camera = {info["pad_id"]: cam_id for cam_id, info in self._cameras.items()}
-              cam_id = _pad_to_camera.get(frame_meta.source_id, "unknown")
-
-        구현 체크리스트:
-          [ ] info.get_buffer() → Gst.Buffer
-          [ ] pyds.gst_buffer_get_nvds_batch_meta(hash(buffer)) 로 배치 메타 추출
-          [ ] frame_meta_list 순회 → NvDsFrameMeta
-          [ ] frame_meta.source_id → pad_id → camera_id 역매핑
-          [ ] object_meta_list 순회 → NvDsObjectMeta
-          [ ] NvDsObjectMeta.rect_params → x, y, width, height (절대 좌표)
-          [ ] NvDsObjectMeta.class_id → EventType 매핑
-          [ ] NvDsObjectMeta.confidence → DetectionEvent.confidence
-          [ ] NvDsObjectMeta.object_id → track ID (nvtracker 결과)
-          [ ] NvDsObjectMeta.classifier_meta_list → 헬멧 분류 결과
-          [ ] DetectionEvent 생성 후 _enqueue_event() 로 디바운싱/큐 적재
-          [ ] self._frames_processed += 1
+        콜백 인자 camera_id 대신 각 프레임의 source_id와 _pad_to_camera로
+        카메라를 구분해야 다중 입력 배치의 이벤트가 섞이지 않는다.
         """
         buffer = info.get_buffer()
         if buffer is None:
@@ -2282,6 +3259,41 @@ class DeepStreamProcessor(BaseProcessor):
         batch_meta = pyds.gst_buffer_get_nvds_batch_meta(hash(buffer))
         if batch_meta is None:
             return Gst.PadProbeReturn.OK
+
+        model_metrics = getattr(self, "_model_inference_metrics", None)
+        if model_metrics is not None:
+            try:
+                model_metrics.record_batch(
+                    batch_meta, pyds_module=pyds, pad_to_camera=self._pad_to_camera
+                )
+            except Exception as exc:
+                self._increment_stat("model_metrics_errors")
+                logger.debug("GIE 출력 메타 계측 실패: %s", exc)
+
+        previous_frames = self._frames_processed
+        # 배치 프레임에서 pose·helmet·object_meta 그룹을 모두 병합·필터링한 뒤 finish_frame 시점에
+        # ZoneManager를 프레임당 정확히 1회만 호출해 이중 호출에 의한 진입/이탈 폭주와 인파 카운트 초기화를 막는다.
+        frame_zone_inputs: Dict[str, List[DetectionEvent]] = {}
+        frame_infer_done: Dict[str, bool] = {}
+
+        def _prepare_frame_with_zones(frame_meta: Any, camera_name: str) -> None:
+            frame_zone_inputs[camera_name] = []
+            frame_infer_done[camera_name] = bool(getattr(frame_meta, "bInferDone", True))
+            self._context_worker.stamp_frame(frame_meta, camera_name)
+
+        def _apply_pipeline_defer_zones(camera_name: str, events: List[DetectionEvent]) -> None:
+            filtered = self._apply_existing_event_pipeline(camera_name, events, skip_zones=True)
+            if filtered:
+                frame_zone_inputs.setdefault(camera_name, []).extend(filtered)
+
+        def _finish_frame_with_zones(frame_meta: Any, camera_name: str) -> None:
+            try:
+                inputs = frame_zone_inputs.pop(camera_name, [])
+                infer_done = frame_infer_done.pop(camera_name, bool(getattr(frame_meta, "bInferDone", True)))
+                counts = self._evaluate_frame_zones(camera_name, inputs, infer_done=infer_done)
+                self._update_live_zone_counts(camera_name, counts)
+            finally:
+                self._context_worker.finish_frame(frame_meta, camera_name)
 
         self._frames_processed, self._tensor_probe_warned = process_batch_frames(
             batch_meta=batch_meta,
@@ -2293,21 +3305,21 @@ class DeepStreamProcessor(BaseProcessor):
             cleanup_callback=self._cleanup_event_filters,
             emit_tensor_events_for_frame=self._emit_tensor_events,
             object_meta_events_for_frame=self._object_meta_events_from_frame,
-            apply_existing_event_pipeline=self._apply_existing_event_pipeline,
+            apply_existing_event_pipeline=_apply_pipeline_defer_zones,
             tensor_warn_log=self._log_tensor_probe_waiting,
+            prepare_frame=_prepare_frame_with_zones,
+            finish_frame=_finish_frame_with_zones,
         )
+        if self._frames_processed > previous_frames:
+            # 프레임이 실제 처리된 경우만 갱신하며 API 응답/빈 배치로는 갱신하지 않는다.
+            self._last_frame_processed_at = time.monotonic()
 
         return Gst.PadProbeReturn.OK
 
     def _publish_loop(self) -> None:
-        """event_queue 에서 DetectionEvent 를 꺼내 MQTT 로 발행하는 스레드.
+        """이벤트 큐를 소비하며 공통 발행 루프의 종료·저장 정책을 적용한다.
 
-        구현 체크리스트:
-          [ ] while self.running: event_queue.get(timeout=1.0)
-          [ ] MQTT 토픽: f"{topic_prefix}/{camera_id}/{event.event_type.value}"
-          [ ] publish_queue_item() 로 DetectionEvent/dict 발행
-          [ ] 성공 시 events_sent, 실패 시 events_failed 증가
-          [ ] queue.Empty 예외는 continue 로 처리
+        영속 접수를 사용할 때는 큐의 접수 참조를 전달해 저장된 원본을 발행한다.
         """
         logger.info("MQTT 발행 스레드 시작")
         run_publish_loop(
@@ -2318,6 +3330,7 @@ class DeepStreamProcessor(BaseProcessor):
             mqtt_publish=self._mqtt_publish,
             event_publisher=self.event_publisher,
             increment_stat=self._increment_stat,
+            video_ingest=getattr(self, "_video_ingest", None),
         )
         logger.info("MQTT 발행 스레드 종료")
 
@@ -2327,7 +3340,8 @@ class DeepStreamProcessor(BaseProcessor):
         logger.info(
             "DeepStream stats: frames=%s frame_dropped=%s "
             "events_detected=%s sent=%s filtered=%s event_dropped=%s failed=%s cameras=%s "
-            "yolo_postprocess=%s avg_ms=%.3f max_ms=%.3f calls=%s",
+            "yolo_postprocess=%s avg_ms=%.3f max_ms=%.3f calls=%s "
+            "crop_path=%s/%s/%s/%s/%s/%s",
             stats["frames_processed"],
             stats["frames_dropped"],
             stats["events_detected"],
@@ -2340,8 +3354,13 @@ class DeepStreamProcessor(BaseProcessor):
             stats["yolo_postprocess_avg_ms"],
             stats["yolo_postprocess_max_ms"],
             stats["yolo_postprocess_calls"],
+            stats.get("primary_probe_frames", 0),
+            stats.get("primary_tensor_meta_count", 0),
+            stats.get("primary_person_rois", 0),
+            stats.get("crop_pose_person_objects", 0),
+            stats.get("crop_pose_tensor_meta_count", 0),
+            stats.get("crop_pose_results", 0),
         )
-
 
     def release_all_cameras(self) -> None:
         """호환 인터페이스용으로 전체 카메라 처리를 중지한다."""

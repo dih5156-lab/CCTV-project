@@ -1,0 +1,20 @@
+[Unit]
+Description=CCTV Edge Automatic Orchestration Daemon (%i)
+After=network-online.target cctv-edge-orchestration@%i.service
+Wants=network-online.target cctv-edge-orchestration@%i.service
+
+[Service]
+Type=simple
+User=sawwave
+Group=sawwave
+WorkingDirectory=/home/sawwave/product-acd-handoff-v1
+ExecStart=/usr/bin/python3 -B /home/sawwave/product-acd-handoff-v1/auto_pole.py --node %i --daemon
+Restart=on-failure
+RestartSec=5
+UMask=0077
+TimeoutStopSec=60
+KillSignal=SIGTERM
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

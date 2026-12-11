@@ -1,0 +1,19 @@
+{
+  "sources": {},
+  "path_mappings": {},
+  "image_roots": [
+    "/home/cctv/product-output"
+  ],
+  "state_dir": "/home/cctv/minipc-transfer/service-camera-1",
+  "camera_destinations": {
+    "pole-a-camera-1": {
+      "origin_id": "pole-a",
+      "remote_platform": "linux",
+      "ssh_target": "cctv@minipc-a.example.invalid",
+      "identity_file": "/home/cctv/.ssh/minipc_sender",
+      "known_hosts": "/home/cctv/.ssh/minipc_known_hosts",
+      "remote_root": "/home/cctv/CCTV-Data",
+      "receiver_path": "/home/cctv/CCTV-Storage/receive.py"
+    }
+  }
+}

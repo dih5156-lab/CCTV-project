@@ -36,7 +36,7 @@ def _find_unresolved_tokens(payload: str) -> list[str]:
 def _apply_mqtt_credentials(
     rules: list[Dict[str, Any]], mqtt_user: str, mqtt_password: str
 ) -> None:
-    """Add broker credentials to MQTT sink actions as well as source config."""
+    """소스 설정뿐 아니라 MQTT sink 동작에도 브로커 인증 정보를 추가한다."""
     for rule in rules:
         for action in rule.get("actions", []):
             mqtt_action = action.get("mqtt") if isinstance(action, dict) else None
@@ -115,6 +115,11 @@ def upsert_rule(kuiper_api: str, rule: Dict[str, Any]) -> None:
         "actions": rule["actions"],
         "options": {
             "isEventTime": False,
+            # 브로커 기동 지연으로 멈춘 규칙은 최대 20회, 간격 최대 30초로 재시도한다.
+            "restartStrategy": {
+                "attempts": 20, "delay": 1000, "maxDelay": 30000,
+                "multiplier": 2, "jitter": 0.1,
+            },
         },
     }
 

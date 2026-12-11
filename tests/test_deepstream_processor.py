@@ -35,6 +35,48 @@ from src.core.event_debouncer import EventDebouncer
 from src.core.events import DetectionEvent, EventType
 from src.core.processor import VideoProcessor
 
+
+def test_tracker_uses_low_level_iou_yaml() -> None:
+    assert deepstream_processor._TRACKER_CONFIG.name == "config_tracker_iou.yml"
+
+
+@pytest.mark.parametrize("mode,expected", [("", None), ("1", 1), ("2", 2)])
+def test_video_surface_copy_hardware_is_explicit(monkeypatch, mode, expected):
+    # 설정하지 않으면 SDK 기본값을 유지하고 지정한 경우에만 복사 하드웨어를 바꾼다.
+    monkeypatch.setenv("DS_NVVIDEOCONVERT_COPY_HW", mode)
+    element = MagicMock()
+    factory = MagicMock(return_value=element)
+    monkeypatch.setattr(deepstream_processor, "Gst", types.SimpleNamespace(
+        ElementFactory=types.SimpleNamespace(make=factory)))
+    processor = object.__new__(DeepStreamProcessor)
+    assert processor._make_element("nvvideoconvert", "converter") is element
+    if expected is None:
+        element.set_property.assert_not_called()
+    else:
+        element.set_property.assert_called_once_with("copy-hw", expected)
+
+
+@pytest.mark.parametrize("mode", ["0", "3", "vic", "-1"])
+def test_invalid_video_copy_mode_fails_before_allocating_element(monkeypatch, mode):
+    # 잘못된 설정을 무시하고 위험한 기본 경로로 실행하지 않는다.
+    monkeypatch.setenv("DS_NVVIDEOCONVERT_COPY_HW", mode)
+    factory = MagicMock()
+    monkeypatch.setattr(deepstream_processor, "Gst", types.SimpleNamespace(
+        ElementFactory=types.SimpleNamespace(make=factory)))
+    with pytest.raises(ValueError, match="DS_NVVIDEOCONVERT_COPY_HW"):
+        object.__new__(DeepStreamProcessor)._make_element("nvvideoconvert", "converter")
+    factory.assert_not_called()
+
+
+def test_video_copy_mode_does_not_change_inference_elements(monkeypatch):
+    monkeypatch.setenv("DS_NVVIDEOCONVERT_COPY_HW", "2")
+    element = MagicMock()
+    monkeypatch.setattr(deepstream_processor, "Gst", types.SimpleNamespace(
+        ElementFactory=types.SimpleNamespace(make=lambda factory, name: element)))
+    object.__new__(DeepStreamProcessor)._make_element("nvinfer", "primary-infer")
+    element.set_property.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # 픽스처
 # ---------------------------------------------------------------------------
@@ -75,6 +117,9 @@ def mock_config():
 @pytest.fixture(autouse=True)
 def mock_heavy_deepstream_dependencies(monkeypatch):
     """DeepStream 인터페이스 테스트에서 모델/네트워크 의존성은 로딩하지 않는다."""
+    # __new__ 기반 시험도 생성자가 마련하는 프레임 재사용 상태를 갖도록 한다.
+    monkeypatch.setattr(DeepStreamProcessor, "_primary_detection_lock", threading.Lock(), raising=False)
+    monkeypatch.setattr(DeepStreamProcessor, "_primary_detection_cache", {}, raising=False)
     monkeypatch.setattr(
         "src.core.deepstream_processor.FaceRecognitionEngine",
         lambda *args, **kwargs: MagicMock(),
@@ -361,6 +406,12 @@ def test_deepstream_get_stats_uses_common_fields_without_runtime():
     proc._events_detected = 3
     proc._events_filtered = 2
     proc._events_failed = 0
+    proc._crop_pose_results = 4
+    proc._primary_probe_frames = 12
+    proc._primary_tensor_meta_count = 11
+    proc._primary_person_rois = 9
+    proc._crop_pose_person_objects = 8
+    proc._crop_pose_tensor_meta_count = 7
     proc._output_mode = "fakesink"
     proc._preview_enabled = True
     proc._preview_store = PreviewFrameStore(max_fps=5.0)
@@ -378,6 +429,12 @@ def test_deepstream_get_stats_uses_common_fields_without_runtime():
         "events_filtered",
         "events_dropped",
         "events_failed",
+        "crop_pose_results",
+        "primary_probe_frames",
+        "primary_tensor_meta_count",
+        "primary_person_rois",
+        "crop_pose_person_objects",
+        "crop_pose_tensor_meta_count",
         "inference_errors",
         "camera_errors",
         "fps",
@@ -387,7 +444,73 @@ def test_deepstream_get_stats_uses_common_fields_without_runtime():
     assert stats["backend"] == "deepstream"
     assert stats["camera_count"] == 1
     assert stats["frames_processed"] == 12
+    assert stats["crop_pose_results"] == 4
+    assert stats["primary_probe_frames"] == 12
+    assert stats["primary_tensor_meta_count"] == 11
+    assert stats["primary_person_rois"] == 9
+    assert stats["crop_pose_person_objects"] == 8
+    assert stats["crop_pose_tensor_meta_count"] == 7
     assert stats["output_mode"] == "fakesink"
+
+
+def test_deepstream_frame_freshness_tracks_processed_batches(monkeypatch):
+    proc = object.__new__(DeepStreamProcessor)
+    for name in ["_frames_processed", "_frames_dropped", "_events_detected", "_events_filtered", "_events_failed"]:
+        setattr(proc, name, 0)
+    proc._output_mode = "fakesink"
+    proc._preview_enabled = False
+    proc._cameras = {"cam1": {}}
+    proc.running = True
+    proc.stop_event = threading.Event()
+    proc._tensor_probe_warned = False
+    proc._pad_to_camera = {0: "cam1"}
+    proc._context_worker = types.SimpleNamespace(
+        stamp_frame=lambda *args: None, finish_frame=lambda *args: None)
+    monkeypatch.setattr(deepstream_processor.time, "monotonic", lambda: 100.0)
+    assert proc.get_stats()["last_frame_age_seconds"] is None
+
+    # GPU 외부 경계만 대체하고 probe→통계→시각 갱신은 실제 구현을 실행한다.
+    monkeypatch.setattr(deepstream_processor, "Gst", types.SimpleNamespace(
+        PadProbeReturn=types.SimpleNamespace(OK="ok")))
+    monkeypatch.setattr(deepstream_processor, "pyds", types.SimpleNamespace(
+        gst_buffer_get_nvds_batch_meta=lambda _buffer: object()))
+    monkeypatch.setattr(deepstream_processor, "process_batch_frames", lambda **kwargs: (1, False))
+    info = types.SimpleNamespace(get_buffer=lambda: object())
+    assert proc._on_pad_probe(None, info, None) == "ok"
+    assert proc.get_stats()["last_frame_age_seconds"] == 0.0
+    monkeypatch.setattr(deepstream_processor.time, "monotonic", lambda: 135.0)
+    assert proc.get_stats()["last_frame_age_seconds"] == 35.0
+    assert proc.get_stats()["pipeline_running"] is True
+    proc.stop_event.set()
+    assert proc.get_stats()["pipeline_running"] is False
+
+
+def test_context_miss_reasons_reach_stats_and_prometheus():
+    from prometheus_client import CollectorRegistry, generate_latest
+
+    from src.services.processor_metrics import ProcessorStatsCollector
+
+    proc = object.__new__(DeepStreamProcessor)
+    for name in ("frames_processed", "frames_dropped", "events_detected", "events_filtered", "events_failed"):
+        setattr(proc, f"_{name}", 0)
+    proc._output_mode = "fakesink"
+    proc._preview_enabled = False
+    proc._cameras = {}
+    expected = {"no_target": 11, "expired": 1, "evicted": 2, "unknown": 3}
+    for reason, count in expected.items():
+        proc._increment_stat(f"context_match_missed_{reason}", count)
+    proc._increment_stat("context_match_missed", sum(expected.values()))
+    registry = CollectorRegistry()
+    registry.register(ProcessorStatsCollector(proc))
+
+    payload = generate_latest(registry).decode()
+
+    for reason, count in expected.items():
+        field = f"context_match_missed_{reason}"
+        assert proc.get_stats()[field] == count
+        assert registry.get_sample_value(f"cctv_processor_{field}_total") == count
+        assert f"# TYPE cctv_processor_{field}_total counter" in payload
+    assert registry.get_sample_value("cctv_processor_context_match_missed_total") == 17
 
 
 def test_frame_capture_stays_enabled_for_face_when_public_preview_is_disabled():
@@ -848,6 +971,56 @@ def test_deepstream_should_enqueue_event_uses_common_debouncer(mock_config):
     assert proc._should_enqueue_event(event, "fallback_cam") is False
 
 
+@pytest.mark.parametrize(
+    "object_id,x,elapsed,camera_id,expected",
+    [
+        (1, 105, 0.5, "cam1", True),
+        (2, 105, 0.5, "cam1", True),
+        (2, 500, 0.5, "cam1", False),
+        (2, 105, 1.125, "cam1", False),
+        (2, 105, 0.5, "cam2", False),
+    ],
+    ids=["same_id", "near_new_id", "distant_new_id", "expired", "other_camera"],
+)
+def test_deepstream_fall_reassociation_controls_queue_and_cooldown(
+    mock_config, debounce_clock, object_id, x, elapsed, camera_id, expected
+):
+    # 실제 공통 판정과 큐를 사용해 이벤트/bbox 전달 누락 및 ID 변경 후 재알림을 잡는다.
+    mock_config.events.fall_sustained_seconds = 0.25
+    mock_config.events.fall_gap_reset_seconds = 1.0
+    mock_config.events.fall_resend_cooldown = 10.0
+    proc = object.__new__(DeepStreamProcessor)
+    proc.event_queue = Queue(maxsize=3)
+    proc._events_detected = 0
+    proc._debouncer = EventDebouncer(mock_config, proc._increment_stat)
+    first = DetectionEvent(
+        EventType.FALL_DETECTED, 100, 100, 120, 70, 0.9, 1.0,
+        object_id=1, metadata={"camera_id": "cam1"},
+    )
+    second = DetectionEvent(
+        EventType.FALL_DETECTED, x, 103, 120, 70, 0.9, 1.5,
+        object_id=object_id, metadata={"camera_id": camera_id},
+    )
+    assert proc._enqueue_event(first, "fallback_cam") is False
+    debounce_clock.now += elapsed
+    assert proc._enqueue_event(second, "fallback_cam") is expected
+    assert proc.event_queue.qsize() == int(expected)
+    assert proc._events_detected == int(expected)
+    if expected:
+        assert proc.event_queue.get_nowait() is second
+        # 또 다른 ID로 이어져도 기존 알림 cooldown을 유지한다.
+        third = DetectionEvent(
+            EventType.FALL_DETECTED, x, 103, 120, 70, 0.9, 1.625,
+            object_id=3, metadata={"camera_id": camera_id},
+        )
+        debounce_clock.now += 0.125
+        assert proc._enqueue_event(third, "fallback_cam") is False
+        debounce_clock.now += 0.5
+        assert proc._enqueue_event(third, "fallback_cam") is False
+        assert proc.event_queue.empty()
+        assert proc._events_detected == 1
+
+
 def test_deepstream_event_queue_full_counts_event_drop_not_frame_drop():
     proc = object.__new__(DeepStreamProcessor)
     proc.event_queue = Queue(maxsize=1)
@@ -1233,6 +1406,27 @@ def test_deepstream_aux_confirmed_borderline_fall_is_enqueued():
     assert "falldata_aux_publish_pending" not in enqueued["metadata"]
 
 
+def test_deepstream_shadow_window_never_enqueues_confirmed_fall():
+    proc = object.__new__(DeepStreamProcessor)
+    proc.event_queue = Queue(maxsize=2)
+    proc._events_detected = 0
+    payload = {
+        "type": "fall_shadow_window",
+        "metadata": {"falldata_aux_shadow_window": True},
+    }
+    result = {
+        "status": "ok",
+        "confirmed": True,
+        "fall_probability": 0.99,
+    }
+
+    ok = proc._enqueue_aux_confirmed_fall_event("cam1", payload, result)
+
+    assert ok is False
+    assert proc.event_queue.empty()
+    assert proc._events_detected == 0
+
+
 def test_deepstream_aux_rejected_borderline_fall_is_not_enqueued():
     proc = object.__new__(DeepStreamProcessor)
     proc.event_queue = Queue(maxsize=2)
@@ -1282,6 +1476,27 @@ def test_deepstream_aux_unavailable_fallback_fall_is_enqueued():
     assert enqueued["metadata"]["falldata_aux"] == result
     assert enqueued["metadata"]["falldata_aux_confirm_fallback"] == "no_frames"
     assert "falldata_aux_publish_pending" not in enqueued["metadata"]
+
+
+def test_deepstream_shadow_window_never_uses_fail_open_fallback():
+    proc = object.__new__(DeepStreamProcessor)
+    proc.event_queue = Queue(maxsize=2)
+    proc._events_detected = 0
+    payload = {
+        "type": "fall_shadow_window",
+        "metadata": {"falldata_aux_shadow_window": True},
+    }
+    result = {
+        "status": "error",
+        "confirmed": False,
+        "error": "candidate input mismatch",
+    }
+
+    ok = proc._enqueue_aux_fallback_fall_event("cam1", payload, result)
+
+    assert ok is False
+    assert proc.event_queue.empty()
+    assert proc._events_detected == 0
 
 
 def test_deepstream_compare_veto_can_drop_aux_confirmed_high_score_fall():
@@ -1368,9 +1583,14 @@ def test_deepstream_uses_configured_pphuman_infer_config(monkeypatch):
     )
 
 
-def test_deepstream_sgie_injected_person_meta_has_label(monkeypatch):
+@pytest.mark.parametrize("crop_enabled", [False, True])
+@pytest.mark.parametrize("null_keypoints", [False, True])
+def test_deepstream_sgie_injected_person_meta_has_label(monkeypatch, crop_enabled, null_keypoints):
     proc = object.__new__(DeepStreamProcessor)
-    proc._pose_gie_id = 1
+    monkeypatch.setattr(proc, "_primary_detection_key", lambda *args: None)
+    proc._crop_pose_enabled = crop_enabled
+    proc._person_gie_id = 1
+    proc._pose_gie_id = 2 if crop_enabled else 1
 
     injected_meta = types.SimpleNamespace(
         unique_component_id=0,
@@ -1398,6 +1618,8 @@ def test_deepstream_sgie_injected_person_meta_has_label(monkeypatch):
                 "class_id": 0,
                 "confidence": 0.91,
                 "box": (10, 20, 30, 40),
+                # 사람 전용 모델은 관절 키를 생략하거나 None으로 반환한다.
+                **({"keypoints": None} if null_keypoints else {}),
             }
         ],
     )
@@ -1418,10 +1640,58 @@ def test_deepstream_sgie_injected_person_meta_has_label(monkeypatch):
     assert injected_meta.class_id == 0
     assert injected_meta.obj_label == "person"
     assert injected_meta.rect_params.width == 30
+    assert injected_meta.object_id == 0xFFFFFFFFFFFFFFFF
+    assert frame_meta.bInferDone is True
+
+
+@pytest.mark.parametrize("crop_enabled", [False, True])
+def test_primary_probe_registers_people_before_sgie(monkeypatch, crop_enabled):
+    proc = object.__new__(DeepStreamProcessor)
+    proc._crop_pose_enabled = crop_enabled
+    proc._pad_to_camera = {0: "cam1"}
+    proc._inject_primary_person_object_meta = MagicMock(return_value=2)
+    frame = types.SimpleNamespace(source_id=0)
+    batch = types.SimpleNamespace(
+        frame_meta_list=types.SimpleNamespace(data=frame, next=None)
+    )
+    monkeypatch.setattr(deepstream_processor, "Gst", types.SimpleNamespace(
+        PadProbeReturn=types.SimpleNamespace(OK=1)))
+    monkeypatch.setattr(deepstream_processor, "pyds", types.SimpleNamespace(
+        gst_buffer_get_nvds_batch_meta=lambda value: batch,
+        NvDsFrameMeta=types.SimpleNamespace(cast=lambda value: value)))
+    info = types.SimpleNamespace(get_buffer=lambda: object())
+    assert proc._on_primary_tensor_probe(None, info, None) == 1
+    proc._inject_primary_person_object_meta.assert_called_once_with(batch, frame, "cam1")
+    assert proc._primary_probe_frames == 1
+    assert proc._primary_person_rois == 2
+
+
+@pytest.mark.parametrize("tensor_gie", [None, 1, 2])
+def test_tracker_detection_done_requires_current_primary_tensor(monkeypatch, tensor_gie):
+    proc = object.__new__(DeepStreamProcessor)
+    monkeypatch.setattr(proc, "_primary_detection_key", lambda *args: None)
+    proc._crop_pose_enabled = False
+    proc._pose_gie_id = 1
+    proc._detections_from_tensor = MagicMock(return_value=[])
+    proc._filter_detections_for_camera = MagicMock(return_value=[])
+    tensor = types.SimpleNamespace(unique_id=tensor_gie)
+    user = types.SimpleNamespace(base_meta=types.SimpleNamespace(meta_type=100),
+                                 user_meta_data=tensor)
+    frame = types.SimpleNamespace(bInferDone=False, frame_user_meta_list=(
+        types.SimpleNamespace(data=user, next=None) if tensor_gie is not None else None))
+    monkeypatch.setattr(deepstream_processor, "pyds", types.SimpleNamespace(
+        NVDSINFER_TENSOR_OUTPUT_META=100,
+        NvDsUserMeta=types.SimpleNamespace(cast=lambda value: value),
+        NvDsInferTensorMeta=types.SimpleNamespace(cast=lambda value: value)))
+    assert proc._inject_primary_person_object_meta(object(), frame, "cam1") == 0
+    assert frame.bInferDone is (tensor_gie == 1)
 
 
 def test_deepstream_sgie_shrinks_oversized_person_roi(monkeypatch):
+    monkeypatch.setenv("DS_STREAM_WIDTH", "1280")
+    monkeypatch.setenv("DS_STREAM_HEIGHT", "720")
     proc = object.__new__(DeepStreamProcessor)
+    monkeypatch.setattr(proc, "_primary_detection_key", lambda *args: None)
     proc._pose_gie_id = 1
     injected_meta = types.SimpleNamespace(
         unique_component_id=0,
@@ -1622,20 +1892,18 @@ def test_deepstream_event_pipeline_writes_fall_near_miss_record(tmp_path, monkey
     proc._fall_shadow_near_miss_cooldown_sec = 10.0
     proc._fall_shadow_near_miss_last_at = {}
     proc._falldata_aux = None
-    proc._assign_synthetic_object_ids = lambda events, camera_name: None
+    proc._assign_synthetic_object_ids = lambda camera_name, events: events
     proc.track_manager = MagicMock()
+    proc.track_manager.update.side_effect = lambda camera_name, events: (events, [])
     proc.violation_filter = MagicMock()
+    proc.violation_filter.filter.side_effect = lambda camera_name, events: events
     proc._submit_face_work = lambda camera_name, events: None
     proc.zone_manager = MagicMock()
     proc._enqueue_zone_events = lambda camera_name, events: None
     proc._enqueue_event = lambda event, camera_name: True
     proc._increment_stat = lambda name, delta=1: None
     monkeypatch.setattr("src.core.deepstream_processor.time.monotonic", lambda: 100.0)
-    monkeypatch.setattr(
-        "src.core.deepstream_processor.ds_apply_existing_event_pipeline",
-        lambda **kwargs: None,
-    )
-
+    proc._enqueue_event_or_defer_fall_aux = lambda event, camera_name: True
     event = DetectionEvent(
         EventType.PERSON,
         1,
@@ -1764,9 +2032,41 @@ class _FakePipeline:
         self.removed.append(element)
 
 
-def test_attach_camera_source_to_pipeline_adds_source_and_updates_pad_map(monkeypatch):
+@pytest.mark.parametrize(
+    "drop_on_latency", [None, "false", "true"]
+)
+@pytest.mark.parametrize(
+    "source,reconnect,unsupported,expected",
+    [
+        ("rtsp://example/stream", None, False, None),
+        ("rtsp://example/stream", "3", False, 3),
+        ("rtsp://example/stream", "0", False, None),
+        ("rtsp://example/stream", "-1", False, None),
+        ("rtsp://example/stream", "bad", False, None),
+        ("file:///tmp/input.mp4", "3", False, None),
+        ("rtsp://example/stream", "3", True, None),
+    ],
+)
+@pytest.mark.parametrize("tcp_only", [False, True])
+def test_attach_camera_source_to_pipeline_adds_source_and_updates_pad_map(
+    monkeypatch, source, reconnect, unsupported, expected, drop_on_latency, tcp_only
+):
+    # 부분 문자열이 같은 다른 ID는 회전 대상이 아니다.
+    monkeypatch.setenv("DS_ROTATE_180_CAMERAS", "cam10,ptz")
+    if tcp_only:
+        monkeypatch.setenv("DS_RTSP_TCP_ONLY", "1")
+    else:
+        monkeypatch.delenv("DS_RTSP_TCP_ONLY", raising=False)
+    if drop_on_latency is None:
+        monkeypatch.delenv("DS_RTSP_DROP_ON_LATENCY", raising=False)
+    else:
+        monkeypatch.setenv("DS_RTSP_DROP_ON_LATENCY", drop_on_latency)
+    if reconnect is None:
+        monkeypatch.delenv("DS_RTSP_RECONNECT_INTERVAL_SEC", raising=False)
+    else:
+        monkeypatch.setenv("DS_RTSP_RECONNECT_INTERVAL_SEC", reconnect)
     proc = object.__new__(DeepStreamProcessor)
-    proc._cameras = {"cam1": {"source": "rtsp://example/stream", "pad_id": None}}
+    proc._cameras = {"cam1": {"source": source, "pad_id": None}}
     proc._pad_to_camera = {}
     proc._preview_camera_id = None
     streammux = _FakeStreamMux()
@@ -1776,6 +2076,14 @@ def test_attach_camera_source_to_pipeline_adds_source_and_updates_pad_map(monkey
     def make_element(factory, name):
         element = _FakeElement(name)
         element.static_pad = _FakePad()
+        original_set_property = element.set_property
+
+        def set_property(key, value):
+            if unsupported and key in {"rtsp-reconnect-interval", "drop-on-latency"}:
+                raise TypeError("unsupported")
+            original_set_property(key, value)
+
+        element.set_property = set_property
         created.append((factory, element))
         return element
 
@@ -1806,6 +2114,14 @@ def test_attach_camera_source_to_pipeline_adds_source_and_updates_pad_map(monkey
     assert proc._pad_to_camera == {2: "cam1"}
     assert proc._preview_camera_id == "cam1"
     assert created[0][1].synced is True
+
+    assert created[0][1].properties.get("rtsp-reconnect-interval") == expected
+    expected_drop = None
+    if drop_on_latency is not None and source.startswith("rtsp://") and not unsupported:
+        expected_drop = drop_on_latency == "true"
+    assert created[0][1].properties.get("drop-on-latency") is expected_drop
+    expected_protocol = 4 if tcp_only and source.startswith("rtsp://") else None
+    assert created[0][1].properties.get("select-rtp-protocol") == expected_protocol
 
 
 def test_attach_camera_source_to_pipeline_detaches_existing_source(monkeypatch):
@@ -1852,6 +2168,108 @@ def test_attach_camera_source_to_pipeline_detaches_existing_source(monkeypatch):
     assert streammux.released == [old_sinkpad]
     assert proc._cameras["cam1"]["pad_id"] == 4
     assert proc._pad_to_camera == {4: "cam1"}
+
+
+@pytest.mark.parametrize("failure", [None, "converter", "nvmm", "ghost", "mux", "sync"])
+@pytest.mark.parametrize("static_source", [True, False])
+def test_rotated_source_routes_video_before_mux_and_cleans_up(monkeypatch, failure, static_source):
+    from src.core._deepstream_source_manager import (
+        attach_camera_source_to_pipeline,
+        detach_camera_source_from_pipeline,
+    )
+
+    monkeypatch.setenv("DS_ROTATE_180_CAMERAS", " other, ptz , ")
+    created = {}
+
+    class SourceBin(_FakeElement):
+        def __init__(self, name):
+            super().__init__(name)
+            self.children = []
+
+        def add(self, element):
+            self.children.append(element)
+
+        def add_pad(self, pad):
+            self.static_pad = pad
+            return failure != "ghost"
+
+        def sync_state_with_parent(self):
+            return failure != "sync"
+
+        def set_state(self, state):
+            super().set_state(state)
+            for element in self.children:
+                element.set_state(state)
+
+    source_bin = SourceBin("src-ptz-rotated")
+    ghost = _FakePad()
+    if failure == "mux":
+        ghost.link = lambda _sink: "failed"
+    ghost_targets = []
+
+    def make_ghost(name, pad):
+        ghost_targets.append(pad)
+        return ghost
+
+    def make_element(factory, name):
+        if factory == "nvvideoconvert" and failure == "converter":
+            raise RuntimeError("converter unavailable")
+        element = _FakeElement(name, link_ok=failure != "nvmm")
+        pads = {"sink": _FakePad(), "src": _FakePad()}
+        if factory == "nvurisrcbin" and not static_source:
+            pads["src"] = None
+        element.get_static_pad = pads.get
+        created[factory] = element
+        return element
+
+    gst = types.SimpleNamespace(
+        Bin=types.SimpleNamespace(new=lambda name: source_bin),
+        GhostPad=types.SimpleNamespace(new=make_ghost),
+        Caps=types.SimpleNamespace(from_string=lambda caps: caps),
+        PadLinkReturn=types.SimpleNamespace(OK="ok"),
+        State=types.SimpleNamespace(NULL="null"),
+    )
+    info = {"source": "rtsp://example/ptz"}
+    mapping = {}
+    mux = _FakeStreamMux()
+    pipeline = _FakePipeline(mux)
+
+    def pad_added(_src, pad, sink):
+        pad.link(sink)
+
+    ok = attach_camera_source_to_pipeline(
+        camera_id="ptz", info=info, pad_to_camera=mapping, gst_module=gst,
+        pipeline=pipeline, streammux=mux, pad_id=2, make_element=make_element,
+        normalize_uri=lambda value: value, on_source_pad_added=pad_added,
+        next_pad_id=lambda: 2,
+    )
+    assert ok is (failure is None)
+    if failure is None:
+        source, converter, caps = (created[k] for k in ("nvurisrcbin", "nvvideoconvert", "capsfilter"))
+        assert converter.properties["flip-method"] == 2
+        assert caps.properties["caps"] == "video/x-raw(memory:NVMM)"
+        assert converter.linked_to == [caps]
+        assert ghost_targets == [caps.get_static_pad("src")]
+        assert ghost.linked_to is mux.requested["sink_2"]
+        signal, callback, sink = source.properties["connect_args"]
+        assert signal == "pad-added"
+        incoming = source.get_static_pad("src")
+        if not static_source:
+            incoming = _FakePad()
+            callback(source, incoming, sink)
+        assert incoming.linked_to is converter.get_static_pad("sink")
+        assert info["src_element"] is source_bin
+        detach_camera_source_from_pipeline(
+            camera_id="ptz", info=info, pad_to_camera=mapping, gst_module=gst,
+            pipeline=pipeline, streammux=mux,
+        )
+        assert all(child.state == "null" for child in source_bin.children)
+    else:
+        assert not info.get("src_element")
+    assert source_bin.state == "null"
+    assert mapping == {}
+    assert mux.released == [mux.requested["sink_2"]]
+    assert source_bin in pipeline.removed
 
 
 def test_add_camera_to_pipeline_uses_restart_when_batch_size_would_grow():
@@ -1955,6 +2373,7 @@ def test_create_output_elements_can_stream_h264_mpegts(monkeypatch):
     monkeypatch.setattr(proc, "_make_element", make_element)
     monkeypatch.setenv("DS_H264_UDP_HOST", "media")
     monkeypatch.setenv("DS_H264_UDP_PORT", "1234")
+    monkeypatch.setenv("DS_H264_FPS", "30")
     monkeypatch.setenv("DS_H264_WIDTH", "1280")
     monkeypatch.setenv("DS_H264_HEIGHT", "720")
     monkeypatch.setenv("DS_H264_BITRATE", "6000000")
@@ -1968,6 +2387,7 @@ def test_create_output_elements_can_stream_h264_mpegts(monkeypatch):
 
     assert [element.factory for element in elements] == [
         "nvvideoconvert",
+        "videorate",
         "capsfilter",
         "nvv4l2h264enc",
         "h264parse",
@@ -1976,18 +2396,18 @@ def test_create_output_elements_can_stream_h264_mpegts(monkeypatch):
         "udpsink",
     ]
     assert caps_from_string.call_args_list[0].args == (
-        "video/x-raw(memory:NVMM),format=NV12,width=1280,height=720",
+        "video/x-raw(memory:NVMM),format=NV12,width=1280,height=720,framerate=30/1",
     )
     assert caps_from_string.call_args_list[1].args == (
         "video/x-h264,stream-format=byte-stream,alignment=au",
     )
-    assert elements[2].properties["bitrate"] == 6000000
-    assert elements[2].properties["insert-sps-pps"] is True
-    assert elements[2].properties["iframeinterval"] == 30
-    assert elements[2].properties["poc-type"] == 2
-    assert elements[6].properties["host"] == "media"
-    assert elements[6].properties["port"] == 1234
-    assert elements[6].properties["sync"] is False
+    assert elements[3].properties["bitrate"] == 6000000
+    assert elements[3].properties["insert-sps-pps"] is True
+    assert elements[3].properties["iframeinterval"] == 30
+    assert elements[3].properties["poc-type"] == 2
+    assert elements[7].properties["host"] == "media"
+    assert elements[7].properties["port"] == 1234
+    assert elements[7].properties["sync"] is False
 
 
 def test_create_output_elements_can_enable_h264_poc_fix(monkeypatch):
@@ -2015,6 +2435,7 @@ def test_create_output_elements_can_enable_h264_poc_fix(monkeypatch):
 
     assert [element.factory for element in elements] == [
         "nvvideoconvert",
+        "videorate",
         "capsfilter",
         "nvv4l2h264enc",
         "h264parse",
@@ -2023,8 +2444,8 @@ def test_create_output_elements_can_enable_h264_poc_fix(monkeypatch):
         "mpegtsmux",
         "udpsink",
     ]
-    assert elements[2].properties["poc-type"] == 0
-    assert elements[5].properties["signal-handoffs"] is True
+    assert elements[3].properties["poc-type"] == 0
+    assert elements[6].properties["signal-handoffs"] is True
 
 
 def test_create_output_elements_can_enable_h264_poc_fix_for_rtsp_publish(monkeypatch):
@@ -2052,6 +2473,7 @@ def test_create_output_elements_can_enable_h264_poc_fix_for_rtsp_publish(monkeyp
 
     assert [element.factory for element in elements] == [
         "nvvideoconvert",
+        "videorate",
         "capsfilter",
         "nvv4l2h264enc",
         "h264parse",
@@ -2059,8 +2481,8 @@ def test_create_output_elements_can_enable_h264_poc_fix_for_rtsp_publish(monkeyp
         "identity",
         "rtspclientsink",
     ]
-    assert elements[2].properties["poc-type"] == 0
-    assert elements[5].properties["signal-handoffs"] is True
+    assert elements[3].properties["poc-type"] == 0
+    assert elements[6].properties["signal-handoffs"] is True
 
 
 def test_link_or_raise_raises_when_gstreamer_link_fails():
@@ -2134,7 +2556,7 @@ def test_recognized_face_snapshot_enabled_respects_cooldown(tmp_path):
 
 @pytest.mark.skipif(
     not DEEPSTREAM_AVAILABLE,
-    reason="Jetson 환경 필요 — pyds 미설치",
+    reason="DeepStream Python 모듈(gi/pyds)을 찾을 수 없음",
 )
 def test_deepstream_add_camera(mock_config):
     """add_camera() 가 True 를 반환하고 cameras 에 등록되어야 한다."""
@@ -2146,7 +2568,7 @@ def test_deepstream_add_camera(mock_config):
 
 @pytest.mark.skipif(
     not DEEPSTREAM_AVAILABLE,
-    reason="Jetson 환경 필요 — pyds 미설치",
+    reason="DeepStream Python 모듈(gi/pyds)을 찾을 수 없음",
 )
 def test_deepstream_add_camera_duplicate(mock_config):
     """동일 camera_id 를 두 번 추가하면 두 번째는 False 를 반환해야 한다."""
@@ -2158,7 +2580,7 @@ def test_deepstream_add_camera_duplicate(mock_config):
 
 @pytest.mark.skipif(
     not DEEPSTREAM_AVAILABLE,
-    reason="Jetson 환경 필요 — pyds 미설치",
+    reason="DeepStream Python 모듈(gi/pyds)을 찾을 수 없음",
 )
 def test_deepstream_remove_camera(mock_config):
     """remove_camera() 후 cameras 에서 제거되어야 한다."""
@@ -2170,7 +2592,7 @@ def test_deepstream_remove_camera(mock_config):
 
 @pytest.mark.skipif(
     not DEEPSTREAM_AVAILABLE,
-    reason="Jetson 환경 필요 — pyds 미설치",
+    reason="DeepStream Python 모듈(gi/pyds)을 찾을 수 없음",
 )
 def test_deepstream_get_stats_returns_dict(mock_config):
     """get_stats() 는 딕셔너리를 반환해야 한다."""
@@ -2178,11 +2600,30 @@ def test_deepstream_get_stats_returns_dict(mock_config):
     stats = proc.get_stats()
     assert isinstance(stats, dict)
     assert stats.get("backend") == "deepstream"
+    for field in (
+        "source_error_identified",
+        "source_error_unidentified",
+        "source_eos_identified",
+        "source_eos_unidentified",
+        "source_unidentified_stop",
+        "source_stream_reset_events",
+        "source_stream_reset_unidentified",
+        "preview_identity_rejected",
+        "preview_frames_stored",
+        "pipeline_restart_requested",
+        "pipeline_restart_rejected",
+        "pipeline_restart_executed",
+        "pipeline_restart_failed",
+        "pipeline_restart_seconds",
+    ):
+        assert stats[field] == 0
+    proc._increment_stat("source_error_unidentified")
+    assert proc.get_stats()["source_error_unidentified"] == 1
 
 
 @pytest.mark.skipif(
     not DEEPSTREAM_AVAILABLE,
-    reason="Jetson 환경 필요 — pyds 미설치",
+    reason="DeepStream Python 모듈(gi/pyds)을 찾을 수 없음",
 )
 def test_deepstream_get_camera_status(mock_config):
     """get_camera_status() 는 등록된 카메라 정보를 반환해야 한다."""
@@ -2257,3 +2698,223 @@ def test_create_processor_deepstream_fallback_when_unavailable():
             proc = create_processor(cfg)
 
     assert isinstance(proc, VideoProcessor)
+
+
+@pytest.mark.parametrize("message_type", ["ERROR", "EOS"])
+@pytest.mark.parametrize("identified", [True, False])
+def test_source_bus_metrics_follow_restart_or_stop(
+    monkeypatch, message_type, identified
+):
+    proc = object.__new__(DeepStreamProcessor)
+    proc._cameras = {"camera_1": {"source": "test"}, "camera_2": {"source": "other"}}
+    proc._source_backoff_until = {}
+    proc._source_last_error = {}
+    proc._source_failure_backoff_sec = 10.0
+    proc.stop_event = threading.Event()
+    proc._main_loop = MagicMock()
+    proc._restart_pipeline_async = MagicMock()
+    proc._restart_request_lock = threading.Lock()
+    proc._pipeline_restart_pending = False
+    proc._last_pipeline_restart_at = 0.0
+    proc._pipeline_restart_min_interval_sec = 0.0
+    proc.running = True
+    monkeypatch.setattr(
+        deepstream_processor,
+        "Gst",
+        types.SimpleNamespace(
+            MessageType=types.SimpleNamespace(
+                ERROR="ERROR", EOS="EOS", WARNING="WARNING"
+            )
+        ),
+    )
+    message = MagicMock(type=message_type)
+    message.src.get_name.return_value = "src-camera_1" if identified else "pipeline"
+    message.parse_error.return_value = (RuntimeError("lost source"), "")
+
+    assert proc._on_bus_message(None, message) is True
+    suffix = "identified" if identified else "unidentified"
+    assert getattr(proc, f"_source_{message_type.lower()}_{suffix}") == 1
+    if identified:
+        proc._restart_pipeline_async.assert_called_once_with(
+            f"source_{message_type.lower()}:camera_1"
+        )
+        assert proc._pipeline_restart_requested == 1
+        assert proc._cameras["camera_1"]["reconnect_attempts"] == 1
+        assert "camera_2" not in proc._source_backoff_until
+        assert not proc.stop_event.is_set()
+        proc._main_loop.quit.assert_not_called()
+    else:
+        assert proc._source_unidentified_stop == 1
+        assert proc.stop_event.is_set()
+        proc._main_loop.quit.assert_called_once()
+        proc._restart_pipeline_async.assert_not_called()
+        assert not proc._source_backoff_until
+
+
+@pytest.mark.parametrize(
+    "running,pending,last_restart,accepted",
+    [
+        (True, False, 0.0, True),
+        (False, False, 0.0, False),
+        (True, True, 0.0, False),
+        (True, False, 99.0, False),
+    ],
+)
+def test_restart_request_metrics_count_gate_decisions(
+    monkeypatch, running, pending, last_restart, accepted
+):
+    proc = object.__new__(DeepStreamProcessor)
+    proc.running = running
+    proc._pipeline_restart_pending = pending
+    proc._last_pipeline_restart_at = last_restart
+    proc._pipeline_restart_min_interval_sec = 10.0
+    proc._restart_request_lock = threading.Lock()
+    proc._restart_pipeline_async = MagicMock()
+    monkeypatch.setattr(deepstream_processor.time, "monotonic", lambda: 100.0)
+    assert proc._request_pipeline_restart("model_settings_changed") is accepted
+    assert proc._pipeline_restart_requested == 1
+    assert getattr(proc, "_pipeline_restart_rejected", 0) == int(not accepted)
+    assert proc._restart_pipeline_async.call_count == int(accepted)
+    assert proc._pipeline_restart_pending is (pending or accepted)
+    assert getattr(proc, "_source_error_identified", 0) == 0
+
+
+@pytest.mark.parametrize("failure", [None, "stop", "start", "not_running"])
+def test_restart_metrics_use_explicit_result_and_clear_pending(monkeypatch, failure):
+    proc = object.__new__(DeepStreamProcessor)
+    proc.running = failure != "not_running"
+    proc._pipeline_restart_lock = threading.Lock()
+    proc._restart_request_lock = threading.Lock()
+    proc._pipeline_restart_pending = True
+    proc._last_pipeline_restart_at = 0.0
+    proc.stop = MagicMock(
+        side_effect=RuntimeError("stop failed") if failure == "stop" else None
+    )
+    proc.start = MagicMock(
+        side_effect=RuntimeError("start failed") if failure == "start" else None
+    )
+    # Failure callbacks deliberately leave running=True: it must not imply success.
+    times = iter([10.0, 12.0, 14.0])
+    monkeypatch.setattr(deepstream_processor.time, "monotonic", lambda: next(times))
+    proc._restart_pipeline("source_error:camera_1")
+    assert getattr(proc, "_pipeline_restart_executed", 0) == int(failure is None)
+    assert getattr(proc, "_pipeline_restart_failed", 0) == int(failure is not None)
+    assert proc._pipeline_restart_pending is False
+    assert proc._pipeline_restart_seconds == (
+        2.0 if failure in ("stop", "start") else 4.0
+    )
+    assert proc.start.call_count == int(failure != "stop")
+    assert proc._last_pipeline_restart_at == (
+        0.0 if failure in ("stop", "start") else 12.0
+    )
+
+
+def test_source_metrics_prometheus_exports_counters_without_primary_frames():
+    from prometheus_client import CollectorRegistry, generate_latest
+
+    from src.services.processor_metrics import ProcessorStatsCollector
+
+    fields = (
+        "source_error_identified",
+        "source_error_unidentified",
+        "source_eos_identified",
+        "source_eos_unidentified",
+        "source_unidentified_stop",
+        "source_stream_reset_events",
+        "source_stream_reset_unidentified",
+        "preview_identity_rejected",
+        "preview_frames_stored",
+        "pipeline_restart_requested",
+        "pipeline_restart_rejected",
+        "pipeline_restart_executed",
+        "pipeline_restart_failed",
+        "pipeline_restart_seconds",
+    )
+    stats = {field: index + 0.5 for index, field in enumerate(fields)}
+    registry = CollectorRegistry()
+    registry.register(
+        ProcessorStatsCollector(types.SimpleNamespace(get_stats=lambda: dict(stats)))
+    )
+    payload = generate_latest(registry).decode()
+    for field, value in stats.items():
+        assert registry.get_sample_value(f"cctv_processor_{field}_total") == value
+        assert f"# TYPE cctv_processor_{field}_total counter" in payload
+
+
+@pytest.mark.parametrize("source_id,valid,event_type", [
+    (0, True, 103454), (1, True, 103454), (99, True, 103454),
+    (0, False, 103454), (0, True, 10254), (0, True, None),
+])
+def test_native_stream_reset_only_resets_identified_camera(monkeypatch, source_id, valid, event_type):
+    proc = object.__new__(DeepStreamProcessor)
+    proc._pad_to_camera = {0: "cam1", 1: "cam2"}
+    proc._reset_camera_tracking_state = MagicMock()
+    monkeypatch.setattr(deepstream_processor, "Gst", types.SimpleNamespace(
+        PadProbeReturn=types.SimpleNamespace(OK="ok")))
+    structure = types.SimpleNamespace(get_uint=lambda name: (valid, source_id))
+    event = types.SimpleNamespace(type=event_type, get_structure=lambda: structure)
+    info = types.SimpleNamespace(get_event=lambda: event if event_type else None)
+    assert proc._on_stream_event(None, info, None) == "ok"
+    if event_type == 103454 and valid and source_id in (0, 1):
+        proc._reset_camera_tracking_state.assert_called_once_with(f"cam{source_id + 1}")
+    else:
+        proc._reset_camera_tracking_state.assert_not_called()
+    assert getattr(proc, "_source_stream_reset_events", 0) == int(event_type == 103454)
+    assert getattr(proc, "_source_stream_reset_unidentified", 0) == int(
+        event_type == 103454 and (not valid or source_id == 99))
+
+
+def test_reset_camera_tracking_state_preserves_other_camera_and_registration(mock_config, monkeypatch):
+    # 추적 상태 초기화는 순수 파이썬 상태만 검증하므로 pyds 없는 CI에서도 실행되도록 플래그를 모킹한다.
+    monkeypatch.setattr(deepstream_processor, "DEEPSTREAM_AVAILABLE", True)
+    proc = DeepStreamProcessor(mock_config)
+    proc.add_camera("cam1", "rtsp://test/one")
+    proc.add_camera("cam2", "rtsp://test/two")
+    states = [proc.track_manager._tracks, proc.track_manager._pos_history,
+              proc._synthetic_id_assigner._tracks, proc._context_event_store._events]
+    for state in states:
+        state.update(cam1={101: "old"}, cam2={202: "keep"})
+    proc._face_identity_cache.update({("cam1", 101): {}, ("cam2", 202): {}})
+    proc.violation_filter._history.update({("cam1", 101): [], ("cam2", 202): []})
+    debounce_states = [proc._debouncer._last_events, proc._debouncer._fall_first_seen,
+        proc._debouncer._fall_last_seen, proc._debouncer._fall_alerted,
+        proc._debouncer._fall_last_bbox, proc._debouncer._head_last_seen,
+        proc._debouncer._head_alerted]
+    for state in debounce_states:
+        state.update({("cam1", 101): "old", ("cam2", 202): "keep"})
+    proc._reset_camera_tracking_state("cam1")
+    for state in states:
+        assert state == {"cam2": {202: "keep"}}
+    for state in debounce_states:
+        assert state == {("cam2", 202): "keep"}
+    assert set(proc.cameras) == {"cam1", "cam2"}
+    assert proc._face_identity_cache == {("cam2", 202): {}}
+    assert proc.violation_filter._history == {("cam2", 202): []}
+
+
+def test_missing_camera_frame_never_uses_another_cameras_preview():
+    proc = object.__new__(DeepStreamProcessor)
+    proc._preview_store = PreviewFrameStore(max_fps=5.)
+    proc._preview_camera_id = "cam1"
+    proc._preview_store.put_frame("cam1", [[1]], now_monotonic=1.)
+    assert proc.get_camera_frame("cam2") is None
+    assert proc.get_camera_frame("cam1") == [[1]]
+
+
+def test_reset_invalidates_only_target_camera_preview(mock_config, monkeypatch):
+    # 미리보기 캐시 무효화는 GStreamer/pyds 없이도 검증 가능하다.
+    monkeypatch.setattr(deepstream_processor, "DEEPSTREAM_AVAILABLE", True)
+    proc = DeepStreamProcessor(mock_config)
+    proc._preview_store.put_frame("cam1", [[1]], now_monotonic=1.)
+    proc._preview_store.put_frame("cam2", [[2]], now_monotonic=2.)
+    proc._reset_camera_tracking_state("cam1")
+    assert proc.get_camera_frame("cam1") is None
+    assert proc.get_camera_frame("cam2") == [[2]]
+
+
+def test_shared_aux_clip_buffer_never_mixes_multiple_cameras():
+    proc = object.__new__(DeepStreamProcessor)
+    proc._cameras = {"cam1": {}, "cam2": {}}
+    proc._falldata_aux = MagicMock()
+    proc._on_preview_frame_stored("cam1", [[1]])
+    proc._falldata_aux.add_frame.assert_not_called()

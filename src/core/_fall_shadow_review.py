@@ -50,7 +50,7 @@ class FallShadowReviewRecorder:
         camera_name: str,
         filtered_events: Iterable[DetectionEvent],
     ) -> Optional[DetectionEvent]:
-        """Submit the first fall event to the background falldata verifier."""
+        """발행 대기 낙상을 우선 선택하고 접수 시점의 Pose를 보조 큐에 보관한다."""
         if not self.falldata_aux or not self.falldata_aux.enabled:
             return None
 
@@ -70,8 +70,14 @@ class FallShadowReviewRecorder:
         if fall_event is None:
             return None
 
+        payload = fall_event.to_dict()
+        if self.falldata_aux.config.inline_pose_rf:
+            # 원 경보 메타데이터에는 넣지 않아 외부 발행·저장 형식을 유지한다.
+            payload["_falldata_pose_records"] = self.falldata_aux.snapshot_pose_records(
+                camera_name, (payload.get("metadata") or {}).get("falldata_pose_scope")
+            )
         try:
-            queue.put_nowait((camera_name, fall_event.to_dict()))
+            queue.put_nowait((camera_name, payload))
             return fall_event
         except Full:
             logger.warning(
@@ -182,10 +188,20 @@ class FallShadowReviewRecorder:
         camera_name: str,
         event_payload: Dict[str, Any],
     ) -> tuple[Dict[str, Any], Dict[str, Any]]:
-        if event_payload.get("type") == "fall_near_miss":
+        if event_payload.get("type") in {"fall_near_miss", "fall_shadow_window"}:
             result = self.falldata_aux.verify_temporal_shadow()
         else:
-            result = self.falldata_aux.verify(camera_name=camera_name)
+            # 빈 스냅샷도 그대로 전달해 접수 후의 Pose로 과거 입력을 대체하지 않는다.
+            pose_input = {}
+            if "_falldata_pose_records" in event_payload:
+                pose_input["pose_records"] = event_payload.pop("_falldata_pose_records")
+            result = self.falldata_aux.verify(
+                camera_name=camera_name,
+                pose_scope=(event_payload.get("metadata") or {}).get(
+                    "falldata_pose_scope"
+                ),
+                **pose_input,
+            )
         record = self.write_record(camera_name, event_payload, result)
         return result, record
 
@@ -202,14 +218,28 @@ class FallShadowReviewRecorder:
         event_id = fall_shadow_event_id(camera_name, event_payload, now)
         clip_path: Optional[str] = None
         clip_frames: Optional[int] = None
-        if self.config.save_clips and self.falldata_aux:
+        temporal_event = event_payload.get("type") in {
+            "fall_near_miss",
+            "fall_shadow_window",
+        }
+        temporal_result = result.get("temporal_compare_model") or {}
+        temporal_has_pose = int(temporal_result.get("frames_with_pose") or 0) > 0
+        should_save_clip = self.config.save_clips and (
+            not temporal_event or temporal_has_pose
+        )
+        if should_save_clip and self.falldata_aux:
             clip_file = self.config.clip_dir / f"{event_id}.mp4"
             try:
-                clip_frames = self.falldata_aux.save_buffered_clip(clip_file)
+                if temporal_event:
+                    clip_frames = self.falldata_aux.save_last_verified_clip(clip_file)
+                else:
+                    clip_frames = self.falldata_aux.save_buffered_clip(clip_file)
                 if clip_frames:
                     clip_path = str(clip_file)
             except Exception as exc:
                 logger.warning("[%s] fall shadow clip 저장 실패: %s", camera_name, exc)
+        elif temporal_event and self.falldata_aux:
+            self.falldata_aux.discard_last_verified_clip()
 
         record: Dict[str, Any] = {
             "event_id": event_id,

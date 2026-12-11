@@ -1,0 +1,14 @@
+[Unit]
+Description=CCTV Shared etcd 72-hour History Prune, Compaction, and Sequential Defrag
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=sawwave
+Group=sawwave
+# 운영 적용 시 --admin-kit / --minipc-stored / --minipc-config 경로를 현장 환경에 맞춰 설정한다.
+# 실행 순서: 72시간 경과분 선별 내보내기 → 미니PC 영속 보관(Status 검증) → 공용 자동 OFF → 32키 CAS 삭제 → compaction+순차 defrag → 공용 자동 ON.
+Environment=PYTHONPATH=/home/sawwave/product-owner-current/application
+ExecStart=/bin/bash -lc 'set -euo pipefail; W="$HOME/etcd-prune-daily-$(date +%%Y%%m%%d)"; python3 -B -m scripts.ops.run_etcd_72h_prune --admin-kit "$HOME/etcd-b-address-04/clients/admin-client" --work-dir "$W" --minipc-stored "$HOME/etcd-prune-minipc-ids.json" --minipc-config "$HOME/etcd-prune-minipc-owner-archive.json" --stage export && python3 -B -m scripts.ops.run_etcd_72h_prune --admin-kit "$HOME/etcd-b-address-04/clients/admin-client" --work-dir "$W" --minipc-stored "$HOME/etcd-prune-minipc-ids.json" --minipc-config "$HOME/etcd-prune-minipc-owner-archive.json" --stage upload'
+UMask=0077
+Nice=10

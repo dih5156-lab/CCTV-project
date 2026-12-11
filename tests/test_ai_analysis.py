@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from src.core.ai._appearance_analyzer import AppearanceAnalyzer
 from src.core.ai._fall_detector import FallDetector
 from src.core.events import DetectionEvent, EventType
 from tests.conftest import make_event
@@ -128,6 +129,14 @@ class TestMapClassToEventType:
     def test_helmet_missing_maps_to_head(self, analyzer):
         assert analyzer._map_class_to_event_type("helmet_missing", "helmet") == EventType.HEAD
 
+    def test_hardhat_and_head_protected_aliases_map_to_helmet(self, analyzer):
+        assert analyzer._map_class_to_event_type("hardhat", "helmet") == EventType.HELMET
+        assert analyzer._map_class_to_event_type("head_protected", "helmet") == EventType.HELMET
+
+    def test_hardhat_off_and_helmet_off_aliases_map_to_head(self, analyzer):
+        assert analyzer._map_class_to_event_type("hardhat_off", "helmet") == EventType.HEAD
+        assert analyzer._map_class_to_event_type("helmet_off", "helmet") == EventType.HEAD
+
     def test_person_model_person_class(self, analyzer):
         assert analyzer._map_class_to_event_type("person", "person") == EventType.PERSON
 
@@ -151,6 +160,16 @@ class TestMapClassToEventType:
 # ===========================================================================
 # _generate_temp_id
 # ===========================================================================
+
+
+class TestAppearanceHelmetEvidence:
+    def test_positive_aliases_count_as_helmet_evidence(self):
+        nearby = [{"class_name": "head_protected", "x": 0, "y": 0, "width": 100, "height": 50}]
+        assert AppearanceAnalyzer._has_helmet_evidence(0, 0, 100, 50, nearby) is True
+
+    def test_negative_aliases_do_not_count_as_helmet_evidence(self):
+        nearby = [{"class_name": "helmet_off", "x": 0, "y": 0, "width": 100, "height": 50}]
+        assert AppearanceAnalyzer._has_helmet_evidence(0, 0, 100, 50, nearby) is False
 
 
 class TestGenerateTempId:
@@ -393,6 +412,76 @@ class TestAppearanceForwarding:
 
 
 class TestDetectFallFromKeypoints:
+    def test_detect_keypoints_accepts_person_array_without_yolo_wrapper(self):
+        kpts = _make_kpts({
+            0: [100, 80, 0.9],
+            5: [40, 70, 0.9],
+            6: [160, 72, 0.9],
+            11: [40, 75, 0.9],
+            12: [160, 77, 0.9],
+        })
+        detector = FallDetector(score_threshold=2.0)
+        assert detector.detect_keypoints(kpts, bbox_width=200, bbox_height=100) is True
+
+    def test_detect_keypoints_invalid_array_returns_false(self):
+        detector = FallDetector()
+        assert detector.detect_keypoints(None, bbox_width=100, bbox_height=100) is False
+        assert detector.detect_keypoints([[1, 2]], bbox_width=100, bbox_height=100) is False
+
+    def test_validate_person_keypoints_accepts_person_array(self):
+        kpts = _make_kpts({
+            0: [100, 30, 0.9],
+            5: [90, 70, 0.9],
+            6: [110, 70, 0.9],
+            11: [90, 140, 0.9],
+            12: [110, 140, 0.9],
+            15: [90, 200, 0.9],
+        })
+        assert FallDetector().validate_person_keypoints(kpts) is True
+
+    def test_validate_shoulder_keypoints_matches_bbox_position_rule(self):
+        kpts = _make_kpts({
+            5: [90, 10, 0.9],
+            6: [110, 10, 0.9],
+        })
+        assert FallDetector().validate_shoulder_keypoints(kpts, 0, 100) is False
+
+    def test_wide_bbox_low_head_uses_bbox_relative_nose_position(self):
+        """프레임 하단의 정상 자세를 bbox 절대 높이만으로 낙상 처리하지 않는다."""
+        kpts = _make_kpts({
+            0: [100, 430, 0.9],
+            5: [90, 450, 0.9],
+            6: [110, 450, 0.9],
+            11: [90, 480, 0.2],
+            12: [110, 480, 0.2],
+            13: [90, 520, 0.8],
+            14: [110, 520, 0.8],
+        })
+
+        result = FallDetector(score_threshold=2.0)._score_fall(
+            kpts, bbox_w=200, bbox_h=100, bbox_y=400
+        )
+
+        assert "wide_bbox_low_head:2.00" not in result.reasons
+
+    def test_low_confidence_leg_does_not_trigger_leg_above_head(self):
+        """다리 전용 신뢰도 미만의 관절은 leg_above_head 신호에서 제외한다."""
+        kpts = _make_kpts({
+            0: [100, 300, 0.9],
+            5: [90, 280, 0.9],
+            6: [110, 280, 0.9],
+            11: [90, 250, 0.9],
+            12: [110, 250, 0.9],
+            13: [90, 20, 0.31],
+            14: [110, 20, 0.31],
+        })
+
+        result = FallDetector(score_threshold=2.0, min_leg_confidence=0.35)._score_fall(
+            kpts, bbox_w=50, bbox_h=50
+        )
+
+        assert "leg_above_head" not in result.reasons
+
     def test_upright_person_not_fall(self, analyzer):
         """직립 자세 (head 위 / 발목 아래) → 낙상 아님."""
         kpts = _make_kpts()  # 직립 기본값
@@ -443,8 +532,9 @@ class TestDetectFallFromKeypoints:
             0:  [100, 300, 0.9],   # nose: 아래에 있음 (y=300 큰 값)
             5:  [90,  280, 0.9],
             6:  [110, 280, 0.9],
-            11: [90,  250, 0.9],
-            12: [110, 250, 0.9],
+            # 몸통 역전은 별도 신호이므로 이 시험에서는 어깨 아래에 엉덩이를 둔다.
+            11: [90,  320, 0.9],
+            12: [110, 320, 0.9],
             13: [90,   20, 0.9],   # left knee: y=20 < nose y=300 → 머리 위
             14: [110,  20, 0.9],
         })
@@ -476,8 +566,8 @@ class TestDetectFallFromKeypoints:
             kpts, bbox_w=300, bbox_h=100
         ) is True
 
-    def test_folded_floor_pose_without_visible_face_is_fall(self):
-        """후면/측면에서 얼굴이 안 보여도 하체가 접혀 바닥에 앉은 자세는 낙상 후보로 본다."""
+    def test_folded_floor_pose_without_visible_face_requires_transition(self):
+        """얼굴이 안 보이는 접힌 자세도 단일 프레임만으로 낙상 승격하지 않는다."""
         kpts = _make_kpts({
             0:  [100, 20, 0.05],
             5:  [90,  90, 0.9],
@@ -492,7 +582,7 @@ class TestDetectFallFromKeypoints:
 
         assert FallDetector(enable_folded_pose=True)._check_fall(
             kpts, bbox_w=110, bbox_h=220
-        ) is True
+        ) is False
 
     def test_folded_floor_pose_can_be_scored_without_enabling_alarm(self):
         """운영 알람 기준과 분리해 후면/측면 후보 신호만 산출할 수 있다."""
@@ -529,6 +619,25 @@ class TestDetectFallFromKeypoints:
         assert FallDetector(enable_folded_pose=True)._check_fall(
             kpts, bbox_w=120, bbox_h=360
         ) is False
+
+    def test_folded_floor_pose_rejects_weak_lower_body_compression(self):
+        """하체 압축이 약한 후보는 folded floor pose로 승격하지 않는다."""
+        kpts = _make_kpts({
+            0: [100, 20, 0.05],
+            5: [90, 90, 0.9],
+            6: [115, 92, 0.9],
+            11: [100, 155, 0.9],
+            12: [125, 158, 0.9],
+            13: [112, 178, 0.9],
+            14: [136, 176, 0.9],
+            15: [130, 230, 0.7],
+            16: [150, 233, 0.7],
+        })
+
+        assert FallDetector(
+            enable_folded_pose=True,
+            folded_pose_max_span_ratio=0.30,
+        ).folded_floor_pose_score(kpts, bbox_height=220) is None
 
     def test_none_keypoints_returns_false(self, analyzer):
         """keypoints가 None이면 _extract_keypoints에서 None 반환 → False."""

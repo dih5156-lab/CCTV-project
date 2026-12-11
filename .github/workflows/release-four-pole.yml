@@ -1,0 +1,113 @@
+name: Four-Pole Field Package Release
+
+on:
+  push:
+    tags:
+      - "four-pole-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "릴리스 버전 (예: v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dev dependencies
+        run: pip install -r requirements/dev.txt
+
+      - name: Run ruff and kit checksum check
+        run: |
+          ruff check deploy/ scripts/ops/ src/services/ tests/
+          (cd deploy/jetson-acd && sha256sum -c --quiet SHA256SUMS)
+
+      - name: Run four-pole Python regression tests
+        env:
+          PYTHONPATH: .:tests:deploy/minipc-storage
+        run: |
+          pytest -p no:cacheprovider -q \
+            tests/test_edge_auto_handoff.py \
+            tests/test_edge_pole_auto_handoff.py \
+            tests/test_edge_orchestration_remote.py \
+            tests/test_edge_result_dds.py \
+            tests/test_edge_result_delivery.py \
+            tests/test_edge_result_receipt_dispatch.py \
+            tests/test_edge_shared_partitioned_storage.py \
+            tests/test_acd_handoff_configuration.py \
+            tests/test_minipc_archive_api.py \
+            tests/test_minipc_prune_archive.py \
+            tests/test_minipc_linux_receiver.py \
+            tests/test_minipc_camera_routing.py \
+            tests/test_prune_owner_history.py \
+            tests/test_run_etcd_72h_prune.py \
+            tests/test_check_db_health.py \
+            tests/test_run_72h_soak_monitor.py \
+            tests/test_legacy_session_drain.py \
+            tests/test_automatic_proxy.py
+
+      - name: Run console JS tests
+        run: |
+          node --test \
+            tests/test_minipc_console.cjs \
+            tests/test_minipc_archive_view.cjs \
+            tests/test_automatic_console.mjs \
+            tests/test_node_status.mjs
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#four-pole-}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=four-pole-$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build verified Jetson four-pole package
+        run: |
+          mkdir -p dist
+          PKG="hitron-four-pole-jetson-${{ steps.ver.outputs.version }}"
+          bash deploy/jetson-four-pole-package/build.sh dist "$PKG" "${{ steps.ver.outputs.version }}"
+          (cd "dist/$PKG" && sha256sum -c --quiet PACKAGE_SHA256SUMS)
+          (cd dist && sha256sum "${PKG}.tar.gz" > "RELEASE-${{ steps.ver.outputs.version }}.sha256")
+          cat "dist/$PKG/VERSION.json"
+          cat "dist/RELEASE-${{ steps.ver.outputs.version }}.sha256"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: four-pole-${{ steps.ver.outputs.version }}
+          path: |
+            dist/hitron-four-pole-jetson-${{ steps.ver.outputs.version }}.tar.gz
+            dist/RELEASE-${{ steps.ver.outputs.version }}.sha256
+          retention-days: 30
+
+      - name: Publish GitHub Release on tag push
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/four-pole-v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.version }}"
+          gh release create "$TAG" \
+            "dist/hitron-four-pole-jetson-${VER}.tar.gz" \
+            "dist/RELEASE-${VER}.sha256" \
+            --title "4-Pole Field Release ${VER}" \
+            --notes "자동 검증(Python + JS + Ruff + SHA256SUMS)을 통과한 현장 배포 패키지입니다. 상세 설치 및 롤백 절차는 docs/ops/FOUR_POLE_DEPLOYMENT_RUNBOOK.md 와 docs/ops/RELEASE_REGISTRY.md 를 참조하세요."

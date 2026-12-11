@@ -1,0 +1,45 @@
+{
+  "controller": {
+    "url": "https://controller-local.invalid:8770",
+    "ca_file": "/absolute/private/ca.pem",
+    "credentials_file": "/absolute/private/controller-local-roles.json"
+  },
+  "nodes": {
+    "jetson-a": {
+      "cameras": {
+        "camera_1": {
+          "url": "https://jetson-a-supervisor.invalid:8770",
+          "ca_file": "/absolute/private/ca.pem",
+          "credentials_file": "/absolute/private/jetson-a-supervisor-roles.json"
+        }
+      }
+    },
+    "jetson-b": {
+      "cameras": {
+        "camera_1": {
+          "url": "https://jetson-b-supervisor.invalid:8770",
+          "ca_file": "/absolute/private/ca.pem",
+          "credentials_file": "/absolute/private/jetson-b-supervisor-roles.json"
+        }
+      }
+    },
+    "jetson-c": {
+      "cameras": {
+        "camera_1": {
+          "url": "https://jetson-c-supervisor.invalid:8770",
+          "ca_file": "/absolute/private/ca.pem",
+          "credentials_file": "/absolute/private/jetson-c-supervisor-roles.json"
+        }
+      }
+    },
+    "jetson-d": {
+      "cameras": {
+        "camera_1": {
+          "url": "https://jetson-d-supervisor.invalid:8770",
+          "ca_file": "/absolute/private/ca.pem",
+          "credentials_file": "/absolute/private/jetson-d-supervisor-roles.json"
+        }
+      }
+    }
+  }
+}

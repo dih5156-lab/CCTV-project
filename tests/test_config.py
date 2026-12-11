@@ -106,6 +106,39 @@ class TestModelPaths:
         result = ModelPaths._resolve_path("test", [nonexistent])
         assert result is None
 
+    def test_cpu_prefers_pt_over_engine_when_available(self, tmp_path, monkeypatch):
+        # 추적되지 않는 로컬 models/ 파일에 의존하지 않도록 임시 .pt/.engine 쌍으로 우선순위를 검증한다.
+        from src.config import config as config_module
+
+        pose_pt = tmp_path / "pose.pt"
+        pose_engine = tmp_path / "pose.engine"
+        pose_pt.write_bytes(b"pt")
+        pose_engine.write_bytes(b"engine")
+        monkeypatch.setitem(
+            config_module.MODEL_CANDIDATES,
+            "pose_model",
+            ("Pose 모델", (pose_engine, pose_pt)),
+        )
+        paths = ModelPaths()
+        paths.refresh_for_device("cpu")
+        assert paths.pose_model == str(pose_pt)
+
+    def test_cuda_prefers_engine_when_available(self, tmp_path, monkeypatch):
+        from src.config import config as config_module
+
+        pose_pt = tmp_path / "pose.pt"
+        pose_engine = tmp_path / "pose.engine"
+        pose_pt.write_bytes(b"pt")
+        pose_engine.write_bytes(b"engine")
+        monkeypatch.setitem(
+            config_module.MODEL_CANDIDATES,
+            "pose_model",
+            ("Pose 모델", (pose_pt, pose_engine)),
+        )
+        paths = ModelPaths()
+        paths.refresh_for_device("cuda")
+        assert paths.pose_model == str(pose_engine)
+
 
 # ---------------------------------------------------------------------------
 # AppConfig ENV 오버라이드

@@ -18,12 +18,13 @@ from urllib.parse import unquote, urlparse
 
 from ..config import AppConfig
 from ..core import VideoProcessor
-from ..core.base_processor import BaseProcessor
+from ..core.base_processor import BaseProcessor, validate_managed_camera
 from ..services.camera_model_api import start_camera_model_api_server
 from ..services.face_api import start_face_api_server
+from ..services.processor_metrics import start_processor_metrics_server
 from ..services.stream_api import start_stream_api_server
 from ..services.zone_api import start_zone_api_server
-from ..utils.env import get_env_bool, get_env_int
+from ..utils.env import get_env_bool, get_env_int, load_dotenv_file
 from ..utils.zone_drawer import ZoneDrawer
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ def _resolve_video_file_source(source: str) -> Path | None:
 
 def configure_runtime_environment() -> None:
     """OpenCV/콘솔/Jetson 실행 환경을 초기화한다."""
+    load_dotenv_file()
     os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
     os.environ["OPENCV_LOG_LEVEL"] = "ERROR"
     if sys.platform == "win32":
@@ -237,6 +239,18 @@ def connect_cameras_parallel(
     return results
 
 
+def _wait_for_shutdown(processor: BaseProcessor, seconds: float) -> bool:
+    """초기 연결·재시작 대기 중에도 종료 요청을 확인한다."""
+    deadline = time.monotonic() + seconds
+    while not getattr(processor, "_shutdown_requested", False):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        # 시그널 핸들러에서 Event 잠금이나 예외로 현재 정리를 끊지 않도록 폴링한다.
+        time.sleep(min(0.5, remaining))
+    return True
+
+
 def initial_retry(
     active_cameras: list[tuple], processor: BaseProcessor, max_attempts: int = 3
 ) -> int:
@@ -244,12 +258,15 @@ def initial_retry(
     for attempt in range(1, max_attempts + 1):
         logger.info("초기 연결 재시도 %d/%d (30초 대기)...", attempt, max_attempts)
         try:
-            time.sleep(30)
+            if _wait_for_shutdown(processor, 30):
+                return 0
         except KeyboardInterrupt:
             logger.info("초기 재시도 중단 (Ctrl+C)")
             raise
 
         for camera_id, source, detections, model_paths, zones_data in active_cameras:
+            if getattr(processor, "_shutdown_requested", False):
+                return 0
             if camera_id not in processor.cameras and processor.add_camera(
                 camera_id,
                 source,
@@ -304,7 +321,14 @@ def start_processor_runtime(
     processor_refs: Optional[list] = None,
 ) -> None:
     """프로세서를 생성하고 카메라 연결부터 실행 루프까지 담당한다."""
+    if "EDGE_SERVICE_CAMERA_ID" in os.environ:
+        # 모델 적재·카메라 연결 전에 잘못된 다중 입력 manifest를 거부한다.
+        enabled = [camera for camera in camera_list if camera.get("enabled", True)]
+        if len(enabled) != 1:
+            raise ValueError("managed service requires exactly one enabled camera")
+        validate_managed_camera(enabled[0].get("id"))
     processor = create_processor(cfg)
+    processor._shutdown_requested = False
     if processor_refs is not None:
         processor_refs.append(processor)
 
@@ -320,11 +344,15 @@ def start_processor_runtime(
     elif api_port > 0:
         start_stream_api_server(processor, api_port + 3)
 
+    metrics_port = get_env_int("METRICS_PORT", 0, minimum=0, maximum=65535, logger=logger)
+    if metrics_port > 0:
+        start_processor_metrics_server(processor, metrics_port)
+
     def _keep_api_runtime_alive(reason: str) -> None:
         logger.error("%s API 서버는 유지하고 추론 파이프라인은 시작하지 않습니다.", reason)
         try:
-            while True:
-                time.sleep(30)
+            while not _wait_for_shutdown(processor, 30):
+                pass
         except KeyboardInterrupt:
             logger.info("사용자가 중단함 (Ctrl+C)")
 
@@ -338,6 +366,8 @@ def start_processor_runtime(
         return
 
     results = connect_cameras_parallel(active_cameras, processor)
+    if processor._shutdown_requested:
+        return
 
     added_count = 0
     for camera_id, source, _det, _paths, _zones in active_cameras:
@@ -373,10 +403,12 @@ def start_processor_runtime(
     )
 
     try:
-        while True:
+        while not processor._shutdown_requested:
             next_restart_delay_sec = float(restart_delay_sec)
             try:
                 processor.start()
+                if processor._shutdown_requested:
+                    break
                 logger.info("프로세서가 시작되었습니다. 중지하려면 Ctrl+C를 누르세요.")
 
                 if cfg.display:
@@ -384,7 +416,11 @@ def start_processor_runtime(
                     processor.start_display_loop()
                 else:
                     last_stats = time.time()
-                    while processor.running and not processor.stop_event.is_set():
+                    while (
+                        not processor._shutdown_requested
+                        and processor.running
+                        and not processor.stop_event.is_set()
+                    ):
                         time.sleep(0.5)
                         if time.time() - last_stats >= 10:
                             processor.print_stats()
@@ -414,7 +450,14 @@ def start_processor_runtime(
                 processor.stop()
                 logger.info("프로세서가 중지되었습니다.")
 
-            if cfg.display or not restart_on_pipeline_error:
+            # CUDA 상태가 손상된 경우 파이프라인만 재시작하지 않고 외부 감독자에 오류 종료를 알린다.
+            restart_reason = getattr(processor, "process_restart_reason", "")
+            if isinstance(restart_reason, str) and restart_reason:
+                logger.critical("AI 엔진 프로세스 재실행 필요: %s", restart_reason)
+                raise SystemExit(1)
+
+            # SIGTERM은 finally의 stop()이 끝난 뒤 처리하여 정리 재진입과 재시작을 막는다.
+            if processor._shutdown_requested or cfg.display or not restart_on_pipeline_error:
                 break
 
             source_retry_delay = (
@@ -429,9 +472,14 @@ def start_processor_runtime(
                 "AI 엔진 프로세스는 유지하고 %.0f초 후 파이프라인만 재시작합니다.",
                 next_restart_delay_sec,
             )
-            time.sleep(next_restart_delay_sec)
+            _wait_for_shutdown(processor, next_restart_delay_sec)
     except KeyboardInterrupt:
         logger.info("사용자가 중단함 (Ctrl+C)")
+    finally:
+        # stop()으로 영상 입력을 닫은 후에만 마지막 접수를 정리한다. 중앙 승인과 송신은 기존 경로가 맡는다.
+        video_ingest = getattr(processor, "_video_ingest", None)
+        if video_ingest is not None:
+            video_ingest.finish_supervised_shutdown()
 
 
 def register_shutdown_handlers(processor_refs: list) -> None:
@@ -451,6 +499,12 @@ def register_shutdown_handlers(processor_refs: list) -> None:
             pass
 
     def _sig_handler(signum, frame) -> None:
+        if processor_refs:
+            # 핸들러의 stop()/sys.exit()는 이미 진행 중인 정리를 재진입·중단할 수 있다.
+            # 잠금 없는 요청만 기록하고 실행 루프와 atexit이 기존 순서대로 정리하게 한다.
+            processor_refs[0]._shutdown_requested = True
+            processor_refs[0].running = False
+            return
         logger.info("시그널 %s 수신 → 종료", signum)
         _release_all()
         sys.exit(0)

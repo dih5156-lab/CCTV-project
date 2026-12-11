@@ -1,0 +1,11 @@
+{
+  "endpoints": [
+    "https://ETCD_HOST:12379"
+  ],
+  "cluster_id": "REPLACE_WITH_VERIFIED_CLUSTER_ID",
+  "controller_boot_id": "REPLACE_WITH_EXISTING_CONTROL_BOOT_UUID",
+  "ca_file": "/absolute/private/ca.crt",
+  "cert_file": "/absolute/private/client-no-cn.crt",
+  "key_file": "/absolute/private/client.key",
+  "token_file": "/absolute/private/etcd.token"
+}

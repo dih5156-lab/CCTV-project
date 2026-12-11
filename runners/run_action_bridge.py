@@ -20,6 +20,7 @@ from src.services.action_bridge import (
     default_alarm_topics,
     default_subscribe_topics,
 )
+from src.services.device_command_transport import normalize_device_command_mode
 
 logger = logging.getLogger("run-action-bridge")
 
@@ -66,11 +67,32 @@ class ActionBridgeRuntimeConfig:
     rest_enabled: bool
     rest_host: str
     rest_port: int
+    edgex_shadow_enabled: bool = False
+    edgex_command_mode: str = "direct"
+    edgex_jetson_id: str = "jetson-01"
+    edgex_command_topic_prefix: str = "edgex/commands/cctv"
+    edgex_device_registry_path: Optional[str] = None
+    edgex_allowed_devices: Set[str] = frozenset()
+    device_dry_run: bool = False
+    command_response_timeout_seconds: float = 30.0
+    mqtt_intake_db: Optional[str] = None
+    mqtt_client_id: Optional[str] = None
+    mqtt_capture_only: bool = False
+    action_expiry_policy_path: Optional[str] = None
+    physical_queue_enabled: bool = False
 
 
 def _add_mqtt_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--mqtt-broker", default=_env("MQTT_BROKER", "localhost"))
     parser.add_argument("--mqtt-port", type=int, default=_env_int("MQTT_PORT", 1883))
+    # 명시한 후보에서만 영속 수신을 켜고 기존 운영 연결은 그대로 유지한다.
+    parser.add_argument("--mqtt-intake-db", default=_env("ACTION_MQTT_INTAKE_DB", ""))
+    parser.add_argument("--mqtt-client-id", default=_env("ACTION_MQTT_CLIENT_ID", ""))
+    parser.add_argument("--action-expiry-policy", default=_env("ACTION_EXPIRY_POLICY_PATH", ""))
+    parser.add_argument("--physical-queue", action="store_true",
+                        default=_env_bool("ACTION_PHYSICAL_QUEUE_ENABLED", False))
+    parser.add_argument("--mqtt-capture-only", action="store_true",
+                        default=_env_bool("ACTION_MQTT_CAPTURE_ONLY", False))
     parser.add_argument(
         "--subscribe-topics",
         default=_env(
@@ -85,6 +107,9 @@ def _add_mqtt_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_storage_arguments(parser: argparse.ArgumentParser) -> None:
+    # 현장 SLA 확정 전 조정 가능한 초기값이며 미응답을 자동 재실행하는 시간은 아니다.
+    parser.add_argument("--command-response-timeout", type=float,
+                        default=_env_float("COMMAND_RESPONSE_TIMEOUT_SECONDS", 30.0))
     parser.add_argument(
         "--db-path",
         default=_env("DB_PATH", "/app/data/runtime/action_events.db"),
@@ -137,6 +162,12 @@ def _add_speaker_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_signboard_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--signboard-control-backend",
+        choices=("tcp", "edgex"),
+        default=_env("SIGNBOARD_CONTROL_BACKEND", "tcp"),
+        help="전광판 제어 경로. 현재 운영 경로는 tcp만 지원합니다.",
+    )
     parser.add_argument("--signboard-host", default=_env("SIGNBOARD_HOST", ""))
     parser.add_argument(
         "--signboard-port",
@@ -197,6 +228,45 @@ def _add_rest_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--rest-port", type=int, default=_env_int("REST_PORT", 8080))
 
 
+def _add_edgex_arguments(parser: argparse.ArgumentParser) -> None:
+    """EdgeX Command 실행 모드와 발행 설정을 명령행 인자로 등록한다."""
+    parser.add_argument(
+        "--edgex-command-mode",
+        choices=("direct", "shadow", "edgex"),
+        default=_env("EDGEX_COMMAND_MODE", ""),
+        help="장치 명령 실행 모드(direct, shadow, edgex)",
+    )
+    parser.add_argument(
+        "--edgex-shadow-enabled",
+        action="store_true",
+        default=_env_bool("EDGEX_SHADOW_ENABLED"),
+        help="기존 direct 제어와 함께 EdgeX Command를 비교 발행한다",
+    )
+    parser.add_argument(
+        "--edgex-jetson-id",
+        default=_env("EDGEX_JETSON_ID", "jetson-01"),
+    )
+    parser.add_argument(
+        "--edgex-command-topic-prefix",
+        default=_env("EDGEX_COMMAND_TOPIC_PREFIX", "edgex/commands/cctv"),
+    )
+    parser.add_argument(
+        "--edgex-device-registry-path",
+        default=_env("EDGEX_DEVICE_REGISTRY_PATH", ""),
+    )
+    parser.add_argument(
+        "--edgex-allowed-devices",
+        default=_env("EDGEX_ALLOWED_DEVICES", ""),
+        help="EdgeX 또는 Shadow에서 허용할 출력 장치 목록(comma 구분)",
+    )
+    parser.add_argument(
+        "--action-device-dry-run",
+        action="store_true",
+        default=_env_bool("ACTION_DEVICE_DRY_RUN"),
+        help="이벤트 처리는 유지하고 물리 장치 출력과 EdgeX 발행을 차단한다",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Action-Bridge 액션 레이어 (알람 디바이스 + 외부 API + DB)"
@@ -208,6 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_signboard_arguments(parser)
     _add_siren_arguments(parser)
     _add_rest_arguments(parser)
+    _add_edgex_arguments(parser)
 
     return parser
 
@@ -258,6 +329,15 @@ def parse_runtime_config(
 
     if args.mqtt_port <= 0:
         parser.error("--mqtt-port는 양수여야 합니다")
+    if args.signboard_control_backend == "edgex":
+        parser.error(
+            "SIGNBOARD_CONTROL_BACKEND=edgex는 전용 Dabit Device Service 배포 후에만 사용할 수 있습니다"
+        )
+
+    command_mode = args.edgex_command_mode.strip().lower()
+    if not command_mode:
+        command_mode = "shadow" if args.edgex_shadow_enabled else "direct"
+    command_mode = normalize_device_command_mode(command_mode).value
 
     return ActionBridgeRuntimeConfig(
         mqtt_broker=args.mqtt_broker,
@@ -273,6 +353,19 @@ def parse_runtime_config(
         rest_enabled=args.rest_enabled,
         rest_host=args.rest_host,
         rest_port=args.rest_port,
+        edgex_shadow_enabled=args.edgex_shadow_enabled,
+        edgex_command_mode=command_mode,
+        edgex_jetson_id=args.edgex_jetson_id,
+        edgex_command_topic_prefix=args.edgex_command_topic_prefix,
+        edgex_device_registry_path=args.edgex_device_registry_path or None,
+        edgex_allowed_devices=_csv_set(args.edgex_allowed_devices),
+        device_dry_run=args.action_device_dry_run,
+        command_response_timeout_seconds=args.command_response_timeout,
+        mqtt_intake_db=args.mqtt_intake_db or None,
+        mqtt_client_id=args.mqtt_client_id or None,
+        mqtt_capture_only=args.mqtt_capture_only,
+        action_expiry_policy_path=args.action_expiry_policy or None,
+        physical_queue_enabled=args.physical_queue,
     )
 
 
@@ -291,6 +384,19 @@ def create_action_bridge(config: ActionBridgeRuntimeConfig) -> ActionBridge:
         rest_enabled=config.rest_enabled,
         rest_host=config.rest_host,
         rest_port=config.rest_port,
+        edgex_shadow_enabled=config.edgex_shadow_enabled,
+        edgex_command_mode=config.edgex_command_mode,
+        edgex_jetson_id=config.edgex_jetson_id,
+        edgex_command_topic_prefix=config.edgex_command_topic_prefix,
+        edgex_device_registry_path=config.edgex_device_registry_path,
+        edgex_allowed_devices=config.edgex_allowed_devices,
+        device_dry_run=config.device_dry_run,
+        command_response_timeout_seconds=config.command_response_timeout_seconds,
+        mqtt_intake_db=config.mqtt_intake_db,
+        mqtt_client_id=config.mqtt_client_id,
+        mqtt_capture_only=config.mqtt_capture_only,
+        action_expiry_policy_path=config.action_expiry_policy_path,
+        physical_queue_enabled=config.physical_queue_enabled,
     )
 
 

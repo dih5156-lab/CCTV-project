@@ -1,0 +1,22 @@
+{
+  "jetson-a": {
+    "url": "https://jetson-a.example.invalid:18443",
+    "ca_file": "/absolute/private/controller-a.crt",
+    "token_file": "/absolute/private/node-token-for-a"
+  },
+  "jetson-b": {
+    "url": "https://jetson-b.example.invalid:18443",
+    "ca_file": "/absolute/private/controller-b.crt",
+    "token_file": "/absolute/private/node-token-for-b"
+  },
+  "jetson-c": {
+    "url": "https://jetson-c.example.invalid:18443",
+    "ca_file": "/absolute/private/controller-c.crt",
+    "token_file": "/absolute/private/node-token-for-c"
+  },
+  "jetson-d": {
+    "url": "https://jetson-d.example.invalid:18443",
+    "ca_file": "/absolute/private/controller-d.crt",
+    "token_file": "/absolute/private/node-token-for-d"
+  }
+}

@@ -22,11 +22,11 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # ── 설정 ─────────────────────────────────────────────────────────────
-# device-rest: already-running EdgeX device service that responds to MQTT validation.
-# aiot-parser is NOT an EdgeX SDK-based service, so we piggyback onto device-rest.
+# device-rest: MQTT 검증 요청에 응답하는 실행 중인 EdgeX 디바이스 서비스다.
+# aiot-parser는 EdgeX SDK 기반 서비스가 아니므로 기존 device-rest를 활용한다.
 DEVICE_SERVICE_NAME = "device-rest"
 
-# 프로필 → 디바이스 이름 접미사 매핑 (device_id + "-" + suffix)
+# 프로필 → 디바이스 이름 접미사 매핑 (device_id + "-" + 접미사)
 TABLE_PROFILE_MAP = {
     "t34955": "aiot-t34955-inclinometer",
     "t34957": "aiot-t34957-tilt-temp",
@@ -34,8 +34,8 @@ TABLE_PROFILE_MAP = {
     "t34950": "aiot-t34950-river",
 }
 
-# ── 실제 디바이스 목록 (device_id, primary_table)
-# 한 device_id 가 여러 table 을 가지므로 가장 많이 수신되는 table 을 primary 로 사용
+# ── 실제 디바이스 목록 (장치 ID, 대표 테이블)
+# 하나의 장치 ID가 여러 테이블을 가지므로 가장 많이 수신되는 테이블을 대표값으로 사용한다.
 DEVICES = [
     ("develop-05",  "t34957"),
     ("develop-09",  "t34957"),
@@ -54,6 +54,43 @@ DEVICES = [
 ]
 
 PROFILES_DIR = Path(__file__).parent / "device-profiles"
+
+
+def parse_device_spec(value: str) -> tuple[str, str]:
+    """`DEVICE_ID:TABLE` 형식의 CLI 장치 지정자를 검증한다."""
+    device_id, separator, primary_table = value.rpartition(":")
+    if not separator or not device_id.strip() or not primary_table.strip():
+        raise argparse.ArgumentTypeError("device must use DEVICE_ID:TABLE format")
+    device_id = device_id.strip()
+    primary_table = primary_table.strip()
+    if primary_table not in TABLE_PROFILE_MAP:
+        supported = ", ".join(sorted(TABLE_PROFILE_MAP))
+        raise argparse.ArgumentTypeError(
+            f"unsupported table {primary_table!r}; choose one of: {supported}"
+        )
+    return device_id, primary_table
+
+
+def build_device_payload(device_id: str, primary_table: str) -> list[dict]:
+    """EdgeX Metadata에 등록할 단일 AIoT 장치 payload를 만든다."""
+    profile_name = TABLE_PROFILE_MAP.get(primary_table)
+    if not profile_name:
+        raise ValueError(f"unsupported table: {primary_table}")
+    return [{"apiVersion": "v3", "device": {
+        "name": f"aiot-{device_id}",
+        "description": f"AIoT LoRa sensor {device_id}",
+        "labels": ["aiot", "lora", primary_table],
+        "adminState": "UNLOCKED",
+        "operatingState": "UP",
+        "serviceName": DEVICE_SERVICE_NAME,
+        "profileName": profile_name,
+        "protocols": {
+            "lora": {
+                "device_id": device_id,
+                "primary_table": primary_table,
+            }
+        },
+    }}]
 
 
 def _api(url: str, method: str = "GET", body=None):
@@ -82,7 +119,7 @@ def register_device_service(base: str, service_base_address: str = "http://devic
     url = f"{base}/api/v3/deviceservice"
     status, existing = _api(f"{base}/api/v3/deviceservice/name/{DEVICE_SERVICE_NAME}")
     if status == 200:
-        # baseAddress 가 다르면 업데이트
+        # 기본 주소가 다르면 등록 정보를 갱신한다.
         current_addr = existing.get("service", {}).get("baseAddress", "")
         if current_addr != service_base_address:
             patch = [{"apiVersion": "v3", "service": {
@@ -110,7 +147,7 @@ def register_device_service(base: str, service_base_address: str = "http://devic
 
 
 def register_profiles(base: str):
-    for profile_file in PROFILES_DIR.glob("aiot-*.yaml"):
+    for profile_file in sorted(PROFILES_DIR.glob("*-profile.yaml")):
         content = profile_file.read_text()
         name_match = re.search(r'^name:\s*"?([^"\n]+)"?', content, re.MULTILINE)
         if not name_match:
@@ -150,8 +187,8 @@ def register_profiles(base: str):
             logger.error("Profile registration failed \u2014 %s: %s %s", profile_name, status, resp)
 
 
-def register_devices(base: str):
-    for device_id, primary_table in DEVICES:
+def register_devices(base: str, devices=None):
+    for device_id, primary_table in devices or DEVICES:
         profile_name = TABLE_PROFILE_MAP.get(primary_table)
         if not profile_name:
             logger.warning("Unknown table %s for device %s \u2014 skipping", primary_table, device_id)
@@ -163,21 +200,7 @@ def register_devices(base: str):
             logger.info("Device already exists (skipping): %s", edgex_device_name)
             continue
 
-        payload = [{"apiVersion": "v3", "device": {
-            "name": edgex_device_name,
-            "description": f"AIoT LoRa sensor {device_id}",
-            "labels": ["aiot", "lora", primary_table],
-            "adminState": "UNLOCKED",
-            "operatingState": "UP",
-            "serviceName": DEVICE_SERVICE_NAME,
-            "profileName": profile_name,
-            "protocols": {
-                "lora": {
-                    "device_id": device_id,
-                    "primary_table": primary_table,
-                }
-            },
-        }}]
+        payload = build_device_payload(device_id, primary_table)
         status, resp = _api(f"{base}/api/v3/device", "POST", payload)
         if status in (200, 201, 207):
             logger.info("Device registered: %s (%s)", edgex_device_name, profile_name)
@@ -188,6 +211,13 @@ def register_devices(base: str):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--metadata-url", default="http://localhost:59881")
+    parser.add_argument(
+        "--device",
+        dest="devices",
+        action="append",
+        type=parse_device_spec,
+        help="register DEVICE_ID:TABLE; repeat for multiple devices",
+    )
     args = parser.parse_args()
     base = args.metadata_url.rstrip("/")
 
@@ -196,22 +226,22 @@ def main():
         format="%(asctime)s %(levelname)-8s %(message)s",
     )
 
-    logger.info("=== EdgeX AIoT Device Registration ===")
-    logger.info("Metadata URL: %s", base)
+    logger.info("=== EdgeX AIoT 장치 등록 ===")
+    logger.info("메타데이터 주소: %s", base)
 
-    logger.info("[1] Device Service: using existing 'device-rest' (skip registration)")
-    # Verify device-rest is reachable
+    logger.info("[1] 장치 서비스: 기존 'device-rest' 사용(등록 생략)")
+    # device-rest에 연결할 수 있는지 확인한다.
     s, _ = _api(f"{base}/api/v3/deviceservice/name/device-rest")
     if s != 200:
         logger.error("device-rest not found in metadata (status %s) — is the service running?", s)
         sys.exit(1)
-    logger.info("device-rest service confirmed in metadata")
+    logger.info("메타데이터에서 device-rest 서비스 확인 완료")
 
     logger.info("[2] Device Profiles")
     register_profiles(base)
 
     logger.info("[3] Devices")
-    register_devices(base)
+    register_devices(base, args.devices)
 
     logger.info("=== Done ===")
 

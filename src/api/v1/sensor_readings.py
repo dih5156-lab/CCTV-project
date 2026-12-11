@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
+import os
 from collections import deque
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
 from fastapi import APIRouter, Body, Depends, Query, Request, status
 from pydantic import BaseModel, Field
 
+from ...canonical_event import get_payload_event_id
 from ...services.sensor_classifier import (
     classify_sensor_payload as _classify_sensor_payload,
 )
@@ -228,12 +232,49 @@ def _normalize_entry(entry: dict[str, Any]) -> SensorReadingOut:
     )
 
 
+# sensor_readings.jsonl fallback 저장 시 동시 쓰기 손상과 무제한 비대화를 막기 위한 회전 상한
+_MAX_SENSOR_LOG_BYTES = 5 * 1024 * 1024
+_MAX_SENSOR_LOG_BACKUPS = 3
+
+
+def _sensor_lock_path(log_path: Path) -> Path:
+    return log_path.with_name(f".{log_path.name}.lock")
+
+
+def _rotate_sensor_log_locked(log_path: Path) -> None:
+    """별도 잠금 파일(LOCK_EX) 보호 아래 sensor_readings.jsonl을 번호별 백업으로 회전한다."""
+    oldest = Path(f"{log_path}.{_MAX_SENSOR_LOG_BACKUPS}")
+    if oldest.exists():
+        oldest.unlink(missing_ok=True)
+    for idx in range(_MAX_SENSOR_LOG_BACKUPS - 1, 0, -1):
+        src = Path(f"{log_path}.{idx}")
+        if src.exists():
+            os.replace(src, Path(f"{log_path}.{idx + 1}"))
+    if log_path.exists():
+        os.replace(log_path, Path(f"{log_path}.1"))
+
+
 def _append_fallback(payload: dict[str, Any]) -> None:
+    """내부 Alert API 중계 실패 시 별도 잠금 파일과 회전 상한을 적용해 로컬 JSONL에 보존한다."""
     try:
         _SENSOR_LOG.parent.mkdir(parents=True, exist_ok=True)
         entry = {"receivedAt": now_kst_iso(), "payload": payload}
-        with _SENSOR_LOG.open("a", encoding="utf-8") as file:
-            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        raw_line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+        lock_fd = os.open(_sensor_lock_path(_SENSOR_LOG), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if _SENSOR_LOG.is_file() and _SENSOR_LOG.stat().st_size + len(raw_line) > _MAX_SENSOR_LOG_BYTES:
+                _rotate_sensor_log_locked(_SENSOR_LOG)
+            fd = os.open(_SENSOR_LOG, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+            try:
+                os.chmod(_SENSOR_LOG, 0o600)
+                os.write(fd, raw_line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
     except OSError as exc:
         logger.error("센서 로그 fallback 저장 실패: %s", exc)
 
@@ -276,17 +317,36 @@ def _read_sensor_log(
     device_id: Optional[str],
     table: Optional[str],
 ) -> tuple[list[SensorReadingOut], int]:
-    """센서 로그를 tail 방식으로 읽어 필터링 후 반환한다 (동기, executor에서 실행)."""
+    """회전 직후에도 최근 로그가 끊기지 않도록 공유 잠금 아래 최신 파일과 회전 백업을 함께 읽는다."""
     _TAIL_MAX = max(5000, (limit + offset) * 10)
+    newest_first_lines: list[str] = []
+    lock_fd: Optional[int] = None
     try:
-        with _SENSOR_LOG.open("r", encoding="utf-8") as fh:
-            last_lines = deque(fh, maxlen=_TAIL_MAX)
+        if _SENSOR_LOG.parent.is_dir():
+            lock_fd = os.open(_sensor_lock_path(_SENSOR_LOG), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_SH)
+        candidates = [_SENSOR_LOG, *(Path(f"{_SENSOR_LOG}.{i}") for i in range(1, _MAX_SENSOR_LOG_BACKUPS + 1))]
+        for candidate in candidates:
+            if not candidate.is_file():
+                continue
+            remaining = _TAIL_MAX - len(newest_first_lines)
+            if remaining <= 0:
+                break
+            with candidate.open("r", encoding="utf-8", errors="replace") as fh:
+                chunk = list(deque(fh, maxlen=remaining))
+            newest_first_lines.extend(reversed(chunk))
     except OSError as exc:
         logger.error("센서 로그 읽기 실패: %s", exc)
         return [], 0
+    finally:
+        if lock_fd is not None:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
     items: list[SensorReadingOut] = []
-    for raw_line in reversed(list(last_lines)):
+    for raw_line in newest_first_lines:
         raw_line = raw_line.strip()
         if not raw_line:
             continue
@@ -369,6 +429,15 @@ async def receive_sensor_reading(
                 "data": data,
             },
         }
+        # 현재 시각으로 ID/기한을 새로 만들지 않는다. 원본 ID·시각 모두 없으면 영속 REST가 거부한다.
+        timestamp = coerce_timestamp_seconds(payload.get("occurred_at") or payload.get("timestamp") or payload.get("received_at"))
+        if timestamp > 0:
+            action_payload["timestamp"] = timestamp
+        event_id = payload.get("event_id")
+        if isinstance(event_id, str) and event_id.strip():
+            action_payload["event_id"] = event_id
+        elif timestamp > 0:
+            action_payload["event_id"] = get_payload_event_id(action_payload)
         action_target = f"{_ACTION_LAYER_URL.rstrip('/')}/events"
         try:
             action_response = await client.post(action_target, json=action_payload)
