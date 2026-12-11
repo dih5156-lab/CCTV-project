@@ -1,5 +1,13 @@
 # 개발 진행 기록
 
+## 2026-12-11 · `fps9`·`fps10` 출고 통합 및 USB 재검증
+
+- `fps9`(`1146a5ab`)에는 유동 보드 식별·라이브/자동 복귀 보강·헬멧 중복 제거·보관함 최적화·다중 계정 센서 MQTT를 통합했다. `SHA256SUMS.txt`의 SHA-256은 `911186dc49b639dce077cf5ae8718816d7da0c2f005130a9844c2ba844811ce5`다. [fps9 설치 가이드](../ops/FIELD_DEPLOYMENT_GUIDE_20261210_FPS9.ko.md)
+- `codex/release-four-pole-20261210`에서 `ced27337..a1d95560` 센서 인계 5커밋(11파일)을 fast-forward했다. `fps10`은 센서 수신 카드·필터·진단, 개요 추이 차트, 로컬 enc MQTT 설치 옵션을 반영했다. Jetson은 `fps9` 아카이브(`51d6ced96ca5ff4ce3cc3ea4a01fa61d31ad2d47a8b44cb35cbfc226c423eb02`)를 그대로 사용한다.
+- USB의 통합 README를 확인했고 `poc-release-20261211-fps10-candidate`(`SHA256SUMS.txt` SHA-256 `ed964e1fcaa96c6f8471278e7d58d9e39d45518a4253ab779450a74f28988ae9`), `minipc-offline-docker-enc-20261211`, `jetson-offline-onnx-backup-20261211`을 모두 `sha256sum --check --strict`로 재확인했다. USB·운영 서비스 변경 없음. 비공개 enc 산출물과 `dist/`는 Git에 포함하지 않는다.
+- 출고 worktree에서 JS 콘솔 관련 테스트 7종, 전체 Ruff 검사, 민감 기본값 검사, `deploy/jetson-acd/SHA256SUMS` 검증을 통과했다. Python의 HTTP/TLS·모의 MQTT 시험에는 로컬 소켓이 필요하다.
+- enc 스냅샷의 무결성은 확인했다. 현장 센서 목록과 스냅샷 등록 내역의 일치 여부는 미확인이다. 누락 장비가 있을 때만 온라인에서 등록·동기화하고 새 스냅샷을 검증한다. 랩과 현장 실장비에 대한 새 설치·재기동은 하지 않았다.
+
 ## 2026-12-09 · `fps8` 4폴 전역 위험구역·인파감시 AI 연동 완성 및 4채널 96/96 + 1,602건 1회 저장 합격
 
 - 전용 worktree(`.worktrees/four-pole-zones-20261209`, 브랜치 `codex/four-pole-zones-20261209`)에서 미니PC 단독 `카메라·구역` UI부터 제어기 etcd 단일키(`/smartpole/owner-partitioned-v1/zones-config` 5회 CAS), Jetson `edge_node_agent` 2초 동기화(페일오버 새 세션 자동 재적용·구버전 B·D `404` 안전), `edge_service`→`processor_metrics`→`DeepStreamProcessor` 실시간 메모리 적용까지 4폴 전역 위험구역·인파감시 AI 연동을 완성했다.

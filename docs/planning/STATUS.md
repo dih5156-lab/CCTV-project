@@ -1,5 +1,11 @@
 # 기존 성과·실행 기준선·이슈 현황
 
+## 2026-12-11 `fps10` 출고 기준
+
+출고 브랜치 `codex/release-four-pole-20261210`의 소스 기준은 `fps9` 통합/시험 기준 `ced27337`에서 fast-forward한 `a1d95560`이다. USB 출고본 `poc-release-20261211-fps10-candidate`의 `SHA256SUMS.txt` SHA-256은 `ed964e1fcaa96c6f8471278e7d58d9e39d45518a4253ab779450a74f28988ae9`다. Jetson은 `fps9`와 같은 아카이브를 쓰며 미니PC 센서 UI와 로컬 enc MQTT 설치가 바뀌었다. USB의 후보·오프라인 Docker/enc·ONNX 백업 3종이 읽기 전용 재검증을 통과했다.
+
+**반출 전 미확인 사항**은 현장 LoRa 센서가 `enc-redis-snapshot.tar.gz`에 모두 등록됐는지다. 설치 대장의 DevEUI를 백엔드 동기화 목록과 대조하고 누락된 장비가 있으면 등록·동기화 후 스냅샷을 갱신한다. 운영 장비·서버 변경 및 현장 uplink 시험은 이번 마감에서 수행하지 않았다.
+
 ## 2026-12-09 `fps8` 최종 출고 후보 확정 (4폴 전역 위험구역·인파감시 AI 연동·96/96·1,602/1,602 합격, 랩 C/A 승격 및 새 USB 기록 대기)
 
 최종 출고 후보는 `dist/poc-release-20261209-fps8-candidate`(`SHA256SUMS.txt` `57aed1189f5810c6139bc2f618334344f9e7287a5a8daa8befd0369d33c4a4ba`, 브랜치 `codex/release-four-pole-20261209` · 태그 `v2026.12.09-fps8`, 직전 안정본 `v2026.12.09-fps7` 보존)다. Jetson 패키지(`field-authority-drain-20261209-fps8.tar.gz`, `3a7d282ba8af`, Python 243파일 `54029588f3a3`)와 미니PC 콘솔(`four-pole-web-20261209-fps8`, `48b9440b786b`, 41파일)에 4폴 전역 위험구역·인파감시 설정(etcd 단일키 CAS → `edge_node_agent` 2초 자동 동기화·페일오버 재적용 → DeepStream 단일 패스 `ZoneManager` → 실시간 `zone_counts` + 1080p `<canvas>` 폴리곤/인파 오버레이 + 구역/인파 사건 원소속 저장)을 통합했다. 단일 Jetson A(30W) 정방향 4채널 격리 시험(`a-maintenance10-20261209-fps8r3`)에서 실시간 `ZoneManager` 동작 상태로 **96/96구간 전부 6 FPS 이상**(최저 6.499 FPS, 앱 드롭·리셋 0), 유효 사건 **1,602/1,602건** 미니PC 정확히 1회 저장(`missing=0, extra=0, pending=0`), 실시간 `zone_counts`(100번 94/95·200번 91/95) 및 `zone_entered`/`zone_dwelling`/`zone_exited`/`crowd_warning` 송신을 통과했고 운영 A는 `restored` 체크포인트로 자동 원복됐다. 미니PC `.136`은 `fps8` 적용 및 Firefox 7개 단독 탭·구역 그리기·라이브 오버레이 시각 검수를 마쳤으며, 랩 Jetson C·A는 `fps8` 승격 패키지 스테이징을 완료해 운영 승격 및 새 물리 USB 복사·재읽기 검증만 남았다. [fps8 해시](../../../../tmp_test_dirs/fps-release-20261209-JsiBFlSE/fps8-id.json) · [fps8 4채널 실측](../../../../tmp_test_dirs/fps-release-20261209-JsiBFlSE/fps8-trial-results.json) · [4폴 리허설](../../../../tmp_test_dirs/fps-release-20261209-JsiBFlSE/fps8-smoke-full.json)

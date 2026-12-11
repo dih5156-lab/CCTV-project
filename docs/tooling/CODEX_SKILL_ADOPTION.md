@@ -97,6 +97,13 @@ Codex를 재시작하고 새 대화에서 `@ponytail-review`로 리뷰 기능을
 
 ## 2026-10-23 Codex 병렬 작업 규칙
 
+### 2026-12-11 4폴 출고 통합 배정표
+
+| 담당 / 작업 경로 | 범위 | 마감 상태 |
+| --- | --- | --- |
+| 통합 담당 / `.worktrees/release-four-pole-20261210` (`codex/release-four-pole-20261210`) | `fps9` 기준 `ced27337`에 `fps10` fast-forward, 회귀 검증·기록·원격 반영 | 코드 통합 `a1d95560`. 물리 USB 3종 재읽기 통과, `fps10` 명세 SHA-256 `ed964e1fcaa96c6f8471278e7d58d9e39d45518a4253ab779450a74f28988ae9`. 랩/공용 서버·USB 파일 변경 없음. |
+| 센서 개발 / `.worktrees/minipc-sensor-hardening-20261209` (`codex/minipc-sensor-hardening-20261209`) | 미니PC 센서 UI·로컬 enc MQTT·출고 빌더 11파일 | `ced27337..a1d95560` 5커밋 통합. worktree와 Git 무시 대상 로컬 자료를 보존하며 정리는 사용자 확인 후 별도 처리한다. |
+
 사용자가 공유한 [병렬 작업 상담](https://chatgpt.com/share/6adaa6d1-ac78-83ec-9f2f-1400bcc244fb)을 확인하고, 후속 요청에 따라 작업별 worktree와 통합 담당을 두는 방식을 이 프로젝트의 기본 Codex 규칙으로 정했다. 규칙 원본은 루트 [AGENTS.md](../../AGENTS.md)의 병렬 작업 절이며, 이 문서는 배정·전환·인계를 관리한다. 파일 분리와 실장비 자원 분리는 별도로 확인한다.
 
 ### 초기 조사 상태
