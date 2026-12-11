@@ -23,6 +23,7 @@ WEB_FPS6 = "four-pole-web-20261209-fps6"
 WEB_FPS7 = "four-pole-web-20261209-fps7"
 WEB_FPS8 = "four-pole-web-20261209-fps8"
 WEB_FPS9 = "four-pole-web-20261210-fps9"
+WEB_FPS10 = "four-pole-web-20261211-fps10"
 DEPLOY = Path(__file__).resolve().parents[1]
 BOOTFIX_SHA = "353343efa813347b2c4545f91d121f42058748e7a0d1abc208d60faf060941c2"
 FPS_PACKAGE = NEW + "-fps1"
@@ -34,6 +35,7 @@ FPS5_SHA = "4b4326e54623e0b6da14dd57905e6e25582d43be0a0930169d5ee40b478e1889"
 FPS6_SHA = "7b4ba06becb8d89648303ea1e51eae1d59c27fff96f1119ae066119e37b3306b"
 FPS7_SHA = "6ab1af8840e23a6958e961f8d81f1e73d1c592bcd2a74a78b7b4fa8325cbd54f"
 FPS8_SHA = "57aed1189f5810c6139bc2f618334344f9e7287a5a8daa8befd0369d33c4a4ba"
+FPS9_SHA = "911186dc49b639dce077cf5ae8718816d7da0c2f005130a9844c2ba844811ce5"
 
 
 def sha(path):
@@ -1461,6 +1463,60 @@ def build_fps9_candidate(base, output):
     return sha(output / manifest)
 
 
+def build_fps10_candidate(base, output):
+    """검증된 fps9 Jetson 바이트는 보존하고 센서보관함·개요 차트 UI와 로컬 enc MQTT 자동 설치를 반영한 출고본을 조립한다."""
+    manifest = "SHA256SUMS.txt"
+    package_name = "field-authority-drain-20261210-fps9"
+    new_dest = "four-pole-20261210-fps9"
+    check_input(base, output, FPS9_SHA)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        scratch = Path(tmp)
+        stage = scratch / "usb"
+        shutil.copytree(base, stage)
+
+        # USB 내 field-setup 도구에 로컬 enc MQTT 자동 설정(SENSOR_MQTT_*) 지원본을 반영한다.
+        for fs_file in ("field_cluster.py", "field_setup.py", "site.env.example"):
+            shutil.copy2(DEPLOY / "field-setup" / fs_file, stage / "field-setup" / fs_file)
+        shutil.copy2(stage / "field-setup/site.env.example", stage / "field-setup/site.env")
+
+        # 미니PC 번들은 최신 센서 UI·개요 추이 차트·setup_poc_minipc.py만 결정적으로 재조립한다.
+        refresh_minipc(
+            stage,
+            scratch,
+            files=(
+                "console-design.css",
+                "edge-console.mjs",
+                "public-demo.html",
+            ),
+            release=WEB_FPS10,
+        )
+        for file in ("README.md", "field-setup/site.env", "field-setup/site.env.example", "field-setup/field_setup.py"):
+            path = stage / file
+            text = (
+                path.read_text(encoding="utf-8")
+                .replace("field-authority-drain-20261209", package_name)
+                .replace("four-pole-20261209", new_dest)
+            )
+            if file == "README.md":
+                text = _replace_once(text, WEB_FPS9, WEB_FPS10, "README.md:web_release_fps10")
+                note = (
+                    "2026-12-11 미니PC 센서 UI·자동화 보강본(`fps10`): Jetson `fps9` 바이트는 그대로 유지하고, "
+                    "센서 수신 로그 가독성 개선(상단 장비 카드·한글 측정값 칩·접이식 세부 진단·카드 클릭 필터 고정), "
+                    "개요 탭 `센서 환경 현황` 요약·SVG 추이 차트(온도·기울기·CO·O₂) 및 `field_setup.py`/`setup_poc_minipc.py`의 "
+                    "로컬 `saw-enc` Docker 센서 MQTT 브리지 자동 구성을 추가했다."
+                )
+                text = _replace_once(
+                    text,
+                    "## 설치 전 현장점검",
+                    note + "\n\n## 설치 전 현장점검",
+                    "README.md:fps10_note",
+                )
+            path.write_text(text, encoding="utf-8")
+        seal(stage, manifest)
+        stage.rename(output)
+    return sha(output / manifest)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
@@ -1475,9 +1531,12 @@ if __name__ == "__main__":
     variants.add_argument("--fps7-candidate", action="store_true", help="fps6에서 미니PC 단독 센서 수신·TLV 재활용·MQTT 브리지판을 만든다")
     variants.add_argument("--fps8-candidate", action="store_true", help="fps7에서 4폴 위험구역·인파분석(MiniPC↔etcd↔DeepStream) 종단간 연동판을 만든다")
     variants.add_argument("--fps9-candidate", action="store_true", help="fps8에서 2026-12-10 통합 출고본(유동 보드·헬멧 중복 제거·보관함 최적화·센서 강화)을 만든다")
+    variants.add_argument("--fps10-candidate", action="store_true", help="fps9 Jetson 바이트를 유지한 채 센서보관함·개요 차트 UI와 로컬 enc MQTT 자동화판을 만든다")
     args = parser.parse_args()
     base = args.base.resolve(strict=True)
-    if args.fps9_candidate:
+    if args.fps10_candidate:
+        print(build_fps10_candidate(base, args.output))
+    elif args.fps9_candidate:
         print(build_fps9_candidate(base, args.output))
     elif args.fps8_candidate:
         print(build_four_pole_zones_candidate(base, args.output))

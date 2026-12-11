@@ -543,38 +543,6 @@
     .badge.warn { border-color: var(--overlay-13); color: var(--warn); background: var(--overlay-14); }
     .badge.bad { border-color: var(--overlay-15); color: var(--bad); background: var(--overlay-16); }
     .badge.blue { border-color: var(--overlay-17); color: var(--sidebar-line); background: var(--overlay-18); }
-    .sensor-values {
-      display: flex;
-      flex-wrap: wrap;
-      gap: var(--space-6);
-      align-items: center;
-    }
-    .sensor-value {
-      display: inline-grid;
-      grid-template-columns: auto auto;
-      gap: var(--space-5);
-      align-items: baseline;
-      min-height: 24px;
-      border: 1px solid var(--overlay-19);
-      border-radius: 6px;
-      padding: var(--space-3) var(--space-7);
-      background: var(--overlay-20);
-      white-space: nowrap;
-    }
-    .sensor-value-label {
-      color: var(--muted);
-      font-size: 11px;
-      font-weight: 700;
-    }
-    .sensor-value-reading {
-      color: var(--text);
-      font-size: 12px;
-      font-weight: 800;
-    }
-    .sensor-reason {
-      display: block;
-      margin-top: var(--space-6);
-    }
     .ops-summary {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
@@ -5796,9 +5764,7 @@ button:disabled { opacity: 1; background: var(--surface-2); color: var(--muted);
         const current = ($("sensor-device").value || "").trim();
         const nextVal = current.toLowerCase() === picked.toLowerCase() ? "" : picked;
         $("sensor-device").value = nextVal;
-        const immediateRows = nextVal
-          ? (state.sensorOverviewItems?.length ? state.sensorOverviewItems : state.sensorReadings)
-          : (state.sensorOverviewItems?.length ? state.sensorOverviewItems : state.sensorReadings);
+        const immediateRows = state.sensorOverviewItems?.length ? state.sensorOverviewItems : state.sensorReadings;
         renderSensorWorkspace(immediateRows, nextVal ? state.sensorTotal : (state.sensorOverviewTotal ?? state.sensorTotal));
         if (apiKey()) loadSensorReadings();
       });
